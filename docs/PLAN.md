@@ -86,7 +86,7 @@ Each runs in its own worktree under `.worktrees/`. Nothing is pushed without app
 1. Skeleton: gemspec, `sus`, Docker Compose KRaft broker, CI.
 2. Schema codegen and primitives, with golden-byte tests.
 3. RecordBatch v2 and CRC-32C, compared against `kafka-dump-log` output.
-4. Connection, ApiVersions and Metadata: first contact with a real broker.
+4. Connection, ApiVersions and Metadata: first contact with a real broker. **Done** (see notes below).
 5. Producer MVP, then idempotence.
 6. Consumer MVP (manual assignment), then groups (classic eager protocol), then `commit:` and `ordering:`.
 7. Runner integration and `examples/consume.rb`, tested with `--forked` and `--threaded`.
@@ -95,6 +95,17 @@ Each runs in its own worktree under `.worktrees/`. Nothing is pushed without app
 10. Transactions and admin.
 
 Milestones 2 and 3 are independent and can run in parallel.
+
+### Milestone 4 notes
+
+- One reader fiber per connection; writes are serialised by a mutex rather than a writer fiber (same ordering
+  guarantee, no extra fiber). Responses are matched by correlation id; an unknown id is fatal.
+- An ApiVersions request answered with error 35 is decoded as a v0 body (KIP-511) and retried at the broker's max.
+- The pool is keyed by `[host, port, purpose]` (not node id) so a bootstrap address and the same broker found via
+  metadata share a connection.
+- `Retry.run(idempotent: true)` also retries errors that may have reached the broker (`maybe_delivered?`).
+- Error table generated from `Errors.java` 4.0.0; retriable = exception class descends from `RetriableException`.
+- Verified live against Kafka 4.0.0 (`rake test:integration`).
 
 ## 7. Unverified
 
