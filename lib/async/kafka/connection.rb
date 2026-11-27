@@ -92,9 +92,14 @@ module Async
       # calling fiber. `version` defaults to the highest version both sides support. `timeout` is the
       # broker-side wait (seconds) when the message does not carry one; the deadline is that plus the
       # configured overhead. A timeout closes the connection.
-      def request(message, version: nil, timeout: nil)
+      #
+      # With `response: false` the request is written and nothing is read back (for the few requests the broker
+      # never answers, such as Produce with acks=0); returns nil once the frame is on the socket.
+      def request(message, version: nil, timeout: nil, response: true)
         connect
-        perform(message, version || version_for(message.class), timeout)
+        version ||= version_for(message.class)
+        return perform(message, version, timeout) if response
+        send_without_response(message, version, timeout)
       end
 
       # Highest version of `request_class` both sides support, optionally capped.
@@ -158,6 +163,23 @@ module Async
         end
       end
 
+      def send_without_response(message, version, timeout)
+        raise_closed! if @closed
+        api_key = message.class::API_KEY
+        body = message.encode(version)
+        deadline = base_timeout(message, timeout) + @request_timeout_overhead
+        pending = Pending.new(nil, api_key, version, nil, nil, nil)
+        Async::Task.current.with_timeout(deadline, DeadlineExceeded) {write_request(pending, body, track: false)}
+        nil
+      rescue DeadlineExceeded
+        error = RequestTimeoutError.new(
+          "#{ClientVersions.api_name(api_key)} v#{version} write to #{address} timed out after #{deadline}s; " \
+          "closing the connection", host: @host, port: @port
+        )
+        terminate(error)
+        raise error
+      end
+
       def exchange(pending, api_key, version, body, deadline)
         Async::Task.current.with_timeout(deadline, DeadlineExceeded) do
           write_request(pending, body)
@@ -184,7 +206,7 @@ module Async
         0
       end
 
-      def write_request(pending, body)
+      def write_request(pending, body, track: true)
         @write_mutex.synchronize do
           raise_closed! if @closed
           id = pending.correlation_id = next_correlation_id
@@ -192,7 +214,7 @@ module Async
             correlation_id: id, client_id: @client_id)
           header_version = Protocol::RequestHeader.version_for(pending.api_key, pending.version)
           frame = Protocol::Framing.frame(header.encode(header_version) + body)
-          @in_flight[id] = pending
+          @in_flight[id] = pending if track
           begin
             @io.write(frame)
           rescue IOError, SystemCallError => e

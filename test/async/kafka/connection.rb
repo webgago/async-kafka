@@ -285,4 +285,29 @@ describe "Async::Kafka::Connection" do
       conn.close
     end
   end
+
+  it "writes a request without waiting for a response when asked to (Produce with acks=0)" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+      conn = connection_to(broker).connect
+      produce = AKC::Protocol::Messages::ProduceRequest.new(acks: 0, timeout_ms: 1000)
+      expect(conn.request(produce, response: false)).to be == nil
+      expect(conn.in_flight).to be == 0
+      # The broker does not answer; the connection stays usable and later responses still match.
+      expect(conn.request(MetadataRequestFor.call("t")).topics.size).to be == 1
+      expect(broker.requests_for(0).size).to be == 1
+      expect(broker.requests_for(0).first.message.acks).to be == 0
+      conn.close
+    end
+  end
+
+  it "fails a one-way request on a closed connection without sending anything" do
+    FakeBroker.run do |broker|
+      conn = connection_to(broker).connect
+      conn.close
+      produce = AKC::Protocol::Messages::ProduceRequest.new(acks: 0)
+      error = outcome {conn.request(produce, response: false)}
+      expect(error).to be_a(AKC::ConnectionClosedError)
+      expect(error.request_sent?).to be == false
+    end
+  end
 end

@@ -41,7 +41,7 @@ module Async
       end
       private_constant :Flight
 
-      attr_reader :bootstrap_servers, :client_id
+      attr_reader :bootstrap_servers, :client_id, :metadata_max_age
 
       # `parent` is the task that owns connection reader fibers (default: the task constructing the cluster).
       def initialize(bootstrap_servers:, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
@@ -90,6 +90,10 @@ module Async
         refresh_metadata!(force: true) if @metadata.nil? || age(@metadata) >= @metadata_max_age
         @metadata
       end
+
+      # The last snapshot without any network I/O (nil before the first refresh), and its age in seconds.
+      def cached_metadata = @metadata
+      def metadata_age = @metadata ? age(@metadata) : nil
 
       # Fetches fresh metadata for `topics` (nil = all topics). Returns the cached snapshot instead when the
       # last refresh is younger than `metadata_min_age` and already covers the topics, unless `force`.
