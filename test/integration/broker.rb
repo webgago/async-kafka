@@ -5,13 +5,9 @@
 # (KAFKA_BOOTSTRAP defaults to localhost:9092 there); see README.
 require "async/kafka"
 
-if ENV["KAFKA_BOOTSTRAP"]
-  IT = Async::Kafka unless defined?(IT)
-  IT_BOOTSTRAP = ENV.fetch("KAFKA_BOOTSTRAP")
-  IT_TOPIC = ENV.fetch("KAFKA_TEST_TOPIC", "async-kafka-it")
-  IT_MESSAGES = Async::Kafka::Protocol::Messages
+require_relative "support"
 
-  def it_cluster(**options) = IT::Cluster.new(bootstrap_servers: IT_BOOTSTRAP, **options)
+if ENV["KAFKA_BOOTSTRAP"]
 
   def it_closed_port
     server = TCPServer.new("127.0.0.1", 0)
