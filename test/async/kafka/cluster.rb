@@ -226,23 +226,68 @@ describe "Async::Kafka::Cluster" do
     end
   end
 
-  it "keeps separate connections per purpose and reuses the bootstrap connection for the same broker" do
+  it "keeps separate connections per node and purpose, never sharing the bootstrap connection" do
     FakeBroker.run(topics: {"t" => 1}) do |broker|
       cluster = cluster_for(broker)
       cluster.metadata
+      expect(broker.connections_accepted).to be == 1 # the bootstrap connection, closed after delivering metadata
+
       normal = cluster.connection(1)
       expect(cluster.connection(1)).to be_equal(normal)
-      expect(broker.connections_accepted).to be == 1 # bootstrap connection == node 1's :normal connection
+      expect(broker.connections_accepted).to be == 2 # node 1 :normal is a new connection
 
       fetch = cluster.connection(1, purpose: :fetch)
       group = cluster.connection(1, purpose: :group)
       produce = cluster.connection(1, purpose: :produce)
       expect([normal, fetch, group, produce].uniq.size).to be == 4
       expect(cluster.connection(1, purpose: :fetch)).to be_equal(fetch)
-      expect(broker.connections_accepted).to be == 4
+      expect(broker.connections_accepted).to be == 5
       expect(fetch.node_id).to be == 1
       expect {cluster.connection(1, purpose: :bogus)}.to raise_exception(ArgumentError)
       cluster.close
+    end
+  end
+
+  it "refreshes through node connections after the first metadata load, redialing a dead one lazily" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      cluster = cluster_for(broker)
+      cluster.metadata
+      # The refresh goes through node 1's :normal connection, so the bootstrap address is not dialed again.
+      cluster.refresh_metadata!(force: true)
+      expect(broker.connections_accepted).to be == 2
+
+      cluster.connection(1).close # dead connection: replaced on the next use
+      cluster.refresh_metadata!(force: true)
+      expect(broker.requests_for(3).size).to be == 3
+      cluster.close
+    end
+  end
+
+  it "closes a node's connections when a refresh shows a different host:port and reopens lazily" do
+    FakeBroker.run(topics: {"t" => 1}) do |old_broker|
+      FakeBroker.run(topics: {"t" => 1}) do |new_broker|
+        cluster = cluster_for(old_broker)
+        cluster.metadata
+        normal = cluster.connection(1)
+        fetch = cluster.connection(1, purpose: :fetch)
+        expect(normal.port).to be == old_broker.port
+
+        resp = AKCL::Protocol::Messages::MetadataResponse
+        old_broker.on(3) do
+          resp.new(brokers: [resp::MetadataResponseBroker.new(node_id: 1, host: "127.0.0.1", port: new_broker.port)],
+            topics: [])
+        end
+        cluster.refresh_metadata!(force: true)
+        expect(normal.closed?).to be == true
+        expect(fetch.closed?).to be == true
+        expect(new_broker.connections_accepted).to be == 0 # lazy
+
+        reopened = cluster.connection(1)
+        expect(reopened.port).to be == new_broker.port
+        expect(reopened.connected?).to be == true
+        expect(new_broker.connections_accepted).to be == 1
+        cluster.close
+      end
     end
   end
 

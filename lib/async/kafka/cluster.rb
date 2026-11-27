@@ -76,8 +76,9 @@ module Async
 
       # A connected Connection to a broker (by node id) for the given purpose.
       def connection(node_id, purpose: :normal)
+        raise ArgumentError, "unknown purpose #{purpose.inspect}" unless ConnectionPool::PURPOSES.include?(purpose)
         broker = broker(node_id)
-        @pool.checkout(broker.host, broker.port, purpose: purpose, node_id: node_id)
+        @pool.checkout([node_id, purpose], broker.host, broker.port, node_id: node_id)
       end
 
       def request(node_id, message, purpose: :normal, version: nil, timeout: nil)
@@ -147,12 +148,14 @@ module Async
         completed = false
         begin
           update = ClusterMetadata.from_response(fetch_metadata(topics), fetched_at: @clock.call)
+          previous = @metadata
           if topics.nil? || @metadata.nil?
             @metadata = update
             @full = topics.nil?
           else
             @metadata = @metadata.merge_topics(update)
           end
+          drop_moved_brokers(previous, @metadata)
           completed = true
           flight.finish(value: @metadata)
           @metadata
@@ -166,13 +169,24 @@ module Async
         end
       end
 
-      # Tries open connections, known brokers, then the bootstrap list, in that order.
+      # Closes the connections of nodes that disappeared or now have another host:port; they are reopened
+      # lazily by the next `connection` call.
+      def drop_moved_brokers(old, new)
+        return unless old
+        moved = old.brokers.select {|id, b| new.brokers[id]&.address != b.address}.keys
+        @pool.close_where {|key| moved.include?(key[0])} unless moved.empty?
+      end
+
+      # Tries the known brokers' :normal connections, then the bootstrap addresses. A bootstrap connection
+      # is closed as soon as it has delivered metadata (simplest: no idle sockets; if every known broker
+      # is unreachable the bootstrap list is dialed again).
       def fetch_metadata(topics)
         failures = []
-        candidate_addresses.each do |host, port|
-          connection = @pool.checkout(host, port)
+        candidates.each do |key, host, port, node_id|
+          connection = @pool.checkout(key, host, port, node_id: node_id)
           response = connection.request(metadata_request(topics))
           Errors.raise_for(response.error_code, "Metadata request to #{host}:#{port}")
+          @pool.close_where {|k| k == key} if key.first == :bootstrap
           return response
         rescue ConnectionError => e
           failures << ["#{host}:#{port}", e]
@@ -180,10 +194,10 @@ module Async
         raise NoBrokerAvailableError.new(failures)
       end
 
-      def candidate_addresses
-        open = @pool.open_connections(purpose: :normal).map {|c| [c.host, c.port]}
-        known = @metadata ? @metadata.brokers.values.map {|b| [b.host, b.port]} : []
-        (open + known + @bootstrap_servers).uniq
+      def candidates
+        known = @metadata ? @metadata.brokers.values.map {|b| [[b.node_id, :normal], b.host, b.port, b.node_id]} : []
+        bootstrap = @bootstrap_servers.map {|host, port| [[:bootstrap, host, port], host, port, nil]}
+        known + bootstrap
       end
 
       def metadata_request(topics)
