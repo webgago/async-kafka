@@ -1,0 +1,6 @@
+.worktrees/
+*.gem
+/.bundle/
+/vendor/
+/coverage/
+.DS_Store
