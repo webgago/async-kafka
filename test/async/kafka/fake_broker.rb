@@ -289,9 +289,9 @@ class FakeBroker
       end
     end
     call = ProduceCall.new(request: request, broker: self, partitions: partitions)
-    @produce_calls << call
+    @produce_calls << call if hook
     action = hook && @produce_hook&.call(call)
-    return action if action && !action.is_a?(Fail) && !action.equal?(ApplyThenDisconnect)
+    return action if action && !action.is_a?(Fail) && !action.is_a?(ApplyThenDisconnect)
 
     codes = action.is_a?(Fail) ? action.codes : {}
     results = partitions.group_by(&:topic).map do |name, parts|
@@ -307,7 +307,7 @@ class FakeBroker
       end
       Messages::ProduceResponse::TopicProduceResponse.new(name: name, partition_responses: responses)
     end
-    return Disconnect.new if action.equal?(ApplyThenDisconnect)
+    return Disconnect.new if action.is_a?(ApplyThenDisconnect)
     return NoReply.new if message.acks.zero?
     Messages::ProduceResponse.new(responses: results, throttle_time_ms: @throttle_ms || 0)
   end

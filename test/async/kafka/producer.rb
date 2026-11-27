@@ -406,7 +406,7 @@ describe "Async::Kafka::Producer" do
   describe "backpressure" do
     it "blocks produce (not the reactor) while the buffer is full, then continues when records complete" do
       pt_run(topics: {"t" => 1}, max_buffered_records: 3, idempotent: false) do |producer, broker, task|
-        broker.produce_hook = ->(_call) {FakeBroker::Delay.new(0.3, nil)}
+        broker.produce_hook = ->(_call) {FakeBroker::Delay.new(0.15, nil)}
         producer.produce_sync("t", "warm", timeout: 3) # warm connections (delay applies, but nothing is buffered)
         ticks = 0
         ticker = task.async {loop {sleep 0.01; ticks += 1}}
@@ -415,7 +415,7 @@ describe "Async::Kafka::Producer" do
         start = pt_now
         blocked = producer.produce("t", "blocked")
         waited = pt_now - start
-        expect(waited).to be >= 0.1
+        expect(waited).to be >= 0.05
         expect(ticks).to be > 3 # the reactor kept running while produce waited
         ticker.stop
         expect(pt_wait_all(handles + [blocked]).all? {|r| r.is_a?(PK::DeliveryReport)}).to be == true
@@ -423,15 +423,15 @@ describe "Async::Kafka::Producer" do
     end
 
     it "raises BufferFullError after max_block seconds and accepts records again once there is room" do
-      pt_run(topics: {"t" => 1}, max_buffered_records: 2, max_block: 0.1, idempotent: false) do |producer, broker|
+      pt_run(topics: {"t" => 1}, max_buffered_records: 2, max_block: 0.05, idempotent: false) do |producer, broker|
         gate = true
-        broker.produce_hook = ->(_call) {gate ? FakeBroker::Delay.new(0.4, nil) : nil}
+        broker.produce_hook = ->(_call) {gate ? FakeBroker::Delay.new(0.25, nil) : nil}
         producer.produce_sync("t", "warm", timeout: 3)
         handles = 2.times.map {|i| producer.produce("t", "v#{i}")}
         start = pt_now
         error = pt_outcome {producer.produce("t", "overflow")}
         expect(error).to be_a(PK::BufferFullError)
-        expect(pt_now - start).to be >= 0.09
+        expect(pt_now - start).to be >= 0.045
         expect(error.message).to be(:include?, "buffer is full")
         gate = false
         pt_wait_all(handles)
@@ -440,13 +440,13 @@ describe "Async::Kafka::Producer" do
     end
 
     it "limits buffered bytes too, and releases them when records fail" do
-      pt_run(topics: {"t" => 1}, max_buffered_bytes: 1000, max_block: 0.1, idempotent: false) do |producer, broker|
+      pt_run(topics: {"t" => 1}, max_buffered_bytes: 1000, max_block: 0.05, idempotent: false) do |producer, broker|
         broker.produce_hook = ->(_call) {FakeBroker::Fail.new({["t", 0] => 29})}
         producer.produce_sync("t", "warm", timeout: 3) rescue nil
         first = producer.produce("t", "x" * 600)
         expect(pt_outcome {first.wait(timeout: 2)}).to be_a(PK::Errors::TopicAuthorizationFailed)
         expect(producer.buffered_bytes).to be == 0
-        broker.produce_hook = ->(_call) {FakeBroker::Delay.new(0.5, nil)}
+        broker.produce_hook = ->(_call) {FakeBroker::Delay.new(0.25, nil)}
         a = producer.produce("t", "x" * 600)
         error = pt_outcome {producer.produce("t", "y" * 600)}
         expect(error).to be_a(PK::BufferFullError)
@@ -459,7 +459,7 @@ describe "Async::Kafka::Producer" do
     it "waits with a timeout without cancelling the record" do
       pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
         producer.produce_sync("t", "warm", timeout: 3)
-        broker.produce_hook = ->(_call) {FakeBroker::Delay.new(0.4, nil)}
+        broker.produce_hook = ->(_call) {FakeBroker::Delay.new(0.2, nil)}
         handle = producer.produce("t", "slow")
         error = pt_outcome {handle.wait(timeout: 0.05)}
         expect(error).to be_a(PK::WaitTimeoutError)
@@ -472,7 +472,7 @@ describe "Async::Kafka::Producer" do
     it "flush raises WaitTimeoutError when records are still pending" do
       pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
         producer.produce_sync("t", "warm", timeout: 3)
-        broker.produce_hook = ->(_call) {FakeBroker::Delay.new(0.4, nil)}
+        broker.produce_hook = ->(_call) {FakeBroker::Delay.new(0.2, nil)}
         handle = producer.produce("t", "slow")
         expect {producer.flush(timeout: 0.05)}.to raise_exception(PK::WaitTimeoutError)
         producer.flush(timeout: 3)

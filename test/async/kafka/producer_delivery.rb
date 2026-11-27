@@ -1,0 +1,473 @@
+# frozen_string_literal: true
+
+require_relative "producer_support"
+
+# The next Produce requests get these scripted outcomes (nil = behave normally); afterwards the broker is normal.
+def pt_script(broker, *actions)
+  queue = actions.dup
+  broker.produce_hook = ->(_call) {queue.shift}
+end
+
+def pt_fail(code, topic = "t", partition = 0) = FakeBroker::Fail.new({[topic, partition] => code})
+
+# Values of the records in one Produce request, in order, for one partition.
+def pt_call_values(call, partition = 0)
+  call.partitions.select {|p| p.partition == partition}.flat_map {|p| p.batches.flat_map {|b| b.records.map(&:value)}}
+end
+
+TINY = {max_batch_bytes: 250, linger: 0}.freeze # every ~100 byte record becomes a batch of its own
+
+def pt_record(i) = "v#{i}-" + ("x" * 100)
+
+describe "Async::Kafka::Producer delivery" do
+  describe "retries and ordering" do
+    it "resends a failed batch before any later batch of the partition (one in flight, no idempotence)" do
+      pt_run(topics: {"t" => 1}, idempotent: false, **TINY) do |producer, broker|
+        pt_script(broker, pt_fail(7))
+        handles = 4.times.map {|i| producer.produce("t", pt_record(i))}
+        expect(pt_wait_all(handles).map(&:class).uniq).to be == [PK::DeliveryReport]
+        sent = broker.produce_calls.map {|call| pt_call_values(call).map {|v| v[0, 2]}}
+        expect(sent).to be == [["v0"], ["v0"], ["v1"], ["v2"], ["v3"]]
+        expect(pt_log(broker, "t", 0).map {|r| r.value[0, 2]}).to be == %w[v0 v1 v2 v3]
+        expect(handles.map {|h| h.report.offset}).to be == [0, 1, 2, 3]
+      end
+    end
+
+    it "keeps order under retries with idempotence: later batches in flight are resent after the failed one, byte for byte" do
+      pt_run(topics: {"t" => 1}, **TINY) do |producer, broker|
+        pt_script(broker, pt_fail(7))
+        handles = 4.times.map {|i| producer.produce("t", pt_record(i))}
+        expect(pt_wait_all(handles).map(&:class).uniq).to be == [PK::DeliveryReport]
+        expect(pt_log(broker, "t", 0).map {|r| r.value[0, 2]}).to be == %w[v0 v1 v2 v3]
+        expect(handles.map {|h| h.report.offset}).to be == [0, 1, 2, 3]
+
+        attempts = broker.produce_calls.group_by {|call| pt_call_values(call).first[0, 2]}
+        expect(attempts["v0"].size).to be >= 2
+        attempts.each_value do |calls|
+          # identical bytes means identical producer id, epoch, base sequence, timestamps and records
+          expect(calls.map {|c| c.partitions.first.bytes}.uniq.size).to be == 1
+        end
+        batches = broker.directory.batches[["t", 0]]
+        expect(batches.map(&:base_sequence)).to be == [0, 1, 2, 3]
+        expect(batches.map(&:producer_id).uniq.size).to be == 1
+        expect(broker.directory.init_requests.size).to be == 1
+      end
+    end
+
+    it "sends at most one request per partition at a time without idempotence, up to max_in_flight with it" do
+      pt_run(topics: {"t" => 1}, idempotent: false, **TINY) do |producer, broker|
+        broker.produce_hook = ->(_call) {FakeBroker::Delay.new(0.02, nil)}
+        pt_wait_all(10.times.map {|i| producer.produce("t", pt_record(i))})
+        expect(broker.max_pending).to be == 1
+        expect(broker.produce_calls.size).to be == 10
+      end
+      pt_run(topics: {"t" => 1}, **TINY) do |producer, broker|
+        broker.produce_hook = ->(_call) {FakeBroker::Delay.new(0.02, nil)}
+        pt_wait_all(10.times.map {|i| producer.produce("t", pt_record(i))})
+        expect(broker.max_pending).to be(:between?, 2, 5)
+        expect(pt_log(broker, "t", 0).map {|r| r.value[0, 3]}).to be == 10.times.map {|i| "v#{i}-"}
+      end
+    end
+
+    it "gives up after `retries` and reports the last broker error itself" do
+      pt_run(topics: {"t" => 1}, idempotent: false, retries: 2) do |producer, broker|
+        broker.produce_hook = ->(_call) {pt_fail(7)}
+        error = pt_outcome {producer.produce_sync("t", "v", timeout: 3)}
+        expect(error).to be_a(PK::Errors::RequestTimedOut)
+        expect(error.message).to be(:include?, "t-0")
+        expect(broker.produce_calls.size).to be == 3
+      end
+    end
+
+    it "fails records with DeliveryTimeoutError once delivery_timeout has passed, naming the last error" do
+      pt_run(topics: {"t" => 1}, idempotent: false, delivery_timeout: 0.5, request_timeout: 0.1) do |producer, broker|
+        broker.produce_hook = ->(_call) {pt_fail(19)}
+        start = pt_now
+        error = pt_outcome {producer.produce_sync("t", "v", timeout: 3)}
+        expect(error).to be_a(PK::DeliveryTimeoutError)
+        expect(error.last_error).to be_a(PK::Errors::NotEnoughReplicas)
+        expect(error.message).to be(:include?, "NOT_ENOUGH_REPLICAS")
+        expect(error.message).to be(:include?, "t-0")
+        expect(pt_now - start).to be(:between?, 0.4, 2.0)
+        expect(producer.buffered_records).to be == 0
+      end
+    end
+
+    it "expires batches against an injected clock" do
+      directory = FakeBroker::Directory.new({"t" => [-1]})
+      now = 1000.0
+      pt_run(directory: directory, idempotent: false, delivery_timeout: 120, request_timeout: 1, clock: -> {now}) do |producer|
+        handle = producer.produce("t", "v", partition: 0)
+        sleep 0.05
+        expect(handle.done?).to be == false
+        now += 119
+        producer.wake
+        sleep 0.05
+        expect(handle.done?).to be == false
+        now += 2
+        producer.wake
+        expect(pt_outcome {handle.wait(timeout: 2)}).to be_a(PK::DeliveryTimeoutError)
+      end
+    end
+  end
+
+  describe "ambiguous failures (the request may have been applied)" do
+    it "without idempotence retries by default: at least once, so the record can be stored twice" do
+      pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+        pt_script(broker, FakeBroker::ApplyThenDisconnect.new)
+        report = producer.produce_sync("t", "v", timeout: 3)
+        expect(pt_log(broker, "t", 0).map(&:value)).to be == %w[v v]
+        expect(report.offset).to be == 1
+        expect(broker.produce_calls.size).to be == 2
+      end
+    end
+
+    it "without idempotence and retry_ambiguous: false fails them with the connection error (at most once)" do
+      pt_run(topics: {"t" => 1}, idempotent: false, retry_ambiguous: false) do |producer, broker|
+        pt_script(broker, FakeBroker::ApplyThenDisconnect.new)
+        error = pt_outcome {producer.produce_sync("t", "v", timeout: 3)}
+        expect(error).to be_a(PK::ConnectionError)
+        expect(error.maybe_delivered?).to be == true
+        expect(pt_log(broker, "t", 0).size).to be == 1
+        expect(producer.produce_sync("t", "next", timeout: 3).offset).to be == 1 # reconnects
+      end
+    end
+
+    it "with idempotence resends with the same sequence and the broker's duplicate detection stores it once" do
+      pt_run(topics: {"t" => 1}) do |producer, broker|
+        pt_script(broker, FakeBroker::ApplyThenDisconnect.new)
+        report = producer.produce_sync("t", "v", timeout: 3)
+        expect(pt_log(broker, "t", 0).map(&:value)).to be == %w[v]
+        expect(report.offset).to be == 0 # the broker told us where it already was
+        sent = broker.produce_calls.map {|c| c.partitions.first.bytes}
+        expect(sent.size).to be == 2
+        expect(sent.uniq.size).to be == 1
+      end
+    end
+
+    it "treats DUPLICATE_SEQUENCE_NUMBER as success with an unknown offset when the broker does not say where" do
+      pt_run(topics: {"t" => 1}) do |producer, broker|
+        pt_script(broker, pt_fail(46))
+        report = producer.produce_sync("t", "v", timeout: 3)
+        expect(report.offset).to be == -1
+        expect(report.partition).to be == 0
+        expect(broker.produce_calls.size).to be == 1
+      end
+    end
+
+    it "does not treat DUPLICATE_SEQUENCE_NUMBER as success without idempotence" do
+      pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+        pt_script(broker, pt_fail(46))
+        expect(pt_outcome {producer.produce_sync("t", "v", timeout: 3)}).to be_a(PK::Errors::DuplicateSequenceNumber)
+      end
+    end
+
+    it "retries a request that was never written (connect failure) even when ambiguity is not allowed" do
+      directory = FakeBroker::Directory.new({"t" => [2]})
+      FakeBroker.run(directory: directory, node_id: 1) do |one, task|
+        two = FakeBroker.new(node_id: 2, directory: directory).start(task)
+        two.stop # the metadata still names it as leader, at a port nobody listens on
+        producer = PK::Producer.new(bootstrap_servers: one.address,
+          **pt_options(idempotent: false, retry_ambiguous: false, connect_timeout: 0.5))
+        begin
+          handle = producer.produce("t", "v")
+          sleep 0.2
+          expect(handle.done?).to be == false
+          expect(one.produce_calls).to be == []
+          directory.topics["t"][0] = 1
+          expect(handle.wait(timeout: 3).offset).to be == 0
+          expect(pt_log(one, "t", 0).size).to be == 1
+        ensure
+          producer.close(flush: false)
+        end
+      end
+    end
+  end
+
+  describe "broker errors" do
+    it "fails only the batch the broker rejected with a non-retriable error, and takes its sequence back" do
+      pt_run(topics: {"t" => 2}, linger: 0.05) do |producer, broker|
+        pt_script(broker, pt_fail(29, "t", 1))
+        good = producer.produce("t", "good", partition: 0)
+        bad = producer.produce("t", "bad", partition: 1)
+        expect(good.wait(timeout: 2).offset).to be == 0
+        error = pt_outcome {bad.wait(timeout: 2)}
+        expect(error).to be_a(PK::Errors::TopicAuthorizationFailed)
+        expect(error.message).to be(:include?, "t-1")
+
+        again = producer.produce_sync("t", "again", partition: 1, timeout: 2)
+        expect(again.offset).to be == 0
+        expect(broker.directory.batches[["t", 1]].map(&:base_sequence)).to be == [0] # the failed attempt used 0 too
+        expect(broker.directory.init_requests.size).to be == 1
+      end
+    end
+
+    it "surfaces a broker MESSAGE_TOO_LARGE for every record of the batch, each with its own error" do
+      pt_run(topics: {"t" => 1}, linger: 0.05, idempotent: false) do |producer, broker|
+        pt_script(broker, pt_fail(10))
+        handles = 3.times.map {|i| producer.produce("t", "v#{i}")}
+        errors = pt_wait_all(handles)
+        expect(errors.map(&:class).uniq).to be == [PK::Errors::MessageTooLarge]
+        expect(errors.map(&:object_id).uniq.size).to be == 3
+        expect(errors.first.message).to be(:include?, "t-0 (3 records)")
+        expect(broker.produce_calls.size).to be == 1
+      end
+    end
+
+    it "includes the broker's error message and fails records whose partition the response omitted" do
+      pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+        resp = PK::Protocol::Messages::ProduceResponse
+        pt_script(broker, resp.new(responses: []))
+        error = pt_outcome {producer.produce_sync("t", "v", timeout: 3)}
+        expect(error).to be_a(PK::Errors::UnknownServerError)
+        expect(error.message).to be(:include?, "omitted the partition")
+      end
+    end
+
+    it "fails records with UnsupportedVersionError when the broker has no Produce API" do
+      ranges = PK::Protocol::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+      ranges.delete(0)
+      FakeBroker.run(topics: {"t" => 1}, ranges: ranges) do |broker|
+        producer = PK::Producer.new(bootstrap_servers: broker.address, **pt_options(idempotent: false))
+        begin
+          error = pt_outcome {producer.produce_sync("t", "v", timeout: 3)}
+          expect(error).to be_a(PK::UnsupportedVersionError)
+          expect(error.message).to be(:include?, "Produce")
+        ensure
+          producer.close(flush: false)
+        end
+      end
+    end
+
+    it "waits out the throttle time the broker asks for" do
+      pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+        producer.produce_sync("t", "warm", timeout: 3)
+        broker.throttle_ms = 300
+        producer.produce_sync("t", "first", timeout: 3)
+        start = pt_now
+        producer.produce_sync("t", "second", timeout: 3)
+        expect(pt_now - start).to be >= 0.25
+      end
+    end
+  end
+
+  describe "acks" do
+    it "acks=0 reads no response and completes the records right after the write (offset -1)" do
+      pt_run(topics: {"t" => 1}, acks: 0) do |producer, broker|
+        expect(producer.idempotent?).to be == false
+        reports = 3.times.map {|i| producer.produce("t", "v#{i}", partition: 0).wait(timeout: 2)}
+        expect(reports.map(&:offset)).to be == [-1, -1, -1]
+        expect(reports.map(&:partition)).to be == [0, 0, 0]
+        expect(broker.requests_for(0).map {|r| r.message.acks}.uniq).to be == [0]
+        expect(broker.requests_for(0).map(&:connection).uniq.size).to be == 1 # still the same live connection
+        expect(pt_until {pt_log(broker, "t", 0).size == 3}).to be == true
+      end
+    end
+
+    it "acks=1 sends acks 1 and reports the broker's offsets" do
+      pt_run(topics: {"t" => 1}, acks: 1) do |producer, broker|
+        expect(producer.idempotent?).to be == false
+        reports = 2.times.map {|i| producer.produce("t", "v#{i}").wait(timeout: 2)}
+        expect(reports.map(&:offset)).to be == [0, 1]
+        expect(broker.requests_for(0).first.message.acks).to be == 1
+      end
+    end
+
+    it "sends timeout_ms from request_timeout" do
+      pt_run(topics: {"t" => 1}, request_timeout: 2.5, delivery_timeout: 10) do |producer, broker|
+        producer.produce_sync("t", "v", timeout: 3)
+        expect(broker.requests_for(0).first.message.timeout_ms).to be == 2500
+      end
+    end
+  end
+
+  describe "idempotence" do
+    it "assigns per-partition sequences that grow by the batch's record count, with one producer id" do
+      pt_run(topics: {"t" => 2}, linger: 10, delivery_timeout: 60) do |producer, broker|
+        [[0, 5], [1, 2], [0, 3], [1, 1], [0, 1]].each do |partition, count|
+          count.times {|i| producer.produce("t", "p#{partition}-#{i}", partition: partition)}
+          producer.flush(timeout: 5)
+        end
+        p0 = broker.directory.batches[["t", 0]]
+        p1 = broker.directory.batches[["t", 1]]
+        expect(p0.map(&:base_sequence)).to be == [0, 5, 8]
+        expect(p0.map {|b| b.records.size}).to be == [5, 3, 1]
+        expect(p1.map(&:base_sequence)).to be == [0, 2]
+        ids = (p0 + p1).map {|b| [b.producer_id, b.producer_epoch]}.uniq
+        expect(ids.size).to be == 1
+        expect(ids.first[0]).to be >= 1000
+        expect(broker.directory.init_requests.size).to be == 1
+      end
+    end
+
+    it "wraps sequence numbers from 2**31-1 to 0" do
+      expect(PK::Producer::Sequence.add(2**31 - 1, 1)).to be == 0
+      expect(PK::Producer::Sequence.add(2**31 - 3, 5)).to be == 2
+      expect(PK::Producer::Sequence.add(0, 0)).to be == 0
+
+      directory = FakeBroker::Directory.new({"t" => 2}, strict_first_sequence: false)
+      pt_run(directory: directory, linger: 10, delivery_timeout: 60) do |producer, broker|
+        producer.produce("t", "warm", partition: 1)
+        producer.flush(timeout: 5)
+        queue = producer.accumulator.send(:queue_for, "t", 0)
+        queue.next_sequence = queue.acked_sequence = 2**31 - 3
+        [5, 2, 1].each do |count|
+          count.times {|i| producer.produce("t", "w#{i}", partition: 0)}
+          producer.flush(timeout: 5)
+        end
+        expect(broker.directory.batches[["t", 0]].map(&:base_sequence)).to be == [2**31 - 3, 2, 4]
+        expect(pt_log(broker, "t", 0).size).to be == 8
+      end
+    end
+
+    it "acquires the producer id lazily, once, with InitProducerId v4 for a non-transactional producer" do
+      pt_run(topics: {"t" => 1}) do |producer, broker|
+        sleep 0.05
+        expect(broker.requests_for(22)).to be == []
+        producer.produce_sync("t", "a", timeout: 3)
+        producer.produce_sync("t", "b", timeout: 3)
+        expect(broker.requests_for(22).size).to be == 1
+        expect(broker.requests_for(22).first.version).to be == 4
+      end
+    end
+
+    it "retries InitProducerId on retriable errors" do
+      pt_run(topics: {"t" => 1}) do |producer, broker|
+        answers = [14, 15]
+        broker.on(22) do |request|
+          code = answers.shift
+          code ? PK::Protocol::Messages::InitProducerIdResponse.new(error_code: code) :
+            PK::Protocol::Messages::InitProducerIdResponse.new(producer_id: 77, producer_epoch: 3)
+        end
+        expect(producer.produce_sync("t", "v", timeout: 3).offset).to be == 0
+        expect(broker.requests_for(22).size).to be == 3
+        batch = broker.directory.batches[["t", 0]].first
+        expect([batch.producer_id, batch.producer_epoch]).to be == [77, 3]
+      end
+    end
+
+    it "fails everything with ProducerFatalError when InitProducerId is not authorized" do
+      pt_run(topics: {"t" => 1}) do |producer, broker|
+        broker.on(22) {PK::Protocol::Messages::InitProducerIdResponse.new(error_code: 31)}
+        error = pt_outcome {producer.produce_sync("t", "v", timeout: 3)}
+        expect(error).to be_a(PK::ProducerFatalError)
+        expect(error.message).to be(:include?, "IdempotentWrite")
+        expect(error.cause).to be_a(PK::Errors::ClusterAuthorizationFailed)
+        expect {producer.produce("t", "again")}.to raise_exception(PK::ProducerFatalError)
+      end
+    end
+
+    it "fails with a clear ProducerFatalError when the broker has no InitProducerId API" do
+      ranges = PK::Protocol::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+      ranges.delete(22)
+      FakeBroker.run(topics: {"t" => 1}, ranges: ranges) do |broker|
+        producer = PK::Producer.new(bootstrap_servers: broker.address, **pt_options)
+        begin
+          error = pt_outcome {producer.produce_sync("t", "v", timeout: 3)}
+          expect(error).to be_a(PK::ProducerFatalError)
+          expect(error.message).to be(:include?, "idempotent: false")
+        ensure
+          producer.close(flush: false)
+        end
+      end
+    end
+
+    describe "producer id recovery" do
+      it "gets a new producer id and renumbers from 0 after UNKNOWN_PRODUCER_ID, keeping the order" do
+        pt_run(topics: {"t" => 1}, **TINY) do |producer, broker|
+          pt_script(broker, pt_fail(59))
+          handles = 4.times.map {|i| producer.produce("t", pt_record(i))}
+          expect(pt_wait_all(handles).map(&:class).uniq).to be == [PK::DeliveryReport]
+          expect(broker.directory.init_requests.size).to be == 2
+          batches = broker.directory.batches[["t", 0]]
+          expect(batches.map(&:base_sequence)).to be == [0, 1, 2, 3]
+          expect(batches.map(&:producer_id).uniq.size).to be == 1
+          expect(batches.first.producer_id).to be == 1002 # the second id handed out
+          expect(pt_log(broker, "t", 0).map {|r| r.value[0, 2]}).to be == %w[v0 v1 v2 v3]
+          expect(producer.idempotence.resets_total).to be == 1
+        end
+      end
+
+      it "recovers from an out-of-order error for the batch that should have been next" do
+        pt_run(topics: {"t" => 1}) do |producer, broker|
+          producer.produce_sync("t", "a", timeout: 3)
+          pt_script(broker, pt_fail(45))
+          expect(producer.produce_sync("t", "b", timeout: 3).offset).to be == 1
+          expect(broker.directory.init_requests.size).to be == 2
+          expect(broker.directory.batches[["t", 0]].map(&:base_sequence)).to be == [0, 0]
+          expect(broker.directory.batches[["t", 0]].map(&:producer_id).uniq.size).to be == 2
+        end
+      end
+
+      it "recovers from INVALID_PRODUCER_EPOCH and PRODUCER_FENCED the same way" do
+        [47, 90].each do |code|
+          pt_run(topics: {"t" => 1}) do |producer, broker|
+            pt_script(broker, pt_fail(code))
+            expect(producer.produce_sync("t", "v", timeout: 3).offset).to be == 0
+            expect(broker.directory.init_requests.size).to be == 2
+          end
+        end
+      end
+
+      it "gives up with ProducerFatalError when resets do not help, in bounded time" do
+        pt_run(topics: {"t" => 1}) do |producer, broker|
+          broker.produce_hook = ->(_call) {pt_fail(59)}
+          start = pt_now
+          error = pt_outcome {producer.produce_sync("t", "v", timeout: 10)}
+          expect(error).to be_a(PK::ProducerFatalError)
+          expect(error.message).to be(:include?, "UNKNOWN_PRODUCER_ID")
+          expect(pt_now - start).to be < 5
+          expect(broker.directory.init_requests.size).to be <= 7
+          expect {producer.produce("t", "again")}.to raise_exception(PK::ProducerFatalError)
+        end
+      end
+
+      it "resets the producer id after a batch timed out (its outcome is unknown)" do
+        pt_run(topics: {"t" => 1}, delivery_timeout: 0.5, request_timeout: 0.1) do |producer, broker|
+          first = producer.produce_sync("t", "a", timeout: 3)
+          pt_script(broker, *Array.new(200) {pt_fail(7)})
+          error = pt_outcome {producer.produce_sync("t", "lost", timeout: 3)}
+          expect(error).to be_a(PK::DeliveryTimeoutError)
+          broker.produce_hook = nil
+          expect(producer.produce_sync("t", "after", timeout: 3).offset).to be == 1
+          expect(broker.directory.init_requests.size).to be == 2
+          last = broker.directory.batches[["t", 0]].last
+          expect(last.base_sequence).to be == 0
+          expect(last.producer_id).not.to be == broker.directory.batches[["t", 0]].first.producer_id
+        end
+      end
+    end
+  end
+
+  describe "metadata" do
+    it "refreshes metadata exactly once for many concurrent NOT_LEADER failures and then follows the new leaders" do
+      directory = FakeBroker::Directory.new({"t" => [1, 1, 1]})
+      FakeBroker.run(directory: directory, node_id: 1) do |one, task|
+        two = FakeBroker.new(node_id: 2, directory: directory).start(task)
+        producer = PK::Producer.new(bootstrap_servers: one.address, **pt_options(max_batch_bytes: 250, linger: 0))
+        begin
+          3.times {|p| producer.produce_sync("t", "warm-#{p}", partition: p, timeout: 3)}
+          directory.topics["t"] = [2, 2, 2] # the producer does not know yet
+          before = one.requests_for(3).size + two.requests_for(3).size
+          handles = 9.times.map {|i| producer.produce("t", pt_record(i), partition: i % 3)}
+          expect(pt_wait_all(handles).map(&:class).uniq).to be == [PK::DeliveryReport]
+          after = one.requests_for(3).size + two.requests_for(3).size
+          expect(after - before).to be == 1
+          expect(two.produce_calls.flat_map {|c| c.partitions.size}.sum).to be >= 3
+          3.times {|p| expect(pt_log(two, "t", p).size).to be == 4} # the warm-up record and three more
+          expect(one.produce_calls.size).to be >= 1 # the stale attempts
+        ensure
+          producer.close(flush: false)
+        end
+      end
+    end
+
+    it "picks up a leader that comes back after UNKNOWN_TOPIC_OR_PARTITION / LEADER_NOT_AVAILABLE" do
+      pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+        pt_script(broker, pt_fail(5), pt_fail(3))
+        expect(producer.produce_sync("t", "v", timeout: 3).offset).to be == 0
+        expect(broker.produce_calls.size).to be == 3
+      end
+    end
+  end
+end
