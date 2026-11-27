@@ -1,0 +1,295 @@
+# frozen_string_literal: true
+
+require "async/kafka"
+require_relative "fake_broker"
+
+AKCL = Async::Kafka unless defined?(AKCL)
+
+# A settable clock for the metadata age rules.
+class TestClock
+  attr_accessor :now
+
+  def initialize = @now = 100.0
+  def call = @now
+end
+
+def dead_port
+  server = TCPServer.new("127.0.0.1", 0)
+  server.addr[1].tap {server.close}
+end
+
+def outcome_of
+  yield
+rescue => e
+  e
+end
+
+def cluster_for(broker, **options)
+  AKCL::Cluster.new(bootstrap_servers: [broker.address], **options)
+end
+
+describe "Async::Kafka::Cluster" do
+  describe ".parse_servers" do
+    it "accepts arrays, comma separated strings, default ports and IPv6 literals" do
+      expect(AKCL::Cluster.parse_servers(["a:1", "b:2"])).to be == [["a", 1], ["b", 2]]
+      expect(AKCL::Cluster.parse_servers("a:1, b:2 ,c")).to be == [["a", 1], ["b", 2], ["c", 9092]]
+      expect(AKCL::Cluster.parse_servers("[::1]:9093")).to be == [["::1", 9093]]
+    end
+
+    it "rejects empty and malformed lists" do
+      expect {AKCL::Cluster.parse_servers([])}.to raise_exception(ArgumentError)
+      expect {AKCL::Cluster.parse_servers("a:b")}.to raise_exception(ArgumentError)
+    end
+  end
+
+  it "fetches and caches metadata with plain structs" do
+    FakeBroker.run(topics: {"orders" => 3}) do |broker|
+      cluster = cluster_for(broker)
+      metadata = cluster.metadata
+      expect(cluster.metadata).to be_equal(metadata)
+      expect(broker.requests_for(3).size).to be == 1
+
+      expect(cluster.brokers).to be == [AKCL::Broker.new(node_id: 1, host: "127.0.0.1", port: broker.port, rack: nil)]
+      expect(metadata.cluster_id).to be == "fake"
+      topic = cluster.topic("orders")
+      expect(topic).to be_a(AKCL::TopicInfo)
+      expect(topic.partitions.map(&:partition)).to be == [0, 1, 2]
+      expect(topic.partitions.first).to be_a(AKCL::PartitionInfo)
+      expect(topic.partitions.first.leader).to be == 1
+      expect(topic.partitions.first.isr).to be == [1]
+      expect(cluster.topics.map(&:name)).to be == ["orders"]
+      cluster.close
+    end
+  end
+
+  it "asks for topics by name (Metadata v12 sends nullable names) and never auto-creates" do
+    FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker|
+      cluster = cluster_for(broker)
+      cluster.refresh_metadata!(topics: ["a"])
+      request = broker.requests_for(3).last
+      expect(request.version).to be == 12
+      expect(request.message.topics.map(&:name)).to be == ["a"]
+      expect(request.message.allow_auto_topic_creation).to be == false
+      cluster.refresh_metadata!(force: true)
+      expect(broker.requests_for(3).last.message.topics).to be == nil
+      expect(cluster.topics.map(&:name).sort).to be == %w[a b]
+      cluster.close
+    end
+  end
+
+  it "finds partition leaders and raises retriable errors for unknown or leaderless partitions" do
+    FakeBroker.run(topics: {"orders" => 2}) do |broker|
+      cluster = cluster_for(broker)
+      leader = cluster.leader_for("orders", 1)
+      expect(leader.node_id).to be == 1
+      expect(leader.port).to be == broker.port
+
+      error = begin
+        cluster.leader_for("nope", 0)
+      rescue AKCL::KafkaError => e
+        e
+      end
+      expect(error).to be_a(AKCL::Errors::UnknownTopicOrPartition)
+      expect(error.retriable?).to be == true
+      expect {cluster.leader_for("orders", 9)}.to raise_exception(AKCL::Errors::UnknownTopicOrPartition)
+      expect {cluster.broker(77)}.to raise_exception(AKCL::Errors::BrokerNotAvailable)
+      cluster.close
+    end
+  end
+
+  it "raises the topic's error code from metadata (unknown topic)" do
+    FakeBroker.run(topics: {}) do |broker|
+      cluster = cluster_for(broker)
+      cluster.refresh_metadata!(topics: ["ghost"])
+      expect(cluster.topic("ghost").error_code).to be == 3
+      expect {cluster.leader_for("ghost", 0)}.to raise_exception(AKCL::Errors::UnknownTopicOrPartition)
+      cluster.close
+    end
+  end
+
+  it "reports no leader (LEADER_NOT_AVAILABLE) when a partition has leader -1" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      broker.on(3) do |request|
+        resp = AKCL::Protocol::Messages::MetadataResponse
+        resp.new(
+          brokers: [resp::MetadataResponseBroker.new(node_id: 1, host: "127.0.0.1", port: broker.port)],
+          topics: [resp::MetadataResponseTopic.new(name: "t", partitions: [
+            resp::MetadataResponsePartition.new(partition_index: 0, leader_id: -1, error_code: 5)
+          ])]
+        )
+      end
+      cluster = cluster_for(broker)
+      expect {cluster.leader_for("t", 0)}.to raise_exception(AKCL::Errors::LeaderNotAvailable)
+      cluster.close
+    end
+  end
+
+  it "makes a single Metadata request for N concurrent refreshes" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+      broker.on(3) {FakeBroker::Delay.new(0.05, nil)}
+      cluster = cluster_for(broker)
+      results = 20.times.map {task.async {cluster.refresh_metadata!(force: true)}}.map(&:wait)
+      expect(broker.requests_for(3).size).to be == 1
+      expect(results.uniq.size).to be == 1
+      expect(results.first.topics.keys).to be == ["t"]
+      cluster.close
+    end
+  end
+
+  it "shares a failed refresh with all waiters and allows a new one afterwards" do
+    FakeBroker.run do |broker, task|
+      slow_refusal = ->(_host, _port, connect_timeout:) {sleep 0.05; raise Errno::ECONNREFUSED}
+      cluster = AKCL::Cluster.new(bootstrap_servers: ["127.0.0.1:1"], socket_factory: slow_refusal)
+      errors = 5.times.map {task.async {begin; cluster.refresh_metadata!; rescue => e; e; end}}.map(&:wait)
+      errors.each {|e| expect(e).to be_a(AKCL::NoBrokerAvailableError)}
+      expect(errors.uniq.size).to be == 1
+      expect(outcome_of {cluster.refresh_metadata!}).to be_a(AKCL::NoBrokerAvailableError) # not stuck
+      cluster.close
+    end
+  end
+
+  it "applies the min-age floor, bypassed by force" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      clock = TestClock.new
+      cluster = cluster_for(broker, clock: clock, metadata_min_age: 5, metadata_max_age: 300)
+      cluster.refresh_metadata!
+      cluster.refresh_metadata!
+      clock.now += 4.9
+      cluster.refresh_metadata!
+      expect(broker.requests_for(3).size).to be == 1
+
+      clock.now += 0.2
+      cluster.refresh_metadata!
+      expect(broker.requests_for(3).size).to be == 2
+
+      cluster.refresh_metadata!
+      expect(broker.requests_for(3).size).to be == 2
+      cluster.refresh_metadata!(force: true)
+      expect(broker.requests_for(3).size).to be == 3
+      cluster.close
+    end
+  end
+
+  it "refreshes topics the cache does not cover even inside the min-age window" do
+    FakeBroker.run(topics: {"a" => 1, "b" => 2}) do |broker|
+      cluster = cluster_for(broker, clock: TestClock.new)
+      cluster.refresh_metadata!(topics: ["a"])
+      cluster.refresh_metadata!(topics: ["a"])
+      expect(broker.requests_for(3).size).to be == 1
+      cluster.refresh_metadata!(topics: ["b"])
+      expect(broker.requests_for(3).size).to be == 2
+      expect(cluster.topics.map(&:name).sort).to be == %w[a b] # partial refreshes merge
+      cluster.refresh_metadata! # all topics were never fetched
+      expect(broker.requests_for(3).size).to be == 3
+      cluster.close
+    end
+  end
+
+  it "refreshes by itself once metadata is older than metadata_max_age" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      clock = TestClock.new
+      cluster = cluster_for(broker, clock: clock, metadata_min_age: 5, metadata_max_age: 60)
+      cluster.metadata
+      clock.now += 59
+      cluster.metadata
+      expect(broker.requests_for(3).size).to be == 1
+      clock.now += 2
+      cluster.metadata
+      expect(broker.requests_for(3).size).to be == 2
+      cluster.close
+    end
+  end
+
+  it "falls through to the next bootstrap server when one is down" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      cluster = AKCL::Cluster.new(bootstrap_servers: "127.0.0.1:#{dead_port},#{broker.address}")
+      expect(cluster.metadata.topics.keys).to be == ["t"]
+      expect(cluster.refresh_metadata!(topics: ["t"], force: true).topics.keys).to be == ["t"]
+      cluster.close
+    end
+  end
+
+  it "raises NoBrokerAvailableError listing every failed bootstrap address" do
+    Sync do
+      ports = [dead_port, dead_port]
+      cluster = AKCL::Cluster.new(bootstrap_servers: ports.map {|p| "127.0.0.1:#{p}"})
+      error = begin
+        cluster.metadata
+      rescue AKCL::NoBrokerAvailableError => e
+        e
+      end
+      expect(error).to be_a(AKCL::NoBrokerAvailableError)
+      ports.each {|p| expect(error.message).to be(:include?, "127.0.0.1:#{p}")}
+      expect(error.failures.map(&:first)).to be == ports.map {|p| "127.0.0.1:#{p}"}
+      expect(error.failures.map {|_, e| e.class}.uniq).to be == [AKCL::ConnectFailedError]
+      cluster.close
+    end
+  end
+
+  it "keeps separate connections per purpose and reuses the bootstrap connection for the same broker" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      cluster = cluster_for(broker)
+      cluster.metadata
+      normal = cluster.connection(1)
+      expect(cluster.connection(1)).to be_equal(normal)
+      expect(broker.connections_accepted).to be == 1 # bootstrap connection == node 1's :normal connection
+
+      fetch = cluster.connection(1, purpose: :fetch)
+      group = cluster.connection(1, purpose: :group)
+      produce = cluster.connection(1, purpose: :produce)
+      expect([normal, fetch, group, produce].uniq.size).to be == 4
+      expect(cluster.connection(1, purpose: :fetch)).to be_equal(fetch)
+      expect(broker.connections_accepted).to be == 4
+      expect(fetch.node_id).to be == 1
+      expect {cluster.connection(1, purpose: :bogus)}.to raise_exception(ArgumentError)
+      cluster.close
+    end
+  end
+
+  it "dials a broker once for concurrent first uses" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+      cluster = cluster_for(broker)
+      cluster.metadata
+      connections = 8.times.map {task.async {cluster.connection(1, purpose: :fetch)}}.map(&:wait)
+      expect(connections.uniq.size).to be == 1
+      expect(broker.connections_accepted).to be == 2
+      cluster.close
+    end
+  end
+
+  it "replaces a dead connection on the next use" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      cluster = cluster_for(broker)
+      cluster.metadata
+      first = cluster.connection(1, purpose: :fetch)
+      first.close
+      second = cluster.connection(1, purpose: :fetch)
+      expect(second).not.to be_equal(first)
+      expect(second.connected?).to be == true
+      cluster.close
+    end
+  end
+
+  it "sends a request to a node through the pool" do
+    FakeBroker.run(topics: {"t" => 2}) do |broker|
+      cluster = cluster_for(broker)
+      cluster.metadata
+      response = cluster.request(1, AKCL::Protocol::Messages::MetadataRequest.new(topics: nil), purpose: :group)
+      expect(response.topics.map(&:name)).to be == ["t"]
+      cluster.close
+    end
+  end
+
+  it "closes every connection and refuses new ones" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      cluster = cluster_for(broker)
+      cluster.metadata
+      connections = %i[normal fetch group].map {|purpose| cluster.connection(1, purpose: purpose)}
+      cluster.close
+      cluster.close
+      expect(connections.map(&:closed?)).to be == [true, true, true]
+      expect(cluster.closed?).to be == true
+      expect {cluster.connection(1)}.to raise_exception(AKCL::ConnectionClosedError)
+    end
+  end
+end
