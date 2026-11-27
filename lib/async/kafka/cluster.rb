@@ -1,0 +1,196 @@
+# frozen_string_literal: true
+
+require "async"
+require "async/condition"
+
+require_relative "errors"
+require_relative "metadata"
+require_relative "connection"
+require_relative "connection_pool"
+
+module Async
+  module Kafka
+    # Bootstrap, connection pool and cached metadata for one Kafka cluster. Must be used inside an Async task.
+    #
+    # Metadata refreshes are single-flight: while one is running, concurrent callers wait for it and share
+    # its result. `metadata_min_age` is a floor between refreshes (bypass it with `force: true`, e.g. after a
+    # retriable error); `metadata_max_age` makes `metadata` refresh on its own.
+    class Cluster
+      DEFAULT_PORT = 9092
+      MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
+
+      # One refresh in progress; waiters block in #wait and get its result (or error).
+      class Flight
+        def initialize
+          @condition = Async::Condition.new
+          @done = false
+        end
+
+        def wait
+          @condition.wait until @done
+          raise @error if @error
+          @value
+        end
+
+        def finish(value: nil, error: nil)
+          @value = value
+          @error = error
+          @done = true
+          @condition.signal
+        end
+      end
+      private_constant :Flight
+
+      attr_reader :bootstrap_servers, :client_id
+
+      # `parent` is the task that owns connection reader fibers (default: the task constructing the cluster).
+      def initialize(bootstrap_servers:, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
+        request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: Connection::MAX_FRAME_SIZE,
+        metadata_min_age: 5, metadata_max_age: 300, clock: MONOTONIC_CLOCK, parent: Async::Task.current?)
+        @bootstrap_servers = self.class.parse_servers(bootstrap_servers).freeze
+        @client_id = client_id
+        @metadata_min_age = metadata_min_age
+        @metadata_max_age = metadata_max_age
+        @clock = clock
+        @metadata = nil
+        @full = false
+        @flight = nil
+        @pool = ConnectionPool.new do |host, port, node_id|
+          Connection.new(host, port, node_id: node_id, client_id: client_id, socket_factory: socket_factory,
+            connect_timeout: connect_timeout, request_timeout_overhead: request_timeout_overhead,
+            max_in_flight: max_in_flight, max_frame_size: max_frame_size, parent: parent)
+        end
+      end
+
+      # "host:port" strings, an Array of them, or a comma separated String -> [[host, port], ...].
+      def self.parse_servers(servers)
+        list = servers.is_a?(String) ? servers.split(",") : Array(servers)
+        parsed = list.map(&:strip).reject(&:empty?).map do |entry|
+          match = entry.match(/\A(?:\[(?<host>[^\]]+)\]|(?<host>[^:]+))(?::(?<port>\d+))?\z/) or
+            raise ArgumentError, "invalid bootstrap server #{entry.inspect} (expected host:port)"
+          [match[:host], Integer(match[:port] || DEFAULT_PORT)]
+        end
+        raise ArgumentError, "bootstrap_servers is empty" if parsed.empty?
+        parsed
+      end
+
+      # A connected Connection to a broker (by node id) for the given purpose.
+      def connection(node_id, purpose: :normal)
+        broker = broker(node_id)
+        @pool.checkout(broker.host, broker.port, purpose: purpose, node_id: node_id)
+      end
+
+      def request(node_id, message, purpose: :normal, version: nil, timeout: nil)
+        connection(node_id, purpose: purpose).request(message, version: version, timeout: timeout)
+      end
+
+      # Cached metadata; fetched on first use and again once older than `metadata_max_age`.
+      def metadata
+        refresh_metadata!(force: true) if @metadata.nil? || age(@metadata) >= @metadata_max_age
+        @metadata
+      end
+
+      # Fetches fresh metadata for `topics` (nil = all topics). Returns the cached snapshot instead when the
+      # last refresh is younger than `metadata_min_age` and already covers the topics, unless `force`.
+      def refresh_metadata!(topics: nil, force: false)
+        topics = topics&.map(&:to_s)&.uniq
+        return @flight.wait if @flight
+        return @metadata if !force && @metadata && fresh?(topics)
+        run_refresh(topics)
+      end
+
+      def brokers = metadata.brokers.values
+      def topics = metadata.topics.values
+      def topic(name) = metadata.topics[name]
+
+      def broker(node_id)
+        metadata.brokers.fetch(node_id) do
+          raise Errors.exception_for(8, "node #{node_id} is not in the cluster metadata")
+        end
+      end
+
+      # The leader Broker of a partition. Raises a (retriable) Errors:: error when the topic or partition is
+      # unknown or has no leader; the caller should refresh metadata and retry.
+      def leader_for(topic_name, partition)
+        snapshot = metadata
+        what = "#{topic_name}-#{partition}"
+        topic = snapshot.topics[topic_name] or
+          raise Errors.exception_for(3, "topic #{topic_name.inspect} is not in the cached metadata")
+        Errors.raise_for(topic.error_code, "topic #{topic_name.inspect}")
+        info = topic.partition(partition) or raise Errors.exception_for(3, "partition #{what} does not exist")
+        unless info.leader?
+          raise Errors.exception_for(info.error_code.zero? ? 5 : info.error_code, "partition #{what} has no leader")
+        end
+        snapshot.brokers.fetch(info.leader) do
+          raise Errors.exception_for(8, "leader #{info.leader} of #{what} is not in the cluster metadata")
+        end
+      end
+
+      def close
+        @pool.close
+        self
+      end
+
+      def closed? = @pool.closed?
+
+      private
+
+      def age(snapshot) = @clock.call - snapshot.fetched_at
+
+      def fresh?(topics)
+        covered = topics.nil? ? @full : topics.all? {|name| @metadata.topics.key?(name)}
+        covered && age(@metadata) < @metadata_min_age
+      end
+
+      def run_refresh(topics)
+        flight = @flight = Flight.new
+        completed = false
+        begin
+          update = ClusterMetadata.from_response(fetch_metadata(topics), fetched_at: @clock.call)
+          if topics.nil? || @metadata.nil?
+            @metadata = update
+            @full = topics.nil?
+          else
+            @metadata = @metadata.merge_topics(update)
+          end
+          completed = true
+          flight.finish(value: @metadata)
+          @metadata
+        rescue StandardError => e
+          completed = true
+          flight.finish(error: e)
+          raise
+        ensure
+          flight.finish(error: Error.new("metadata refresh was interrupted")) unless completed
+          @flight = nil
+        end
+      end
+
+      # Tries open connections, known brokers, then the bootstrap list, in that order.
+      def fetch_metadata(topics)
+        failures = []
+        candidate_addresses.each do |host, port|
+          connection = @pool.checkout(host, port)
+          response = connection.request(metadata_request(topics))
+          Errors.raise_for(response.error_code, "Metadata request to #{host}:#{port}")
+          return response
+        rescue ConnectionError => e
+          failures << ["#{host}:#{port}", e]
+        end
+        raise NoBrokerAvailableError.new(failures)
+      end
+
+      def candidate_addresses
+        open = @pool.open_connections(purpose: :normal).map {|c| [c.host, c.port]}
+        known = @metadata ? @metadata.brokers.values.map {|b| [b.host, b.port]} : []
+        (open + known + @bootstrap_servers).uniq
+      end
+
+      def metadata_request(topics)
+        klass = Protocol::Messages::MetadataRequest
+        names = topics&.map {|name| klass::MetadataRequestTopic.new(name: name)}
+        klass.new(topics: names, allow_auto_topic_creation: false)
+      end
+    end
+  end
+end
