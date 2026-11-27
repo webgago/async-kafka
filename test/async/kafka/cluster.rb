@@ -226,6 +226,49 @@ describe "Async::Kafka::Cluster" do
     end
   end
 
+  it "dials the bootstrap list again when every known broker is unreachable on refresh" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      dead = dead_port
+      resp = AKCL::Protocol::Messages::MetadataResponse
+      # The metadata advertises node 1 at a dead address, so the only way back in is the bootstrap list.
+      broker.on(3) do
+        resp.new(
+          brokers: [resp::MetadataResponseBroker.new(node_id: 1, host: "127.0.0.1", port: dead)],
+          topics: [resp::MetadataResponseTopic.new(name: "t", partitions: [
+            resp::MetadataResponsePartition.new(partition_index: 0, leader_id: 1)
+          ])]
+        )
+      end
+      cluster = cluster_for(broker)
+      cluster.metadata
+      expect(cluster.brokers.map(&:port)).to be == [dead]
+      expect(broker.connections_accepted).to be == 1
+
+      refreshed = cluster.refresh_metadata!(force: true)
+      expect(refreshed.topics.keys).to be == ["t"]
+      expect(broker.requests_for(3).size).to be == 2
+      expect(broker.connections_accepted).to be == 2 # a fresh bootstrap connection after the known node failed
+      cluster.close
+    end
+  end
+
+  it "reports both the known broker and the bootstrap address when nothing is reachable on refresh" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      dead = dead_port
+      resp = AKCL::Protocol::Messages::MetadataResponse
+      broker.on(3) do
+        resp.new(brokers: [resp::MetadataResponseBroker.new(node_id: 1, host: "127.0.0.1", port: dead)], topics: [])
+      end
+      cluster = cluster_for(broker)
+      cluster.metadata
+      broker.stop
+      error = outcome_of {cluster.refresh_metadata!(force: true)}
+      expect(error).to be_a(AKCL::NoBrokerAvailableError)
+      expect(error.failures.map(&:first)).to be == ["127.0.0.1:#{dead}", broker.address]
+      cluster.close
+    end
+  end
+
   it "keeps separate connections per node and purpose, never sharing the bootstrap connection" do
     FakeBroker.run(topics: {"t" => 1}) do |broker|
       cluster = cluster_for(broker)
