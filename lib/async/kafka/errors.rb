@@ -84,6 +84,9 @@ module Async
 
     # --- Producer errors (client side; broker rejections are Errors::* KafkaErrors) ---
 
+    # Conflicting or invalid producer settings (an ArgumentError, so `rescue ArgumentError` still works).
+    class ConfigError < ArgumentError; end
+
     # The producer was used outside an Async reactor.
     class ReactorRequiredError < Error; end
 

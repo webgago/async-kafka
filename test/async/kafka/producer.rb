@@ -44,24 +44,30 @@ describe "Async::Kafka::Producer" do
       end
     end
 
-    it "mirrors Java's idempotence rules: automatic when compatible, an error when asked for explicitly" do
+    it "is idempotent by default, and an explicit conflicting setting must come with idempotent: false" do
       Sync do
         auto = PK::Producer.new(bootstrap_servers: "127.0.0.1:1")
         expect(auto.idempotent?).to be == true
         auto.close(flush: false)
+        explicit_all = PK::Producer.new(bootstrap_servers: "127.0.0.1:1", acks: :all)
+        expect(explicit_all.idempotent?).to be == true
+        explicit_all.close(flush: false)
 
-        quiet = PK::Producer.new(bootstrap_servers: "127.0.0.1:1", acks: 1)
-        expect(quiet.idempotent?).to be == false
-        quiet.close(flush: false)
-
-        [{acks: 1}, {acks: 0}, {retries: 0}, {max_in_flight: 6}].each do |options|
-          error = pt_outcome {PK::Producer.new(bootstrap_servers: "127.0.0.1:1", idempotent: true, **options)}
-          expect(error).to be_a(ArgumentError)
-          expect(error.message).to be(:include?, "idempotent: false")
+        [[{acks: 1}, "acks: 1"], [{acks: 0}, "acks: 0"], [{retries: 0}, "retries: 0"],
+         [{max_in_flight: 6}, "max_in_flight: 6"]].each do |options, named|
+          [nil, true].each do |requested|
+            error = pt_outcome {PK::Producer.new(bootstrap_servers: "127.0.0.1:1", idempotent: requested, **options)}
+            expect(error).to be_a(PK::ConfigError)
+            expect(error).to be_a(ArgumentError)
+            expect(error.message).to be(:include?, named)
+            expect(error.message).to be(:include?, "idempotent: false")
+          end
         end
-        off = PK::Producer.new(bootstrap_servers: "127.0.0.1:1", idempotent: false, acks: 1, max_in_flight: 10)
-        expect(off.idempotent?).to be == false
-        off.close(flush: false)
+        [{acks: 1}, {acks: 0}, {retries: 0}, {max_in_flight: 10}].each do |options|
+          off = PK::Producer.new(bootstrap_servers: "127.0.0.1:1", idempotent: false, **options)
+          expect(off.idempotent?).to be == false
+          off.close(flush: false)
+        end
       end
     end
   end

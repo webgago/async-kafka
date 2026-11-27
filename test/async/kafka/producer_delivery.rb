@@ -253,7 +253,7 @@ describe "Async::Kafka::Producer delivery" do
 
   describe "acks" do
     it "acks=0 reads no response and completes the records right after the write (offset -1)" do
-      pt_run(topics: {"t" => 1}, acks: 0) do |producer, broker|
+      pt_run(topics: {"t" => 1}, acks: 0, idempotent: false) do |producer, broker|
         expect(producer.idempotent?).to be == false
         reports = 3.times.map {|i| producer.produce("t", "v#{i}", partition: 0).wait(timeout: 2)}
         expect(reports.map(&:offset)).to be == [-1, -1, -1]
@@ -265,7 +265,7 @@ describe "Async::Kafka::Producer delivery" do
     end
 
     it "acks=1 sends acks 1 and reports the broker's offsets" do
-      pt_run(topics: {"t" => 1}, acks: 1) do |producer, broker|
+      pt_run(topics: {"t" => 1}, acks: 1, idempotent: false) do |producer, broker|
         expect(producer.idempotent?).to be == false
         reports = 2.times.map {|i| producer.produce("t", "v#{i}").wait(timeout: 2)}
         expect(reports.map(&:offset)).to be == [0, 1]

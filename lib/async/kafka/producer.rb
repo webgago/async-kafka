@@ -35,7 +35,7 @@ module Async
     # with ProducerClosedError: a DeliveryHandle always settles.
     #
     # Delivery semantics:
-    # * `idempotent: true` (the default when the other settings allow it; Java's rule) acquires a producer id
+    # * `idempotent: true` (the default; conflicting explicit settings raise ConfigError unless you pass idempotent: false) acquires a producer id
     #   and sends every batch with a sequence number that never changes on retry, so retries cannot duplicate or
     #   reorder records. It requires `acks: :all`, `retries > 0` and `max_in_flight <= 5`.
     # * Without idempotence at most one request per partition is in flight, so retries keep the order, but a
@@ -50,6 +50,9 @@ module Async
       TOPIC_NAME = /\A[a-zA-Z0-9._-]{1,249}\z/
       ACKS = {all: -1, "all" => -1, -1 => -1, 1 => 1, 0 => 0}.freeze
       MAX_IDEMPOTENT_IN_FLIGHT = 5
+      # Default of `acks:`, so an explicit `acks: :all` and an omitted one can be told apart.
+      ACKS_UNSET = Object.new.freeze
+      private_constant :ACKS_UNSET
 
       # @api private -- read by the sender fibers.
       attr_reader :cluster, :accumulator, :idempotence, :clock, :random, :acks, :retries, :request_timeout,
@@ -81,7 +84,7 @@ module Async
       # partitioner::        see Async::Kafka::Partitioner (default Partitioner::Default.new)
       # max_in_flight::      requests in flight per broker (and, with idempotence, batches per partition)
       # metadata_wait::      seconds `produce` waits for the metadata of a topic it has not seen yet
-      def initialize(bootstrap_servers: nil, cluster: nil, client_id: "async-kafka-producer", acks: :all,
+      def initialize(bootstrap_servers: nil, cluster: nil, client_id: "async-kafka-producer", acks: ACKS_UNSET,
         idempotent: nil, linger: 0.01, max_batch_bytes: 1_000_000, max_message_bytes: nil,
         max_buffered_records: 50_000, max_buffered_bytes: 64 * 1024 * 1024, max_request_bytes: 8_000_000,
         retries: INT32_MAX, delivery_timeout: 120, request_timeout: 30, compression: :none, partitioner: nil,
@@ -92,7 +95,9 @@ module Async
         raise ArgumentError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
         raise ArgumentError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
 
-        @acks = ACKS.fetch(acks) {raise ArgumentError, "acks must be :all, 1 or 0 (got #{acks.inspect})"}
+        acks_given = !ACKS_UNSET.equal?(acks)
+        acks = :all unless acks_given
+        @acks = ACKS.fetch(acks) {raise ConfigError, "acks must be :all, 1 or 0 (got #{acks.inspect})"}
         positive!(:linger, linger, allow_zero: true)
         positive!(:max_batch_bytes, max_batch_bytes)
         positive!(:max_buffered_records, max_buffered_records)
@@ -117,7 +122,7 @@ module Async
         rescue ArgumentError, KeyError, Protocol::Error => e
           raise ArgumentError, "unknown compression #{compression.inspect}: #{e.message}"
         end
-        @idempotent = resolve_idempotence(idempotent, retries, max_in_flight)
+        @idempotent = resolve_idempotence(idempotent, retries, max_in_flight, acks_given)
 
         @retries = retries
         @request_timeout = request_timeout
@@ -290,19 +295,21 @@ module Async
         raise ArgumentError, "#{name} must be #{allow_zero ? "zero or " : ""}a positive number (got #{value.inspect})" unless ok
       end
 
-      # Java's rule: unset = on when compatible, explicitly on = error when not.
-      def resolve_idempotence(requested, retries, max_in_flight)
+      # Unset means on. Any conflicting setting the caller wrote down (an explicit acks other than :all,
+      # retries: 0, max_in_flight above 5) is an error unless they also pass `idempotent: false`; a default
+      # never conflicts.
+      def resolve_idempotence(requested, retries, max_in_flight, acks_given)
+        return false if requested == false
         conflicts = []
-        conflicts << "acks must be :all (got #{@acks == -1 ? ":all" : @acks})" unless @acks == -1
-        conflicts << "retries must be greater than 0" unless retries.positive?
-        conflicts << "max_in_flight must be at most #{MAX_IDEMPOTENT_IN_FLIGHT} (got #{max_in_flight})" if
+        conflicts << "acks: #{@acks == -1 ? ":all" : @acks} (idempotence needs acks: :all)" if acks_given && @acks != -1
+        conflicts << "retries: #{retries} (idempotence needs retries greater than 0)" unless retries.positive?
+        conflicts << "max_in_flight: #{max_in_flight} (idempotence allows at most #{MAX_IDEMPOTENT_IN_FLIGHT})" if
           max_in_flight > MAX_IDEMPOTENT_IN_FLIGHT
-        return conflicts.empty? if requested.nil?
-        if requested && !conflicts.empty?
-          raise ArgumentError, "idempotent: true conflicts with the other settings: #{conflicts.join("; ")} " \
-            "(pass idempotent: false to turn idempotence off)"
+        unless conflicts.empty?
+          raise ConfigError, "idempotence is #{requested ? "enabled" : "on by default"} but conflicts with " \
+            "#{conflicts.join("; ")}: pass idempotent: false or change the option"
         end
-        requested
+        true
       end
 
       # ---- produce helpers ----

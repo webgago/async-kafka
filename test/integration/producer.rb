@@ -150,8 +150,8 @@ if ENV["KAFKA_BOOTSTRAP"]
       {name: "idempotent acks=all", options: {}, idempotent: true},
       {name: "idempotent gzip", options: {compression: :gzip}, idempotent: true, codec: "gzip"},
       {name: "non-idempotent acks=all", options: {idempotent: false}, idempotent: false},
-      {name: "acks=1", options: {acks: 1}, idempotent: false},
-      {name: "acks=0", options: {acks: 0}, idempotent: false, offsets: false}
+      {name: "acks=1", options: {acks: 1, idempotent: false}, idempotent: false},
+      {name: "acks=0", options: {acks: 0, idempotent: false}, idempotent: false, offsets: false}
     ].each do |scenario|
       it "stores the batches the way the broker's own tools see them: #{scenario[:name]}" do
         topic = it_create_topic(it_unique_topic("m5-dump"), 2)

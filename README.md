@@ -77,7 +77,7 @@ Sync do
   producer = Async::Kafka::Producer.new(
     bootstrap_servers: "localhost:9092",
     acks: :all,           # :all (default), 1 or 0
-    idempotent: true,     # default when acks/retries/max_in_flight allow it; needs acks: :all
+    idempotent: true,     # the default; needs acks: :all, retries > 0, max_in_flight <= 5
     linger: 0.01,         # seconds a batch may wait for more records
     compression: :gzip    # :none (default), :gzip, or a codec you registered
   )
@@ -92,6 +92,8 @@ end
 
 * `produce` only appends to a bounded in-memory buffer; it waits (the calling fiber, never the reactor) while
   `max_buffered_records`/`max_buffered_bytes` are reached (`max_block:` turns that into `BufferFullError`).
+  Combining another `acks:` (1 or 0), `retries: 0` or `max_in_flight` above 5 with the default idempotence raises
+  `ConfigError`: also pass `idempotent: false` (or change the option).
   A block given to `produce` is called with the handle when the record is delivered or failed (in its own
   fiber, so it may call `close`).
 * Partitioning: keyed records go to `murmur2(key) % partition_count` exactly like the Java client's default
