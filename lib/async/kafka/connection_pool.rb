@@ -4,9 +4,9 @@ require_relative "connection"
 
 module Async
   module Kafka
-    # Connections keyed by [host, port, purpose]. Separate purposes get separate TCP connections so a long
-    # poll (:fetch) or a group join (:group) never queues behind ordinary traffic. Keyed by address rather
-    # than node id so a bootstrap address and the same broker discovered via metadata share one connection.
+    # Connections under caller-chosen keys. The cluster uses [node_id, purpose] for brokers found via
+    # metadata (separate purposes get separate TCP connections so a long poll never queues behind ordinary
+    # traffic) and [:bootstrap, host, port] for bootstrap addresses, which are never shared with node ids.
     class ConnectionPool
       PURPOSES = %i[normal fetch produce group].freeze
 
@@ -18,10 +18,8 @@ module Async
         @closed = false
       end
 
-      # A connected Connection, dialing (once, even for concurrent callers) if there is none usable.
-      def checkout(host, port, purpose: :normal, node_id: nil)
-        raise ArgumentError, "unknown purpose #{purpose.inspect}" unless PURPOSES.include?(purpose)
-        key = [host, port, purpose]
+      # A connected Connection for `key`, dialing (once, even for concurrent callers) if there is none usable.
+      def checkout(key, host, port, node_id: nil)
         @locks[key].synchronize do
           raise ConnectionClosedError.new("connection pool is closed", host: host, port: port, request_sent: false) if @closed
           connection = @connections[key]
@@ -33,9 +31,11 @@ module Async
         end
       end
 
-      # Connections currently open, optionally for one purpose.
-      def open_connections(purpose: nil)
-        @connections.select {|(_, _, p), c| (purpose.nil? || p == purpose) && c.connected?}.values
+      # Closes and forgets every connection whose key matches the block.
+      def close_where
+        doomed = @connections.select {|key, _| yield key}
+        doomed.each_key {|key| @connections.delete(key)}
+        doomed.each_value(&:close)
       end
 
       def size = @connections.size

@@ -101,8 +101,10 @@ Milestones 2 and 3 are independent and can run in parallel.
 - One reader fiber per connection; writes are serialised by a mutex rather than a writer fiber (same ordering
   guarantee, no extra fiber). Responses are matched by correlation id; an unknown id is fatal.
 - An ApiVersions request answered with error 35 is decoded as a v0 body (KIP-511) and retried at the broker's max.
-- The pool is keyed by `[host, port, purpose]` (not node id) so a bootstrap address and the same broker found via
-  metadata share a connection.
+- The pool is keyed by `[node_id, purpose]` for brokers found via metadata and `[:bootstrap, host, port]` for
+  bootstrap addresses, which are never shared. A bootstrap connection is closed once it has delivered metadata (and
+  dialed again only if every known broker is unreachable). If a refresh shows a node at a new host:port (or gone),
+  that node's connections are closed and reopened lazily.
 - `Retry.run(idempotent: true)` also retries errors that may have reached the broker (`maybe_delivered?`).
 - Error table generated from `Errors.java` 4.0.0; retriable = exception class descends from `RetriableException`.
 - Verified live against Kafka 4.0.0 (`rake test:integration`).
