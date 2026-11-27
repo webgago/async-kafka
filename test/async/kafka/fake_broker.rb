@@ -36,7 +36,8 @@ class FakeBroker
 
     # topics: {"name" => partition_count | [leader_node_id, ...]} (-1 = no leader). Counts are led by the
     # first broker that joins.
-    def initialize(topics)
+    def initialize(topics, strict_first_sequence: true)
+      @strict_first_sequence = strict_first_sequence
       @topics = topics.transform_values {|v| v.is_a?(Integer) ? v : v.dup}
       @brokers = []
       @logs = Hash.new {|h, k| h[k] = []}
@@ -62,7 +63,7 @@ class FakeBroker
       base = log.size
       batches.each do |batch|
         if batch.producer_id >= 0
-          state = (@producers[[topic, partition, batch.producer_id]] ||= {next: 0, seen: {}})
+          state = (@producers[[topic, partition, batch.producer_id]] ||= {next: @strict_first_sequence ? 0 : batch.base_sequence, seen: {}})
           if batch.base_sequence != state[:next]
             return [46, state[:seen][batch.base_sequence]] if state[:seen].key?(batch.base_sequence)
             return [45, -1]
@@ -84,7 +85,7 @@ class FakeBroker
   Protocol = Async::Kafka::Protocol
 
   attr_reader :port, :requests, :max_pending, :connections_accepted, :node_id, :directory, :produce_calls
-  attr_accessor :produce_hook
+  attr_accessor :produce_hook, :throttle_ms
 
   # topics: {"name" => partition_count}; api_versions_max: highest ApiVersions version it understands.
   def initialize(node_id: 1, topics: {}, api_versions_max: 3, ranges: nil, directory: nil)
@@ -308,6 +309,6 @@ class FakeBroker
     end
     return Disconnect.new if action.equal?(ApplyThenDisconnect)
     return NoReply.new if message.acks.zero?
-    Messages::ProduceResponse.new(responses: results)
+    Messages::ProduceResponse.new(responses: results, throttle_time_ms: @throttle_ms || 0)
   end
 end
