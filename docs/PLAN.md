@@ -99,6 +99,6 @@ Milestones 2 and 3 are independent and can run in parallel.
 ## 7. Unverified
 
 - Snappy's Xerial framing and which lz4 gem to use.
-- CRC-32C: resolved for now with a table-driven slice-by-8 in pure Ruby (`CRC32C.implementation=` can swap in a native one). Real-broker comparison against `kafka-dump-log` (milestone 3) is still pending: Docker was not running.
+- CRC-32C: resolved for now with a table-driven slice-by-8 in pure Ruby (`CRC32C.implementation=` can swap in a native one). Verified against real Kafka 4.0.0 segments (`test/async/kafka/broker_fixtures.rb`).
 - The default `group.version` for KIP-848 on 4.0 brokers.
 - The kafkajs consumer and the transaction code were not read in full.
