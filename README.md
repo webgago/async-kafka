@@ -20,6 +20,25 @@ bundle exec rake kafka:schemas:generate   # rewrites lib/async/kafka/protocol/me
 The set of APIs is the `APIS` list in `lib/async/kafka/protocol/codegen/apis.rb`. Generated files are
 derived from Apache-2.0 licensed definitions; see `NOTICE`.
 
+## Record batches
+
+`Async::Kafka::RecordBatch` encodes and decodes Kafka RecordBatch v2 (magic 2) with a pure-Ruby CRC-32C
+(`Async::Kafka::CRC32C`, slice-by-8) and pluggable compression (`Async::Kafka::Compression`). Gzip is built in;
+register snappy, lz4 or zstd yourself:
+
+```ruby
+Async::Kafka::Compression.register(:snappy, id: 2) do |codec|
+  codec.compress {|data| Snappy.deflate(data)}
+  codec.decompress {|data| Snappy.inflate(data)}
+end
+
+bytes = Async::Kafka::RecordBatch.build([Async::Kafka::Record.new(key: "k", value: "v")], compression: :gzip)
+Async::Kafka::RecordBatch.decode_all(fetch_records_bytes) # => {batches: [...], partial: false}
+```
+
+`decode_all` skips a trailing truncated batch (`partial: true`), raises `Protocol::CorruptBatchError` on a CRC
+mismatch and enforces a decompressed-size limit (256 MiB by default).
+
 ## Tests
 
 ```sh
