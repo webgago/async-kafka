@@ -65,6 +65,63 @@ the connection), ApiVersions negotiation with the v0 fallback, and a `socket_fac
 Broker error codes are `Async::Kafka::Errors` (generated from Kafka's `Errors.java`; `rake kafka:errors:fetch
 kafka:errors:generate`); transport failures are `Async::Kafka::ConnectionError` subclasses.
 
+## Producer
+
+A fiber-based producer with batching, Java-compatible partitioning, `acks`, retries and idempotence. It must be
+created and used inside an Async reactor (`Sync { ... }`); outside one it raises `ReactorRequiredError`.
+
+```ruby
+require "async/kafka"
+
+Sync do
+  producer = Async::Kafka::Producer.new(
+    bootstrap_servers: "localhost:9092",
+    acks: :all,           # :all (default), 1 or 0
+    idempotent: true,     # default when acks/retries/max_in_flight allow it; needs acks: :all
+    linger: 0.01,         # seconds a batch may wait for more records
+    compression: :gzip    # :none (default), :gzip, or a codec you registered
+  )
+
+  handle = producer.produce("orders", "payload", key: "order-1", headers: {"trace" => "abc"})
+  report = handle.wait             # => DeliveryReport(topic:, partition:, offset:, timestamp:) or raises
+  producer.produce_sync("orders", "another", key: "order-2")   # produce + wait
+  producer.flush                   # everything buffered so far is delivered or failed
+  producer.close                   # flush, stop the fibers, close the connections (idempotent)
+end
+```
+
+* `produce` only appends to a bounded in-memory buffer; it waits (the calling fiber, never the reactor) while
+  `max_buffered_records`/`max_buffered_bytes` are reached (`max_block:` turns that into `BufferFullError`).
+  A block given to `produce` is called with the handle when the record is delivered or failed (in its own
+  fiber, so it may call `close`).
+* Partitioning: keyed records go to `murmur2(key) % partition_count` exactly like the Java client's default
+  partitioner (`Partitioner::Murmur2`); keyless records stick to one partition per batch, then rotate over the
+  partitions that have a leader. Also `Partitioner::RoundRobin`, `Partitioner::Manual`, any callable
+  `(topic:, key:, value:, partition_count:, available_partitions:) -> Integer`, or an explicit `partition:`.
+* One sender fiber per broker puts the batches of all its partitions into one Produce request. Without
+  idempotence at most one request per partition is in flight; with it up to `max_in_flight` (5), and a retried
+  batch is resent byte for byte (same producer id, epoch and sequence) before any later batch.
+* Retriable errors refresh the metadata (once for many concurrent failures) and retry with jittered backoff
+  until `delivery_timeout`, then the records fail with `DeliveryTimeoutError` (carrying `last_error`).
+  Non-retriable errors fail only the records of that batch, with the matching `Async::Kafka::Errors::*` class.
+* A request whose outcome is unknown (the connection broke after it was sent): with idempotence it is resent
+  and the broker's duplicate detection keeps exactly-once per partition; without it `retry_ambiguous: true`
+  (default) retries, so a record can be stored twice (at least once), and `false` fails those records with the
+  `ConnectionError` (at most once). A `DUPLICATE_SEQUENCE_NUMBER` answer counts as success; its offset is -1
+  when the broker does not say where the batch is. With `acks: 0` the broker sends no response, so records
+  complete as soon as they are written, with offset -1.
+* If the broker forgets the producer id (`UNKNOWN_PRODUCER_ID`, `INVALID_PRODUCER_EPOCH`, `PRODUCER_FENCED`, an
+  unexplained `OUT_OF_ORDER_SEQUENCE_NUMBER`, or a batch that failed or timed out after it may have reached the
+  broker) the producer stops sending, waits for the requests in flight, obtains a new producer id with
+  `InitProducerId`, restarts every partition's sequence at 0 and resends the queued batches in their old order.
+  Per-partition order is kept; a record the broker had already stored under the old id can be delivered a second
+  time. After 5 resets in a row without an acknowledged batch the producer fails with `ProducerFatalError`.
+* `close(flush: false)` (or a stopped reactor) fails what is pending with `ProducerClosedError`; a handle always
+  settles. The producer's fibers are transient children of the task that created it.
+
+Topics are not auto-created: producing to an unknown topic waits up to `metadata_wait` seconds (default 60) for
+it to appear, then raises `Errors::UnknownTopicOrPartition`.
+
 ## Tests
 
 ```sh
@@ -81,3 +138,17 @@ docker compose down -v
 
 Any broker works (`KAFKA_BOOTSTRAP=host:port`); the tests create the 3-partition topic `async-kafka-it`
 (`KAFKA_TEST_TOPIC` to rename) themselves and assume the broker advertises `localhost:9092`.
+
+The producer integration tests (`test/integration/producer.rb`) read records back with the broker's own
+`kafka-console-consumer.sh` and `kafka-dump-log.sh`, which run inside its Docker container. Name the container
+to enable those checks (without it only the client-side checks run):
+
+```sh
+docker compose up -d
+KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration
+# also restart the broker in the middle of a produce run (restarts that container!):
+KAFKA_RESTART_TEST=1 KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration
+```
+
+`KAFKA_LOG_DIR` (default `/tmp/kafka-logs`, the apache/kafka image's) tells the tests where the segments live;
+segments are copied into a temporary directory and removed afterwards.
