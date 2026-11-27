@@ -21,7 +21,7 @@ Gem::Specification.new do |spec|
   }
 
   spec.files = Dir.glob("lib/**/*", base: __dir__).select {|path| File.file?(File.join(__dir__, path))} +
-    %w[README.md LICENSE]
+    %w[README.md LICENSE NOTICE]
   spec.required_ruby_version = ">= 3.3"
 
   spec.add_dependency "async", "~> 2.0"
