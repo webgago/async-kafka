@@ -1,0 +1,243 @@
+# frozen_string_literal: true
+
+require "async"
+
+require_relative "../errors"
+require_relative "../retry"
+require_relative "delivery"
+require_relative "wakeup"
+
+module Async
+  module Kafka
+    class Producer
+      # One fiber per broker (partition leader): takes the sendable batches of all partitions that broker
+      # leads, sends them in one Produce request (up to `max_in_flight` requests at a time, each in its own
+      # child fiber) and decides what every answer means for each batch: delivered, retried or failed.
+      class Sender
+        DUPLICATE_SEQUENCE_NUMBER = 46
+        OUT_OF_ORDER_SEQUENCE_NUMBER = 45
+        # After these the producer id (or its epoch) is no good any more: reset it (see Producer).
+        RESET_CODES = [47, 59, 90].freeze # INVALID_PRODUCER_EPOCH, UNKNOWN_PRODUCER_ID, PRODUCER_FENCED
+        # Errors that mean our idea of the partition leader is stale.
+        STALE_METADATA_CODES = [3, 5, 6, 8, 9, 74, 75, 100].freeze # UNKNOWN_TOPIC_OR_PARTITION ... UNKNOWN_TOPIC_ID
+        UNKNOWN_SERVER_ERROR = -1
+        PRODUCE = Protocol::Messages::ProduceRequest
+
+        attr_reader :node_id
+
+        def initialize(producer, node_id)
+          @producer = producer
+          @node_id = node_id
+          @wakeup = Wakeup.new
+          @requests = 0
+          @throttled_until = 0
+        end
+
+        def start(parent)
+          @task = parent.async(annotation: "kafka sender #{@node_id}") {run}
+          self
+        end
+
+        def wake = @wakeup.set
+        def stop = @task&.stop
+        def inflight_requests = @requests
+
+        private
+
+        def run
+          loop do
+            pause = @throttled_until - clock
+            sleep(pause) if pause.positive?
+            batches = next_batches
+            if batches.empty?
+              @wakeup.wait
+              next
+            end
+            @requests += 1
+            Async::Task.current.async(annotation: "kafka produce #{@node_id}") do
+              deliver(batches)
+            ensure
+              @requests -= 1
+              @wakeup.set
+              @producer.wake
+            end
+          end
+        rescue StandardError => e
+          @producer.fatal!(e)
+        end
+
+        def next_batches
+          return [] if @requests >= @producer.max_in_flight
+          return [] if @producer.idempotence.enabled? && !@producer.idempotence.ready?
+          @producer.accumulator.drain(@node_id, now: clock, max_bytes: @producer.max_request_bytes,
+            partition_limit: @producer.partition_limit, identity: identity)
+        end
+
+        def identity = @producer.idempotence.enabled? ? @producer.idempotence : nil
+        def clock = @producer.clock.call
+
+        def deliver(batches)
+          connection = @producer.cluster.connection(@node_id, purpose: :produce)
+          version = connection.version_for(PRODUCE)
+          request = build_request(batches)
+          if @producer.acks.zero?
+            connection.request(request, version: version, response: false)
+            acknowledge_unconfirmed(batches)
+          else
+            handle_response(batches, connection.request(request, version: version))
+          end
+        rescue ConnectionError => e
+          connection_failed(batches, e)
+        rescue UnsupportedVersionError => e
+          batches.each {|batch| fail_batch(batch, e, applied: false)}
+        rescue Error => e # e.g. the leader vanished from the metadata between draining and sending
+          batches.each {|batch| retry_or_fail(batch, e, refresh: true)}
+        rescue StandardError => e
+          @producer.fatal!(e)
+        end
+
+        def build_request(batches)
+          topics = batches.group_by(&:topic).map do |name, group|
+            data = group.map do |batch|
+              PRODUCE::PartitionProduceData.new(index: batch.partition, records: batch.encoded)
+            end
+            PRODUCE::TopicProduceData.new(name: name, partition_data: data)
+          end
+          PRODUCE.new(transactional_id: nil, acks: @producer.acks, timeout_ms: (@producer.request_timeout * 1000).to_i,
+            topic_data: topics)
+        end
+
+        # acks=0: the broker sends no response, so a completed write is all the confirmation there is.
+        def acknowledge_unconfirmed(batches)
+          batches.each do |batch|
+            @producer.accumulator.inflight_done(batch)
+            @producer.accumulator.settle_batch(batch) do |entry, _|
+              DeliveryReport.new(topic: batch.topic, partition: batch.partition, offset: -1,
+                timestamp: entry.record.timestamp)
+            end
+          end
+        end
+
+        def handle_response(batches, response)
+          by_partition = {}
+          response.responses.each do |topic|
+            topic.partition_responses.each {|part| by_partition[[topic.name, part.index]] = part}
+          end
+          batches.each do |batch|
+            result = by_partition[[batch.topic, batch.partition]]
+            if result
+              handle_partition(batch, result)
+            else
+              error = Errors.exception_for(UNKNOWN_SERVER_ERROR, "#{batch}: the broker's Produce response omitted the partition")
+              fail_batch(batch, error, applied: false)
+            end
+          end
+          throttle = response.throttle_time_ms
+          @throttled_until = clock + throttle / 1000.0 if throttle.positive?
+        end
+
+        def handle_partition(batch, result)
+          code = result.error_code
+          return delivered(batch, result.base_offset, result.log_append_time_ms) if code.zero?
+          return delivered(batch, result.base_offset, -1) if code == DUPLICATE_SEQUENCE_NUMBER && idempotent?
+
+          error = broker_error(batch, result)
+          queue = @producer.accumulator.queue_of(batch)
+          if RESET_CODES.include?(code) && idempotent?
+            reset_and_retry(batch, error)
+          elsif code == OUT_OF_ORDER_SEQUENCE_NUMBER && idempotent?
+            # An earlier batch of this partition has not been acknowledged yet (it failed or is being resent):
+            # ours simply arrived too early. Otherwise the broker disagrees with us about the sequence.
+            if batch.base_sequence == queue.acked_sequence
+              reset_and_retry(batch, error)
+            else
+              retry_or_fail(batch, error)
+            end
+          elsif Errors.for_code(code).retriable?
+            retry_or_fail(batch, error, refresh: STALE_METADATA_CODES.include?(code))
+          else
+            fail_batch(batch, error, applied: false)
+          end
+        end
+
+        def idempotent? = @producer.idempotence.enabled?
+
+        def broker_error(batch, result)
+          detail = "#{batch} (#{batch.size} records)"
+          detail += ": #{result.error_message}" if result.error_message && !result.error_message.empty?
+          Errors.exception_for(result.error_code, detail)
+        end
+
+        # ---- outcomes ----
+
+        # `base_offset` < 0 means the broker did not tell us (duplicate): offsets are reported as -1.
+        def delivered(batch, base_offset, log_append_time)
+          accumulator = @producer.accumulator
+          accumulator.inflight_done(batch)
+          accumulator.queue_of(batch).acked_sequence = batch.end_sequence if batch.sequenced?
+          @producer.idempotence.progress!
+          accumulator.settle_batch(batch) do |entry, index|
+            DeliveryReport.new(topic: batch.topic, partition: batch.partition,
+              offset: base_offset.negative? ? -1 : base_offset + index,
+              timestamp: log_append_time.negative? ? entry.record.timestamp : log_append_time)
+          end
+        end
+
+        # `applied: false` means the broker definitely did not store the batch, so its sequence numbers were
+        # not consumed; any other failure leaves it unknown whether they were.
+        def fail_batch(batch, error, applied:)
+          accumulator = @producer.accumulator
+          accumulator.inflight_done(batch)
+          release_sequence(batch, applied, error)
+          accumulator.settle_batch(batch, error: error)
+          @producer.wake
+        end
+
+        def release_sequence(batch, applied, error)
+          return unless batch.sequenced?
+          queue = @producer.accumulator.queue_of(batch)
+          if applied == false && queue.next_sequence == batch.end_sequence
+            queue.next_sequence = batch.base_sequence # nothing was sequenced after it: just take it back
+          else
+            reset_producer_id(error)
+          end
+        end
+
+        def retry_or_fail(batch, error, refresh: false)
+          accumulator = @producer.accumulator
+          batch.attempts += 1
+          batch.last_error = error
+          if batch.attempts > @producer.retries
+            fail_batch(batch, error, applied: :unknown)
+            return
+          end
+          batch.retry_at = clock + Retry.backoff(batch.attempts, @producer.retry_backoff, @producer.retry_backoff_max,
+            2, 0.2, @producer.random)
+          accumulator.requeue(batch)
+          @producer.request_refresh([batch.topic], sent_at: batch.sent_at) if refresh
+          @producer.wake
+        end
+
+        def reset_and_retry(batch, error)
+          reset_producer_id(error)
+          retry_or_fail(batch, error)
+        end
+
+        def reset_producer_id(error)
+          @producer.reset_producer_id(error)
+        end
+
+        def connection_failed(batches, error)
+          @producer.request_refresh(batches.map(&:topic).uniq, sent_at: batches.map(&:sent_at).min)
+          batches.each do |batch|
+            if !error.request_sent? || idempotent? || @producer.retry_ambiguous
+              retry_or_fail(batch, error)
+            else
+              fail_batch(batch, error, applied: :unknown)
+            end
+          end
+        end
+      end
+    end
+  end
+end
