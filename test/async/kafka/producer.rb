@@ -44,25 +44,58 @@ describe "Async::Kafka::Producer" do
       end
     end
 
-    it "is idempotent by default, and an explicit conflicting setting must come with idempotent: false" do
+    it "is idempotent by default, also with an explicit acks: :all" do
       Sync do
-        auto = PK::Producer.new(bootstrap_servers: "127.0.0.1:1")
-        expect(auto.idempotent?).to be == true
-        auto.close(flush: false)
-        explicit_all = PK::Producer.new(bootstrap_servers: "127.0.0.1:1", acks: :all)
-        expect(explicit_all.idempotent?).to be == true
-        explicit_all.close(flush: false)
-
-        [[{acks: 1}, "acks: 1"], [{acks: 0}, "acks: 0"], [{retries: 0}, "retries: 0"],
-         [{max_in_flight: 6}, "max_in_flight: 6"]].each do |options, named|
-          [nil, true].each do |requested|
-            error = pt_outcome {PK::Producer.new(bootstrap_servers: "127.0.0.1:1", idempotent: requested, **options)}
-            expect(error).to be_a(PK::ConfigError)
-            expect(error).to be_a(ArgumentError)
-            expect(error.message).to be(:include?, named)
-            expect(error.message).to be(:include?, "idempotent: false")
-          end
+        [{}, {acks: :all}, {acks: -1}].each do |options|
+          producer = PK::Producer.new(bootstrap_servers: "127.0.0.1:1", **options)
+          expect(producer.idempotent?).to be == true
+          producer.close(flush: false)
         end
+      end
+    end
+
+    it "switches idempotence off with an info log when it was not asked for and acks or retries conflict (like Java)" do
+      Sync do
+        [[{acks: 1}, "acks is set to 1, not set to 'all'"], [{acks: 0}, "acks is set to 0"],
+         [{retries: 0}, "retries is set to 0"]].each do |options, text|
+          lines = []
+          logger = Object.new
+          logger.define_singleton_method(:info) {|_subject, message| lines << message}
+          producer = PK::Producer.new(bootstrap_servers: "127.0.0.1:1", logger: logger, **options)
+          expect(producer.idempotent?).to be == false
+          expect(lines.size).to be == 1
+          expect(lines.first).to be(:include?, "Idempotence will be disabled because #{text}")
+          producer.close(flush: false)
+        end
+      end
+    end
+
+    it "raises ConfigError for acks other than :all or retries: 0 when idempotent: true was explicit" do
+      Sync do
+        [[{acks: 1}, "acks"], [{acks: 0}, "acks"], [{retries: 0}, "retries"]].each do |options, named|
+          error = pt_outcome {PK::Producer.new(bootstrap_servers: "127.0.0.1:1", idempotent: true, **options)}
+          expect(error).to be_a(PK::ConfigError)
+          expect(error).to be_a(ArgumentError)
+          expect(error.message).to be(:include?, named)
+        end
+      end
+    end
+
+    it "always raises ConfigError for max_in_flight above 5 unless idempotent: false, even if another conflict disabled idempotence" do
+      Sync do
+        [{}, {idempotent: true}, {acks: 1}, {retries: 0}, {acks: 1, retries: 0}].each do |options|
+          error = pt_outcome {PK::Producer.new(bootstrap_servers: "127.0.0.1:1", max_in_flight: 6, **options)}
+          expect(error).to be_a(PK::ConfigError)
+          expect(error.message).to be(:include?, "max_in_flight")
+        end
+        # Java checks retries, then acks, then max in flight: the first explicit conflict raises first.
+        error = pt_outcome {PK::Producer.new(bootstrap_servers: "127.0.0.1:1", idempotent: true, acks: 1, max_in_flight: 6)}
+        expect(error.message).to be(:include?, "acks")
+      end
+    end
+
+    it "accepts any acks, retries and max_in_flight with idempotent: false" do
+      Sync do
         [{acks: 1}, {acks: 0}, {retries: 0}, {max_in_flight: 10}].each do |options|
           off = PK::Producer.new(bootstrap_servers: "127.0.0.1:1", idempotent: false, **options)
           expect(off.idempotent?).to be == false

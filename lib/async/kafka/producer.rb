@@ -35,7 +35,9 @@ module Async
     # with ProducerClosedError: a DeliveryHandle always settles.
     #
     # Delivery semantics:
-    # * `idempotent: true` (the default; conflicting explicit settings raise ConfigError unless you pass idempotent: false) acquires a producer id
+    # * `idempotent: true` (the default; same rules as Java 4.0: an unset `idempotent:` is switched off with an info log by
+    #   `retries: 0` or an explicit acks other than :all, `idempotent: true` raises ConfigError for them,
+    #   and max_in_flight above 5 always raises ConfigError unless `idempotent: false`) acquires a producer id
     #   and sends every batch with a sequence number that never changes on retry, so retries cannot duplicate or
     #   reorder records. It requires `acks: :all`, `retries > 0` and `max_in_flight <= 5`.
     # * Without idempotence at most one request per partition is in flight, so retries keep the order, but a
@@ -89,12 +91,13 @@ module Async
         max_buffered_records: 50_000, max_buffered_bytes: 64 * 1024 * 1024, max_request_bytes: 8_000_000,
         retries: INT32_MAX, delivery_timeout: 120, request_timeout: 30, compression: :none, partitioner: nil,
         max_in_flight: 5, retry_backoff: 0.1, retry_backoff_max: 1.0, retry_ambiguous: true, max_block: nil,
-        metadata_wait: 60, clock: MONOTONIC_CLOCK, random: Random, **cluster_options)
+        metadata_wait: 60, clock: MONOTONIC_CLOCK, random: Random, logger: Console, **cluster_options)
         raise ReactorRequiredError, "Async::Kafka::Producer must be created inside an Async reactor (Sync { ... })" unless
           Async::Task.current?
         raise ArgumentError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
         raise ArgumentError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
 
+        @logger = logger
         acks_given = !ACKS_UNSET.equal?(acks)
         acks = :all unless acks_given
         @acks = ACKS.fetch(acks) {raise ConfigError, "acks must be :all, 1 or 0 (got #{acks.inspect})"}
@@ -295,21 +298,29 @@ module Async
         raise ArgumentError, "#{name} must be #{allow_zero ? "zero or " : ""}a positive number (got #{value.inspect})" unless ok
       end
 
-      # Unset means on. Any conflicting setting the caller wrote down (an explicit acks other than :all,
-      # retries: 0, max_in_flight above 5) is an error unless they also pass `idempotent: false`; a default
-      # never conflicts.
+      # Mirrors ProducerConfig of Apache Kafka 4.0.0. `idempotent: false` is never checked. Otherwise, in this
+      # order: retries 0 and an acks other than :all disable idempotence when `idempotent:` was not given (one
+      # info log line each) and raise ConfigError when it was true; then max_in_flight above 5 raises in both
+      # cases, even if a conflict above already disabled idempotence. A default acks never conflicts.
       def resolve_idempotence(requested, retries, max_in_flight, acks_given)
         return false if requested == false
-        conflicts = []
-        conflicts << "acks: #{@acks == -1 ? ":all" : @acks} (idempotence needs acks: :all)" if acks_given && @acks != -1
-        conflicts << "retries: #{retries} (idempotence needs retries greater than 0)" unless retries.positive?
-        conflicts << "max_in_flight: #{max_in_flight} (idempotence allows at most #{MAX_IDEMPOTENT_IN_FLIGHT})" if
-          max_in_flight > MAX_IDEMPOTENT_IN_FLIGHT
-        unless conflicts.empty?
-          raise ConfigError, "idempotence is #{requested ? "enabled" : "on by default"} but conflicts with " \
-            "#{conflicts.join("; ")}: pass idempotent: false or change the option"
+        disable = false
+        unless retries.positive?
+          raise ConfigError, "retries must be greater than 0 when using the idempotent producer" if requested
+          @logger.info(self, "Idempotence will be disabled because retries is set to 0")
+          disable = true
         end
-        true
+        if acks_given && @acks != -1
+          raise ConfigError, "acks must be :all in order to use the idempotent producer (got #{@acks}); " \
+            "pass idempotent: false to use it without idempotence" if requested
+          @logger.info(self, "Idempotence will be disabled because acks is set to #{@acks}, not set to 'all'")
+          disable = true
+        end
+        if max_in_flight > MAX_IDEMPOTENT_IN_FLIGHT
+          raise ConfigError, "to use the idempotent producer, max_in_flight must be at most " \
+            "#{MAX_IDEMPOTENT_IN_FLIGHT} (got #{max_in_flight}); lower it or pass idempotent: false"
+        end
+        !disable
       end
 
       # ---- produce helpers ----

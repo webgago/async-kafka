@@ -92,8 +92,10 @@ end
 
 * `produce` only appends to a bounded in-memory buffer; it waits (the calling fiber, never the reactor) while
   `max_buffered_records`/`max_buffered_bytes` are reached (`max_block:` turns that into `BufferFullError`).
-  Combining another `acks:` (1 or 0), `retries: 0` or `max_in_flight` above 5 with the default idempotence raises
-  `ConfigError`: also pass `idempotent: false` (or change the option).
+  Idempotence follows the Java client's rules: if `idempotent:` is not given, an explicit `acks:` other than `:all`
+  or `retries: 0` switches it off (one info log line; check `producer.idempotent?`); with `idempotent: true`
+  they raise `ConfigError`. `max_in_flight` above 5 raises `ConfigError` whenever idempotence is not
+  explicitly `false`.
   A block given to `produce` is called with the handle when the record is delivered or failed (in its own
   fiber, so it may call `close`).
 * Partitioning: keyed records go to `murmur2(key) % partition_count` exactly like the Java client's default
