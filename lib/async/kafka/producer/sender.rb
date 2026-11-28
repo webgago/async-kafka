@@ -49,8 +49,11 @@ module Async
 
         def run
           loop do
-            pause = @throttled_until - clock
-            sleep(pause) if pause.positive?
+            # A response of another in-flight request can extend the throttle while this sleep is suspended:
+            # look at the deadline again after every sleep.
+            while (pause = @throttled_until - clock).positive?
+              sleep(pause)
+            end
             batches = next_batches
             if batches.empty?
               @producer.accumulator.deliver_sealed

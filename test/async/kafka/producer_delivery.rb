@@ -721,4 +721,21 @@ describe "Async::Kafka::Producer throttling" do
       expect(throttled_until(sender)).to be > before
     end
   end
+
+  it "keeps waiting when a response extends the throttle while the sender is already sleeping it out" do
+    pt_run(topics: {"t" => 1}, linger: 0) do |producer, broker, task|
+      producer.produce_sync("t", "warm", timeout: 3)
+      sender = sender_of(producer)
+      sent = broker.produce_calls.size
+      started = pt_now
+      throttle!(sender, 150)
+      handle = producer.produce("t", "held") # the sender wakes up and sleeps the 150 ms
+      sleep 0.05
+      throttle!(sender, 500) # a response of an earlier in-flight request, 50 ms in
+      sleep 0.2 # past the original deadline (150 ms), well before the extended one (550 ms)
+      expect(broker.produce_calls.size).to be == sent
+      expect(handle.wait(timeout: 3)).to be_a(PK::DeliveryReport)
+      expect(pt_now - started).to be >= 0.5
+    end
+  end
 end
