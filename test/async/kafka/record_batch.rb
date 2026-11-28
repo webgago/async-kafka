@@ -332,6 +332,44 @@ describe "Async::Kafka::RecordBatch" do
     end
   end
 
+  describe "hostile counts" do
+    # A gzip batch with a valid CRC around `raw` (the uncompressed records section) and the given RecordsCount.
+    def forge(raw, count)
+      tail = [1, 0, 0, 0, -1, -1, 0, count].pack("s>l>q>q>q>s>l>l>") + Zlib.gzip(raw)
+      crc = Async::Kafka::CRC32C.checksum(tail)
+      [0, 4 + 1 + 4 + tail.bytesize, -1, 2, crc].pack("q>l>l>CN") + tail
+    end
+
+    # One record without key and value that declares `headers` headers.
+    def record_with_headers(headers)
+      body = Proto::Encoder.new.int8(0).varlong(0).varint(0).varint(-1).varint(-1).varint(headers).to_s
+      Proto::Encoder.new.varint(body.bytesize).raw(body).to_s
+    end
+
+    it "rejects a record count the payload cannot hold before reserving storage" do
+      size = 70_000
+      # More than size / 7 minimal records cannot fit; the old bound (count <= size) let this through to Array.new.
+      expect {RB.decode(forge("\x00".b * size, size / 7 + 1))}.to raise_exception(Proto::DecodeError, message: be =~ /record count .* exceeds payload size/)
+    end
+
+    it "decodes a payload made only of minimal records" do
+      records = Array.new(5) {|i| Rec.new(timestamp: 1_000 + i)}
+      bytes = RB.build(records)
+      expect(bytes.bytesize - RB::HEADER_SIZE).to be == 5 * RB::MIN_RECORD_SIZE # no key, value or headers
+      expect(RB.decode(bytes).records.map(&:timestamp)).to be == records.map(&:timestamp)
+    end
+
+    it "rejects a header count the record cannot hold even when later records could" do
+      filler = "\x00".b * 70_000
+      expect {RB.decode(forge(record_with_headers(60_000) + filler, 1))}.to raise_exception(Proto::DecodeError, message: be =~ /header count 60000 exceeds record size/)
+    end
+
+    it "still decodes records with headers" do
+      records = [Rec.new(key: "k", value: "v", timestamp: 1, headers: [["h1", "a"], ["h2", nil]])]
+      expect(RB.decode(RB.build(records)).records.first.headers).to be == [["h1", "a"], ["h2", nil]]
+    end
+  end
+
   describe "decode_all" do
     it "returns an empty list for an empty buffer" do
       expect(RB.decode_all("".b)).to be == {batches: [], partial: false}
