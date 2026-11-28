@@ -136,4 +136,17 @@ describe "Async::Kafka::Processing::OffsetTracker" do
     expect(t.watermark).to be == 5000
     expect(t.instance_variable_get(:@offsets).size).to be < 5000
   end
+
+  it "counts the offsets the watermark has not passed yet as outstanding" do
+    t = tracker([0, 1, 2, 3])
+    expect(t.outstanding).to be == 4
+    t.done(2)
+    t.done(3)
+    expect(t.outstanding).to be == 4 # finished, but stuck behind 0 and 1
+    t.done(0)
+    expect(t.outstanding).to be == 3 # 0 is behind the watermark now; 1 holds it
+    t.done(1)
+    expect(t.outstanding).to be == 0
+    expect(t.watermark).to be == 4
+  end
 end

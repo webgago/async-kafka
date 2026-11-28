@@ -61,7 +61,11 @@ module Async
     # Backpressure: the dispatcher polls only while fewer than `max_queued_records` (default 2 x concurrency) messages are
     # queued or running; a partition with `max_lane_records` messages queued is paused (and resumed when its queue
     # drained to half) while another partition has fetched records waiting for room, so one slow partition cannot
-    # take the whole budget. While nothing is polled the dispatcher calls
+    # take the whole budget. With `:key` and `:none`, finished messages behind one that is still running cannot be
+    # committed yet and the tracker remembers each of them: a partition with `max_outstanding_records` (default
+    # 10_000, at least 2 x max_queued_records) delivered offsets past its watermark is paused until the watermark
+    # catches up to half of that, so one stuck handler cannot grow memory without bound (`:partition` ordering never
+    # gets near the limit). While nothing is polled the dispatcher calls
     # `Consumer#keepalive!` every `keepalive_interval` seconds, so `max_poll_interval` is never hit by a busy handler;
     # the heartbeat is independent anyway (see Consumer). The consumer's own fetch buffer is capped too
     # (`max_buffered_records`, default 4 x max_queued_records).
@@ -90,6 +94,8 @@ module Async
       ORDERINGS = %i[partition key none].freeze
       NO_KEY = :no_key
       CANCEL_GRACE = 2
+      # Default for `max_outstanding_records`, raised to 2 x max_queued_records when that is larger.
+      DEFAULT_MAX_OUTSTANDING = 10_000
 
       # Everything the processor knows about one assigned partition.
       class PartitionState
@@ -129,7 +135,7 @@ module Async
       # group_instance_id:, session_timeout:, ... see Consumer) go to the Consumer. Must be called inside a reactor.
       def initialize(topics, consumer: nil, commit: :batch, ordering: :partition, concurrency: 100,
         commit_interval: 5, commit_threshold: 1000, shutdown_timeout: 30, on_error: :raise, spawn: nil,
-        max_queued_records: nil, max_lane_records: nil, revoke_timeout: nil, poll_timeout: 0.5,
+        max_queued_records: nil, max_lane_records: nil, max_outstanding_records: nil, revoke_timeout: nil, poll_timeout: 0.5,
         keepalive_interval: 1.0, on_assigned: nil, on_revoked: nil, on_lost: nil, logger: Console, clock: Processing::MONOTONIC_CLOCK,
         **consumer_options)
         @commit_mode = commit.respond_to?(:to_sym) ? commit.to_sym : commit
@@ -153,6 +159,8 @@ module Async
         @poll_batch = [[@max_queued / 8, 1].max, 500].min
         @max_lane = max_lane_records || [@max_queued / 2, 1].max
         positive_integer!(:max_lane_records, @max_lane)
+        @max_outstanding = max_outstanding_records || [DEFAULT_MAX_OUTSTANDING, 2 * @max_queued].max
+        positive_integer!(:max_outstanding_records, @max_outstanding)
         @callbacks = {on_assigned: on_assigned, on_revoked: on_revoked, on_lost: on_lost}
         @callbacks.each do |name, callback|
           raise ConfigError, "#{name} must respond to #call" unless callback.nil? || callback.respond_to?(:call)
@@ -357,8 +365,22 @@ module Async
         log_error("shutdown failed while #{what}", e)
       end
 
+      # Waits for the running handlers (at most shutdown_timeout) and keeps the group member alive meanwhile: the
+      # dispatcher, which does that while running, is already stopped, and a member that stays silent for
+      # max_poll_interval leaves the group and revokes (with revoke_timeout, not shutdown_timeout) under the handlers.
       def drain
-        return if wait_until(@shutdown_timeout) {@in_flight.zero?}
+        deadline = Processing::MONOTONIC_CLOCK.call + @shutdown_timeout
+        until @in_flight.zero?
+          left = deadline - Processing::MONOTONIC_CLOCK.call
+          break if left <= 0
+          begin
+            @consumer.keepalive!
+          rescue StandardError
+            nil # a closed or failed consumer has nothing to keep alive; the final steps report it
+          end
+          wait_until([left, @keepalive_interval].min) {@in_flight.zero?}
+        end
+        return if @in_flight.zero?
         @logger.warn(self, "#{@in_flight} handler(s) did not finish within shutdown_timeout (#{@shutdown_timeout}s); " \
           "cancelling them (their offsets stay uncommitted)")
         cancel_tasks(@running.keys)
@@ -428,10 +450,13 @@ module Async
       end
 
       def pause_if_full(part)
-        return if part.paused || part.closed || part.queued < @max_lane
-        # pausing drops the partition's fetch buffer and refetching costs a round trip: only worth it when another
-        # partition has fetched records that wait for room in the queue
-        return unless @consumer.buffered_partitions.any? {|tp| tp != part.tp}
+        return if part.paused || part.closed
+        unless part.tracker.outstanding >= @max_outstanding
+          return if part.queued < @max_lane
+          # pausing drops the partition's fetch buffer and refetching costs a round trip: only worth it when another
+          # partition has fetched records that wait for room in the queue
+          return unless @consumer.buffered_partitions.any? {|tp| tp != part.tp}
+        end
         part.paused = true
         @consumer.pause(part.tp)
       rescue ArgumentError
@@ -439,7 +464,7 @@ module Async
       end
 
       def resume_if_drained(part)
-        return unless part.paused && part.queued <= @max_lane / 2
+        return unless part.paused && part.queued <= @max_lane / 2 && part.tracker.outstanding <= @max_outstanding / 2
         part.paused = false
         @consumer.resume(part.tp) unless part.closed
       rescue ArgumentError
@@ -501,6 +526,7 @@ module Async
         end
         if resolved
           part.tracker.done(record.offset)
+          resume_if_drained(part)
           @policy.resolved
           @commit_wakeup.set
         else

@@ -26,7 +26,11 @@ module Async
           return connection if connection&.connected?
           @connections.delete(key)
           connection = @factory.call(host, port, node_id)
-          connection.connect
+          connection.connect # closes itself when it fails
+          if @closed # the pool was closed while this connection was being dialed
+            connection.close
+            raise ConnectionClosedError.new("connection pool is closed", host: host, port: port, request_sent: false)
+          end
           @connections[key] = connection
         end
       end

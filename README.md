@@ -334,10 +334,13 @@ end
 * **Commits** store "the next offset to read". Automatic commits store the positions the application has been
   handed (polled records, or a seek), every `auto_commit_interval`, on every rebalance and on close, so a record
   returned by `poll` counts as consumed while it is still being processed; commit what is really done yourself
-  with `commit(offsets)` (also from `on_revoked`). Unchanged offsets are never sent again. A commit from a member
+  with `commit(offsets)` (also from `on_revoked`, including the one that `close` runs: `commit` is the only call
+  that still works while `close` is revoking). Unchanged offsets are never sent again. A commit from a member
   that is not in the current generation raises `CommitFailedError`: the partitions belong to someone else now, and
   records returned by earlier polls that were not committed are processed again there. Retriable coordinator
-  errors are retried for `api_timeout` seconds. `commit` and `committed` also work with `assign` (no membership,
+  errors are retried for `api_timeout` seconds, always under the member id and generation the commit was issued
+  with (a rebalance meanwhile fails it with `CommitFailedError`), and a retry never overwrites a newer commit of the
+  same partition. `commit` and `committed` also work with `assign` (no membership,
   generation -1, like Java), and `assign` and `subscribe` exclude each other (`StateError`).
 * **Static membership** (`group_instance_id`): a member that restarts with the same id within `session_timeout`
   gets its partitions back without a rebalance (unless it is the group leader: the broker then rebalances once).
@@ -391,7 +394,11 @@ markers) never hold it back.
 **Concurrency and backpressure.** At most `concurrency` handlers run (default 100); the dispatcher polls only while
 fewer than `max_queued_records` (2 x concurrency) messages are queued or running, a partition whose queue reached
 `max_lane_records` is paused until it drains (only while another partition has fetched records waiting for room: pausing drops the fetch buffer), and the consumer's fetch buffer is capped (`max_buffered_records`, 4 x
-`max_queued_records`). While nothing is polled the processor calls `Consumer#keepalive!`, so a busy handler never
+`max_queued_records`). With `ordering: :key` or `:none` a message that stays blocked holds its partition's watermark
+while later ones finish, and the processor remembers each finished offset behind it; a partition with
+`max_outstanding_records` such offsets (default 10 000, never below 2 x `max_queued_records`) is paused until the
+watermark has caught up to half of that, so one stuck handler cannot grow memory without bound (the default
+`:partition` ordering never gets near it). While nothing is polled the processor calls `Consumer#keepalive!`, so a busy handler never
 exceeds `max_poll_interval` (the heartbeat is independent anyway). `spawn: ->(&block) {...}` replaces the internal
 semaphore: run the block as a concurrent task and block the caller while your own limit is reached.
 
