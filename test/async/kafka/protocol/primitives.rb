@@ -260,6 +260,10 @@ describe "Protocol primitives" do
       e.tagged_fields({1 => "\x07".b}, {99 => "\xab".b})
     end
 
+    it "rejects a tag present in both the known and the unknown payloads" do
+      expect {wire {|e| e.tagged_fields({1 => "a"}, {1 => "b"})}}.to raise_exception(Protocol::EncodeError, message: be =~ /tag 1/)
+    end
+
     it "skips unknown tagged fields and preserves them" do
       dec = dec_of("02 05 03 010203  07 00 ff")
       unknown = {}
