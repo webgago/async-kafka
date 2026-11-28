@@ -68,7 +68,10 @@ module Async
             value = @token.reveal
             token = value.is_a?(Token) ? value : Token.new(value: value)
             raise ArgumentError, "the token callable returned an empty token" if token.value.to_s.empty?
-            Token.new(value: token.value.to_s, extensions: @extensions.merge(token.extensions || {}))
+            text = token.value.to_s
+            raise ConfigError, "sasl: the token contains a control character" if text.match?(/[\x00-\x1F\x7F]/)
+            # the extensions of a returned token get the same checks as the configured ones
+            Token.new(value: text.dup.freeze, extensions: validate_extensions(@extensions.merge(token.extensions || {})))
           end
 
           def to_s = inspect
