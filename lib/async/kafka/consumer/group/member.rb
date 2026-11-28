@@ -638,10 +638,16 @@ module Async
             # when asked to on close; dynamic ones always, unless leave_on_close is off.
             return if closing ? !@group.leave_on_close : @group.static?
             @coordinator.ensure!(attempts: 2)
-            member = LEAVE::MemberIdentity.new(member_id: @member_id, group_instance_id: @group.group_instance_id,
-              reason: reason)
-            response = @coordinator.request(LEAVE.new(group_id: @group.group_id, member_id: @member_id, members: [member]),
-              timeout: @settings.request_timeout)
+            # v3+ lists the leaving members, older versions carry the single member id (the codec refuses the other).
+            version = @coordinator.version_for(LEAVE)
+            request = if version >= 3
+              member = LEAVE::MemberIdentity.new(member_id: @member_id, group_instance_id: @group.group_instance_id,
+                reason: reason)
+              LEAVE.new(group_id: @group.group_id, members: [member])
+            else
+              LEAVE.new(group_id: @group.group_id, member_id: @member_id)
+            end
+            response = @coordinator.request(request, version: version, timeout: @settings.request_timeout)
             code = response.error_code
             code = response.members.first&.error_code || 0 if code.zero? && !response.members.nil? && !response.members.empty?
             if !code.zero? && code != Codes::UNKNOWN_MEMBER_ID

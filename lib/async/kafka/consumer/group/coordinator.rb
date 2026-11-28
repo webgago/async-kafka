@@ -186,8 +186,13 @@ module Async
             brokers.each do |broker|
               conn = @cluster.connection(broker.node_id, purpose: :normal)
               version = conn.version_for(FIND)
-              response = conn.request(FIND.new(key: @group_id, key_type: GROUP_KEY, coordinator_keys: [@group_id]),
-                version: version)
+              # v4+ carries the keys in coordinator_keys, older versions in key (the codec refuses the other one).
+              request = if version >= 4
+                FIND.new(key_type: GROUP_KEY, coordinator_keys: [@group_id])
+              else
+                FIND.new(key: @group_id, key_type: GROUP_KEY)
+              end
+              response = conn.request(request, version: version)
               return coordinator_from(response, version)
             rescue ConnectionError => e
               failures << [broker.address, e]
