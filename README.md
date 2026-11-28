@@ -251,7 +251,11 @@ end
   member's subscription and the cluster metadata), OffsetFetch for the new partitions, `on_assigned`, fetching
   starts. The member id and generation are reset on UNKNOWN_MEMBER_ID; a coordinator that moves or is not ready
   (NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE, LOAD_IN_PROGRESS, dropped connections) is looked up again with jittered
-  backoff, single-flight. No heartbeat answered for `session_timeout` counts as lost. FENCED_INSTANCE_ID,
+  backoff, single-flight. No heartbeat answered for `session_timeout` counts as lost (a heartbeat request is bounded by what is left of the
+  session, transport overhead included). A subscribed topic the consumer may not read (TOPIC_AUTHORIZATION_FAILED) or
+  that is invalid is raised by `poll` (`Errors::TopicAuthorizationFailed`, ...) whenever the member notices it, like
+  the Java client; the consumer keeps working on its other topics. Every consumer has a coordinator connection of its
+  own, so closing one consumer never fails another's requests on a shared `cluster:`. FENCED_INSTANCE_ID,
   INCONSISTENT_GROUP_PROTOCOL and authorization errors are fatal: `poll` (or `close`, if `poll` never reported it)
   raises `ConsumerFatalError` naming the group.
 * **Commits** store "the next offset to read". Automatic commits store the positions the application has been
@@ -263,12 +267,15 @@ end
   records returned by earlier polls that were not committed are processed again there. Retriable coordinator
   errors are retried for `api_timeout` seconds, always under the member id and generation the commit was issued
   with (a rebalance meanwhile fails it with `CommitFailedError`), and a retry never overwrites a newer commit of the
-  same partition. `commit` and `committed` also work with `assign` (no membership,
+  same partition. `api_timeout` is one deadline per `commit` and `committed` call (every request included). `close`
+  waits up to `close_timeout` for asynchronous commits (`sync: false`) that are still running and cancels the rest
+  (their handles fail with `ConsumerClosedError`). `commit` and `committed` also work with `assign` (no membership,
   generation -1, like Java), and `assign` and `subscribe` exclude each other (`StateError`).
 * **Static membership** (`group_instance_id`): a member that restarts with the same id within `session_timeout`
   gets its partitions back without a rebalance (unless it is the group leader: the broker then rebalances once).
   Static members do not send LeaveGroup on close unless `leave_on_close: true`. A second consumer with the same
-  id fences the first one (fatal for it).
+  id fences the first one (fatal for it). A broker without JoinGroup v5 (before Kafka 2.3) cannot do static
+  membership: the consumer fails with `UnsupportedVersionError` instead of joining as a dynamic member.
 * **`unsubscribe`** follows the rules of `close` (callbacks, commit with auto-commit, LeaveGroup except for static
   members without `leave_on_close`), clears the subscription and the assignment (also a manual one), and leaves the
   consumer ready for a new `subscribe` or `assign`; `poll` returns `[]` meanwhile. Idempotent; not from a callback.
