@@ -276,3 +276,24 @@ describe "Async::Kafka::Producer background metadata refresh" do
     end
   end
 end
+
+describe "Async::Kafka::Producer InitProducerId retries" do
+  it "stops asking once the delivery timeout has failed every buffered record, and recovers on the next produce" do
+    pt_run(topics: {"t" => 1}, delivery_timeout: 0.3, request_timeout: 0.1,
+      request_timeout_overhead: 0.1) do |producer, broker|
+      healthy = false
+      broker.on(22) do
+        healthy ? PK::Protocol::Messages::InitProducerIdResponse.new(producer_id: 77, producer_epoch: 3) :
+          PK::Protocol::Messages::InitProducerIdResponse.new(error_code: 14)
+      end
+      expect(pt_outcome {producer.produce("t", "doomed").wait(timeout: 3)}).to be_a(PK::DeliveryTimeoutError)
+      sleep 0.1 # let an already running request finish
+      settled = broker.requests_for(22).size
+      expect(settled).to be > 0
+      sleep 0.3 # retry_backoff_max is 0.05: an idle producer that kept retrying would add several requests
+      expect(broker.requests_for(22).size).to be == settled
+      healthy = true
+      expect(producer.produce_sync("t", "again", timeout: 3).offset).to be == 0
+    end
+  end
+end

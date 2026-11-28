@@ -718,6 +718,9 @@ module Async
       def init_producer_id
         attempt = 0
         loop do
+          # Every buffered record may have failed (delivery timeout) while this kept retrying: nobody needs an id
+          # then. Stop; the next produce starts initialization again (start_init_producer_id).
+          return unless @accumulator.pending?
           error = nil
           begin
             response = init_producer_id_request(attempt)
