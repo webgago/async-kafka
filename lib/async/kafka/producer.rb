@@ -231,11 +231,14 @@ module Async
         nil
       end
 
-      # Idempotent, and callable from any fiber (including a delivery callback). Flushes first (waiting at
+      # Idempotent, and callable from any fiber (including a delivery callback, where it returns at once when
+      # another fiber is already closing). Flushes first (waiting at
       # most `timeout` seconds if given), then stops every producer fiber and closes the connections it opened.
       # `flush: false`, or a flush that timed out, fails what is left with ProducerClosedError.
       def close(flush: true, timeout: nil)
         if @closing
+          # The closer waits for the callback fiber to finish (see #shutdown), so a callback must not wait for it.
+          return self if @callback_task.equal?(Async::Task.current?)
           @close_signal.wait until @close_done
           return self
         end
