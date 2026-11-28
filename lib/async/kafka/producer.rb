@@ -291,7 +291,7 @@ module Async
         ensure
           # Also when this fiber is cancelled (task stop, an outer timeout) while flushing: other closers wait
           # for the shutdown, so it must always happen once `@closing` is set.
-          shutdown
+          run_shutdown
         end
         self
       end
@@ -759,6 +759,26 @@ module Async
       end
 
       # ---- shutdown ----
+
+      # A closer that is one of the producer's own fibers (a batch_sealed hook runs on one) would cancel itself
+      # at `@root.stop` and leave the rest of the shutdown undone: a fiber outside the tree does it, and the
+      # closer just waits to be stopped (or to see it done).
+      def run_shutdown
+        if (current = Async::Task.current?) && owned_task?(current)
+          @parent.async(annotation: "kafka producer shutdown") {shutdown}
+          @close_signal.wait until @close_done
+        else
+          shutdown
+        end
+      end
+
+      def owned_task?(task)
+        while task
+          return true if task.equal?(@root)
+          task = task.respond_to?(:parent) ? task.parent : nil
+        end
+        false
+      end
 
       def shutdown
         @closed = true
