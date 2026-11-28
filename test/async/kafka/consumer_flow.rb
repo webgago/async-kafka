@@ -135,6 +135,29 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
     end
   end
 
+  describe "api_timeout covers leader discovery" do
+    it "bounds an offsets lookup when the cold-cache metadata request hangs" do
+      ct_run(api_timeout: 0.1, request_timeout: 0.5, request_timeout_overhead: 0.5) do |consumer, broker|
+        broker.on(3) {FakeBroker::Hang.new}
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        error = ct_outcome {consumer.beginning_offsets([["t", 0]])}
+        expect(error).to be_a(CK::RequestTimeoutError)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.35
+      end
+    end
+
+    it "bounds an offsets lookup when the leader's connection setup hangs" do
+      ct_run(api_timeout: 0.2, request_timeout: 0.5, request_timeout_overhead: 0.5) do |consumer, broker|
+        consumer.cluster.refresh_metadata! # the leader is known, its connection is not dialed yet
+        broker.on(18) {FakeBroker::Hang.new}
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        error = ct_outcome {consumer.beginning_offsets([["t", 0]])}
+        expect(error).to be_a(CK::Error)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.45
+      end
+    end
+  end
+
   describe "close" do
     it "is idempotent, stops the fibers and makes poll raise ConsumerClosedError" do
       ct_run do |consumer, broker|
