@@ -699,3 +699,33 @@ describe "Async::Kafka::Producer caller-owned input" do
     end
   end
 end
+
+describe "Async::Kafka::Producer#close when its caller is cancelled" do
+  def hanging_broker
+    FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+      broker.produce_hook = ->(_call) {FakeBroker::Hang.new}
+      producer = PK::Producer.new(bootstrap_servers: broker.address, **pt_options)
+      producer.produce("t", "v")
+      yield producer, broker, task
+    end
+  end
+
+  it "still shuts down, so later closers do not wait forever, when the first closer is stopped while flushing" do
+    hanging_broker do |producer, broker, task|
+      closer = task.async {producer.close}
+      expect(pt_until {broker.requests_for(0).size == 1}).to be == true # the flush is waiting for the answer
+      closer.stop
+      task.with_timeout(3) {producer.close(flush: false)}
+      expect(producer.closed?).to be == true
+    end
+  end
+
+  it "shuts down when an outer timeout interrupts the flush" do
+    hanging_broker do |producer, broker, task|
+      expect(pt_until {broker.requests_for(0).size == 1}).to be == true
+      expect {task.with_timeout(0.2) {producer.close}}.to raise_exception(Async::TimeoutError)
+      expect(producer.closed?).to be == true
+      task.with_timeout(3) {producer.close} # returns at once
+    end
+  end
+end

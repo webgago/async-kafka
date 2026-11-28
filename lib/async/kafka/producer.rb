@@ -245,14 +245,19 @@ module Async
         end
         @closing = true
         @accumulator.wake_waiters
-        if flush && Async::Task.current? && !@fatal
-          begin
-            self.flush(timeout: timeout)
-          rescue WaitTimeoutError
-            nil
+        begin
+          if flush && Async::Task.current? && !@fatal
+            begin
+              self.flush(timeout: timeout)
+            rescue WaitTimeoutError
+              nil
+            end
           end
+        ensure
+          # Also when this fiber is cancelled (task stop, an outer timeout) while flushing: other closers wait
+          # for the shutdown, so it must always happen once `@closing` is set.
+          shutdown
         end
-        shutdown
         self
       end
 
