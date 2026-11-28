@@ -351,10 +351,15 @@ module Async
         begin
           verdict = ticket.go.pop
         rescue Exception # rubocop:disable Lint/RescueException
-          @parked.delete(ticket)
+          # Cancelled while parked: leave the line. When the replay already released this ticket (it is no longer in
+          # the line) it is waiting for the frame to be written, so tell it nothing will come.
+          ticket.written << true unless @parked.delete(ticket)
           raise
         end
-        raise_closed! if verdict == :closed || @closed
+        if verdict == :closed || @closed
+          ticket.written << true
+          raise_closed!
+        end
         ticket
       end
 
