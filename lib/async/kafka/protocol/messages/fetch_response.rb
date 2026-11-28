@@ -442,7 +442,7 @@ module Async
           def write(enc, version)
             flexible = version >= 12
             raise EncodeError, "FetchResponse.session_id is not supported by version #{version}" if version < 7 && @session_id != 0
-            raise EncodeError, "FetchResponse.node_endpoints is not supported by version #{version}" if version < 16 && !@node_endpoints.to_a.empty?
+            raise EncodeError, "FetchResponse.node_endpoints is not supported by version #{version}" if version < 16 && @node_endpoints != []
             enc.int32(@throttle_time_ms)
             if version >= 7
               enc.int16(@error_code)

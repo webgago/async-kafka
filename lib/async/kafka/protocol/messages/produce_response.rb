@@ -328,7 +328,7 @@ module Async
 
           def write(enc, version)
             flexible = version >= 9
-            raise EncodeError, "ProduceResponse.node_endpoints is not supported by version #{version}" if version < 10 && !@node_endpoints.to_a.empty?
+            raise EncodeError, "ProduceResponse.node_endpoints is not supported by version #{version}" if version < 10 && @node_endpoints != []
             list = @responses
             if enc.array_header(list, flexible, false)
               list.each do |item|
