@@ -12,18 +12,27 @@ module Async
   module Kafka
     # Bootstrap, connection pool and cached metadata for one Kafka cluster. Must be used inside an Async task.
     #
-    # Metadata refreshes are single-flight: while one is running, concurrent callers wait for it and share
-    # its result. `metadata_min_age` is a floor between refreshes (bypass it with `force: true`, e.g. after a
+    # Metadata refreshes are single-flight: while one is running, concurrent callers whose topics it covers
+    # wait for it and share its result; a caller asking for topics it does not cover waits and then runs its
+    # own refresh. `metadata_min_age` is a floor between refreshes (bypass it with `force: true`, e.g. after a
     # retriable error); `metadata_max_age` makes `metadata` refresh on its own.
     class Cluster
       DEFAULT_PORT = 9092
       MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
 
-      # One refresh in progress; waiters block in #wait and get its result (or error).
+      # One refresh in progress for `topics` (nil = all topics); waiters block in #wait and get its result (or error).
       class Flight
-        def initialize
+        def initialize(topics)
+          @topics = topics
           @condition = Async::Condition.new
           @done = false
+        end
+
+        def done? = @done
+
+        # Whether this refresh fetches everything a caller asking for `topics` needs.
+        def covers?(topics)
+          @topics.nil? || (!topics.nil? && (topics - @topics).empty?)
         end
 
         def wait
@@ -95,7 +104,10 @@ module Async
       # last refresh is younger than `metadata_min_age` and already covers the topics, unless `force`.
       def refresh_metadata!(topics: nil, force: false)
         topics = topics&.map(&:to_s)&.uniq
-        return @flight.wait if @flight
+        while (flight = @flight) && !flight.done?
+          snapshot = flight.wait
+          return snapshot if flight.covers?(topics)
+        end
         return @metadata if !force && @metadata && fresh?(topics)
         run_refresh(topics)
       end
@@ -144,7 +156,7 @@ module Async
       end
 
       def run_refresh(topics)
-        flight = @flight = Flight.new
+        flight = @flight = Flight.new(topics)
         completed = false
         begin
           update = ClusterMetadata.from_response(fetch_metadata(topics), fetched_at: @clock.call)

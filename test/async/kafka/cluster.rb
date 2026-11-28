@@ -360,6 +360,53 @@ describe "Async::Kafka::Cluster" do
     sleep 0.005 until broker.open_connections.zero? || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
   end
 
+  describe "single-flight refreshes with different topic sets" do
+    it "runs another refresh when the in-flight one does not cover the topics asked for" do
+      FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker, task|
+        started, release = gate_first(broker, 3)
+        cluster = cluster_for(broker)
+        first = task.async {cluster.refresh_metadata!(topics: ["a"], force: true)}
+        started.pop
+        second = task.async {cluster.refresh_metadata!(topics: ["b"], force: true)}
+        release.push(true)
+        first.wait
+        expect(second.wait.topics.keys).to be(:include?, "b")
+        expect(broker.requests_for(3).map {|r| r.message.topics.map(&:name)}).to be == [["a"], ["b"]]
+        cluster.close
+      end
+    end
+
+    it "returns every topic to an all-topics caller that joined a partial refresh" do
+      FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker, task|
+        started, release = gate_first(broker, 3)
+        cluster = cluster_for(broker)
+        first = task.async {cluster.refresh_metadata!(topics: ["a"], force: true)}
+        started.pop
+        second = task.async {cluster.refresh_metadata!(force: true)}
+        release.push(true)
+        first.wait
+        expect(second.wait.topics.keys.sort).to be == %w[a b]
+        expect(broker.requests_for(3).size).to be == 2
+        cluster.close
+      end
+    end
+
+    it "still shares one request between callers whose topics are covered" do
+      FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker, task|
+        started, release = gate_first(broker, 3)
+        cluster = cluster_for(broker)
+        first = task.async {cluster.refresh_metadata!(force: true)}
+        started.pop
+        joiners = [["a"], ["b"], nil, ["a", "b"]].map {|topics| task.async {cluster.refresh_metadata!(topics: topics, force: true)}}
+        release.push(true)
+        snapshot = first.wait
+        expect(joiners.map(&:wait).map {|result| result.equal?(snapshot)}).to be == [true] * 4
+        expect(broker.requests_for(3).size).to be == 1
+        cluster.close
+      end
+    end
+  end
+
   it "leaves no open socket when the cluster is closed during a dial" do
     FakeBroker.run(topics: {"t" => 1}) do |broker, task|
       cluster = cluster_for(broker)
