@@ -108,14 +108,20 @@ module Async
           unless codec.respond_to?(:compress) && codec.respond_to?(:decompress)
             raise ArgumentError, "codec must respond to compress and decompress"
           end
+          # Keep both maps one-to-one: drop what this registration displaces (the name's old id and the id's old name).
+          old_id, = @by_name[name]
+          @by_id.delete(old_id) if old_id
+          old_name, = @by_id[id]
+          @by_name.delete(old_name) if old_name
           @by_name[name] = [id, codec].freeze
           @by_id[id] = [name, codec].freeze
           self
         end
 
         def unregister(name)
-          id, = @by_name.delete(name.to_sym)
-          @by_id.delete(id) if id
+          name = name.to_sym
+          id, = @by_name.delete(name)
+          @by_id.delete(id) if id && @by_id[id]&.first == name
           self
         end
 
