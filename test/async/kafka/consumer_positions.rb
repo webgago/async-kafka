@@ -27,6 +27,22 @@ describe "Async::Kafka::Consumer positions" do
       end
     end
 
+    it "does not let a late offset reset overwrite a position that position() resolved" do
+      ct_run(topics: {"t" => 1}, auto_offset_reset: :latest) do |consumer, broker|
+        ct_log(broker).append(%w[a b c])
+        tp = ["t", 0]
+        consumer.assign([tp])
+        consumer.pause(tp) # no background reset while paused
+        expect(consumer.position("t", 0)).to be == 3
+        state = consumer.fetcher.positions[tp]
+        ct_log(broker).append(%w[d e]) # the end offset moves on; an answer computed now would say 5
+        consumer.fetcher.send(:reset_offsets, 1, [[state, state.token, :latest]]) # the late background reset
+        expect(state.position).to be == 3
+        expect(state.fetch_offset).to be == 3
+        expect(consumer.position("t", 0)).to be == 3
+      end
+    end
+
     it "raises NoOffsetError from poll and position with auto_offset_reset: :none, until a seek" do
       ct_run(auto_offset_reset: :none) do |consumer, broker|
         ct_log(broker).append(%w[a b c])

@@ -50,6 +50,7 @@ module Async
             break if out.size >= limit
             n = [limit - out.size, available].min
             slice = chunk.records.slice(chunk.index, n)
+            chunk.records.fill(nil, chunk.index, n) # do not keep delivered records alive until the chunk is used up
             chunk.index += n
             out.concat(slice)
             done = chunk.index == chunk.records.size

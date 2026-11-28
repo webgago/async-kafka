@@ -380,4 +380,105 @@ describe "Async::Kafka::Cluster" do
       expect {cluster.connection(1)}.to raise_exception(AKCL::ConnectionClosedError)
     end
   end
+
+  # Makes the first request of `api_key` stop inside the broker until the returned `release` queue is pushed to;
+  # `started` receives a value once that request has arrived.
+  def gate_first(broker, api_key)
+    started = Async::Queue.new
+    release = Async::Queue.new
+    gated = true
+    broker.on(api_key) do |_request|
+      if gated
+        gated = false
+        started.push(true)
+        release.pop
+      end
+      FakeBroker::Delay.new(0, nil)
+    end
+    [started, release]
+  end
+
+  def wait_for_broker_to_drop_connections(broker)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+    sleep 0.005 until broker.open_connections.zero? || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+  end
+
+  describe "single-flight refreshes with different topic sets" do
+    it "runs another refresh when the in-flight one does not cover the topics asked for" do
+      FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker, task|
+        started, release = gate_first(broker, 3)
+        cluster = cluster_for(broker)
+        first = task.async {cluster.refresh_metadata!(topics: ["a"], force: true)}
+        started.pop
+        second = task.async {cluster.refresh_metadata!(topics: ["b"], force: true)}
+        release.push(true)
+        first.wait
+        expect(second.wait.topics.keys).to be(:include?, "b")
+        expect(broker.requests_for(3).map {|r| r.message.topics.map(&:name)}).to be == [["a"], ["b"]]
+        cluster.close
+      end
+    end
+
+    it "returns every topic to an all-topics caller that joined a partial refresh" do
+      FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker, task|
+        started, release = gate_first(broker, 3)
+        cluster = cluster_for(broker)
+        first = task.async {cluster.refresh_metadata!(topics: ["a"], force: true)}
+        started.pop
+        second = task.async {cluster.refresh_metadata!(force: true)}
+        release.push(true)
+        first.wait
+        expect(second.wait.topics.keys.sort).to be == %w[a b]
+        expect(broker.requests_for(3).size).to be == 2
+        cluster.close
+      end
+    end
+
+    it "still shares one request between callers whose topics are covered" do
+      FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker, task|
+        started, release = gate_first(broker, 3)
+        cluster = cluster_for(broker)
+        first = task.async {cluster.refresh_metadata!(force: true)}
+        started.pop
+        joiners = [["a"], ["b"], nil, ["a", "b"]].map {|topics| task.async {cluster.refresh_metadata!(topics: topics, force: true)}}
+        release.push(true)
+        snapshot = first.wait
+        expect(joiners.map(&:wait).map {|result| result.equal?(snapshot)}).to be == [true] * 4
+        expect(broker.requests_for(3).size).to be == 1
+        cluster.close
+      end
+    end
+  end
+
+  it "does a full refresh after metadata_max_age even while one topic is refreshed often" do
+    FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker|
+      clock = TestClock.new
+      cluster = cluster_for(broker, clock: clock, metadata_min_age: 5, metadata_max_age: 300)
+      cluster.refresh_metadata!(force: true) # full snapshot at t=100
+      clock.now += 200
+      cluster.refresh_metadata!(topics: ["a"], force: true) # partial refresh at t=300
+      clock.now += 90
+      cluster.metadata # topic b is 290 s old: nothing to do yet
+      expect(broker.requests_for(3).size).to be == 2
+      clock.now += 20 # t=410: topic b was last fetched 310 s ago, more than metadata_max_age
+      cluster.metadata
+      expect(broker.requests_for(3).count {|r| r.message.topics.nil?}).to be == 2
+      cluster.close
+    end
+  end
+
+  it "leaves no open socket when the cluster is closed during a dial" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+      cluster = cluster_for(broker)
+      cluster.metadata # the bootstrap connection is closed again after this
+      started, release = gate_first(broker, 18) # the next dial stalls in ApiVersions
+      dial = task.async {outcome_of {cluster.connection(1, purpose: :fetch)}}
+      started.pop
+      cluster.close # runs while the dial is inside connect
+      release.push(true)
+      expect(dial.wait).to be_a(AKCL::ConnectionClosedError)
+      wait_for_broker_to_drop_connections(broker)
+      expect(broker.open_connections).to be == 0
+    end
+  end
 end
