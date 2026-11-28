@@ -307,7 +307,7 @@ module Async
             return if absent == :never
             ref = "@#{f.ruby_name}"
             default = default_expr(f)
-            differs = if f.array && default == "[]" then "!#{ref}.to_a.empty?"
+            differs = if f.array && default == "[]" then "#{ref} != []"
             elsif default == "nil" then "!#{ref}.nil?"
             else "#{ref} != #{default}"
             end

@@ -227,6 +227,21 @@ describe Codegen do
       end
     end
 
+    it "treats a null array as a non-default value the version cannot carry" do
+      field = {"name" => "Topics", "type" => "[]int32", "versions" => "1+", "nullableVersions" => "1+"}
+      with_request([field]) do |klass|
+        expect {klass.new(topics: nil).encode(0)}.to raise_exception(Async::Kafka::Protocol::EncodeError, message: be =~ /topics/)
+        expect {klass.new(topics: [1]).encode(0)}.to raise_exception(Async::Kafka::Protocol::EncodeError, message: be =~ /topics/)
+        expect(klass.new.encode(0)).to be == "".b
+      end
+    end
+
+    it "is enforced in the generated messages (a null OffsetFetchRequest topics at v8)" do
+      request = Async::Kafka::Protocol::Messages::OffsetFetchRequest
+      expect {request.new(topics: nil).encode(8)}.to raise_exception(Async::Kafka::Protocol::EncodeError, message: be =~ /topics/)
+      expect(request.new(topics: nil).encode(2)).to be =~ /\xFF\xFF\xFF\xFF/n
+    end
+
     it "refuses to drop a non-default value of a non-ignorable field the version cannot carry" do
       field = {"name" => "Late", "type" => "string", "versions" => "1+", "default" => "x"}
       ignorable = {"name" => "Quiet", "type" => "int32", "versions" => "1+", "ignorable" => true}

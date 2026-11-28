@@ -85,7 +85,7 @@ module Async
 
           def write(enc, version)
             flexible = version >= 4
-            raise EncodeError, "DeleteTopicsRequest.topics is not supported by version #{version}" if version < 6 && !@topics.to_a.empty?
+            raise EncodeError, "DeleteTopicsRequest.topics is not supported by version #{version}" if version < 6 && @topics != []
             if version >= 6
               list = @topics
               if enc.array_header(list, flexible, false)
