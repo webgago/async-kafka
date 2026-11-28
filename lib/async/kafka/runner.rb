@@ -18,7 +18,7 @@ module Async
   module Kafka
     # Runner script DSL for Kafka consumers:
     #
-    #   #!/usr/bin/env bundle exec async-runner run -f
+    #   #!/usr/bin/env -S bundle exec async-runner run -f
     #   require "async/kafka/runner"
     #
     #   kafka_defaults bootstrap_servers: "localhost:9092"
@@ -29,6 +29,8 @@ module Async
     #       process(message)
     #     end
     #   end
+    #
+    # (The `-S` is required on Linux, which passes the rest of a shebang line to env as one argument.)
     #
     # Each instance builds its own consumer inside `run` (never in `setup`, which runs before forking). `job_id`
     # makes the client id `"<group>-<job_id>"`, and with `static: true` the static group instance id, so a restarted

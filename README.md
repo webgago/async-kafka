@@ -361,7 +361,7 @@ queued, commits, committed_offsets, watermarks, paused) is for tests and operato
 `consume` and `kafka_defaults` to the script DSL of [async-runner](https://github.com/webgago/async-runner):
 
 ```ruby
-#!/usr/bin/env bundle exec async-runner run -f
+#!/usr/bin/env -S bundle exec async-runner run -f
 require "async/kafka/runner"
 
 kafka_defaults bootstrap_servers: ENV.fetch("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
@@ -386,7 +386,7 @@ Switching the commit mode: the `commit:` option, or `ASYNC_KAFKA_COMMIT=batch|me
 honoured only when the script passes no `commit:` itself (`kafka_defaults commit:` counts as a default, the variable
 wins over it). A `--commit` flag on the runner command line would need a change in async-runner. Bootstrap servers:
 `bootstrap_servers:`, `kafka_defaults`, or `KAFKA_BOOTSTRAP_SERVERS`. Run it with `bundle exec async-runner run --count 2 --jobs 10 -f examples/consume.rb` (or `./examples/consume.rb`, whose shebang
-does the same, but `--count` then defaults to the number of CPUs: one instance per core, so pass the flags when
+(`env -S`: required on Linux, which passes the whole line as one argument without it) does the same, but `--count` then defaults to the number of CPUs: one instance per core, so pass the flags when
 you want fewer). With `static: true` an instance that stops does not leave the group: its partitions wait for its
 return, or for `session_timeout` (45 s by default), so changing `--count` between runs shows up as idle partitions for
 that long. See `examples/consume.rb` (runner) and `examples/consume_standalone.rb` (core API; it turns SIGTERM
