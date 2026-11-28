@@ -1,0 +1,176 @@
+# frozen_string_literal: true
+
+require_relative "processing_support"
+
+describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
+  def committed(coordinator, partition = 0) = pt_offsets(coordinator)[["t", partition]]
+
+  def buffered(processor) = processor.consumer.fetcher.positions.buffered_records
+
+  it "bounds queued and running messages and the fetch buffer when handlers are slow, without a rebalance" do
+    gt_run(topics: {"t" => 3}) do |broker, coordinator, events|
+      3.times do |p|
+        40.times {|b| gt_append(broker, "t", p, Array.new(10) {|i| {value: "v#{b * 10 + i}" * 100}})}
+      end
+      lost = []
+      processor = pt_processor(broker, concurrency: 2, max_queued_records: 6, max_buffered_records: 20,
+        max_partition_fetch_bytes: 4_000, commit: :batch, commit_interval: 0.2, on_lost: ->(parts) {lost << parts})
+      task = pt_start(processor) {|_m| sleep 0.01}
+      peak_work = 0
+      peak_buffer = 0
+      ct_until(10) do
+        stats = processor.stats
+        peak_work = [peak_work, stats.queued + stats.in_flight].max
+        peak_buffer = [peak_buffer, buffered(processor)].max
+        stats.processed >= 150
+      end
+      expect(peak_work).to be <= 6
+      # a soft bound: the records already requested when the limit was hit still arrive (a few per partition)
+      expect(peak_buffer).to be <= 20 + 3 * 45
+      expect(peak_buffer).to be < 600
+      expect(lost).to be == []
+      expect(events.count {|e| e[0] == :expired}).to be == 0
+      expect(processor.consumer.generation).to be == 1
+      processor.stop
+      task.wait
+    end
+  end
+
+  it "pauses a partition whose queue is full, so a slow partition does not starve the others" do
+    gt_run(topics: {"t" => 3}) do |broker, coordinator, _events|
+      pt_fill(broker, {0 => 30, 1 => 60, 2 => 60})
+      processor = pt_processor(broker, concurrency: 10, max_queued_records: 20, max_lane_records: 4,
+        commit: :message)
+      seen_paused = false
+      task = pt_start(processor) {|m| sleep(m.partition.zero? ? 0.1 : 0)}
+      done = ct_until(8) do
+        seen_paused ||= processor.stats.paused.include?(["t", 0])
+        committed(coordinator, 1) == 60 && committed(coordinator, 2) == 60
+      end
+      expect(done).to be == true
+      expect(seen_paused).to be == true
+      expect(processor.stats.processed - 120).to be < 15 # the slow partition only got a few messages done
+      processor.stop
+      task.wait
+    end
+  end
+
+  it "keeps polling alive while every handler is busy: no max_poll_interval departure, no session loss" do
+    gt_run(topics: {"t" => 1}) do |broker, coordinator, events|
+      pt_fill(broker, {0 => 3})
+      processor = pt_processor(broker, concurrency: 1, max_queued_records: 2, max_poll_interval: 0.4, session_timeout: 1,
+        keepalive_interval: 0.1, commit: :message)
+      task = pt_start(processor) {|_m| sleep 0.6} # longer than max_poll_interval, with the queue full: no poll in between
+      expect(ct_until(10) {processor.stats.processed == 3}).to be == true
+      expect(events.count {|e| e[0] == :leave}).to be == 0
+      expect(events.count {|e| e[0] == :expired}).to be == 0
+      expect(processor.consumer.generation).to be == 1
+      expect(ct_until {committed(coordinator) == 3}).to be == true
+      processor.stop
+      task.wait
+    end
+  end
+
+  it "uses a spawn hook that blocks when its own limit is reached" do
+    gt_run(topics: {"t" => 4}) do |broker, coordinator, _events|
+      pt_fill(broker, (0..3).to_h {|p| [p, 6]})
+      semaphore = Async::Semaphore.new(2)
+      spawned = 0
+      hook = ->(&block) {semaphore.async {spawned += 1; block.call}}
+      processor = pt_processor(broker, spawn: hook, commit: :batch, commit_interval: 0.2)
+      probe = PtProbe.new(delay: 0.01, seed: 4)
+      task = pt_start(processor, &probe)
+      expect(ct_until(10) {probe.count == 24}).to be == true
+      expect(probe.max_active).to be == 2
+      expect(spawned).to be == 24
+      expect(probe.max_per_partition).to be == 1
+      processor.stop
+      task.wait
+      expect(pt_offsets(coordinator).values).to be == [6, 6, 6, 6]
+    end
+  end
+
+  it "does not run a message after stop was requested, even if it was already claimed" do
+    gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+      pt_fill(broker, {0 => 20})
+      processor = pt_processor(broker, commit: :message)
+      count = 0
+      task = pt_start(processor) do |_m|
+        count += 1
+        processor.stop if count == 3
+      end
+      task.wait
+      expect(count).to be == 3
+      expect(committed(coordinator)).to be == 3
+    end
+  end
+
+  with "Async::Kafka.consume" do
+    it "runs the block, hands the processor to a two-argument block, and returns the stats after stop" do
+      gt_run(topics: {"t" => 2}) do |broker, coordinator, _events|
+        pt_fill(broker, {0 => 5, 1 => 5})
+        seen = []
+        stats = Async::Kafka.consume(["t"], bootstrap_servers: broker.address, **gt_options(client_id: "c"),
+          commit: :message) do |message, processor|
+          seen << message.value
+          processor.stop if seen.size == 10
+        end
+        expect(stats.processed).to be == 10
+        expect(seen.sort).to be == (0..1).flat_map {|p| (0...5).map {|i| "#{p}:#{i}"}}.sort
+        expect(pt_offsets(coordinator)).to be == {["t", 0] => 5, ["t", 1] => 5}
+      end
+    end
+
+    it "raises the handler's error after the graceful drain" do
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+        pt_fill(broker, {0 => 5})
+        error = ct_outcome do
+          Async::Kafka.consume(["t"], bootstrap_servers: broker.address, **gt_options(client_id: "c"), logger: PtLogger.new) do |m|
+            raise "bad" if m.offset == 3
+          end
+        end
+        expect(error).to be_a(RuntimeError)
+        expect(pt_offsets(coordinator)).to be == {["t", 0] => 3}
+      end
+    end
+
+    it "needs a block" do
+      Sync do
+        expect(ct_outcome {Async::Kafka.consume(["t"], bootstrap_servers: "127.0.0.1:1", group_id: "g")}).to be_a(ArgumentError)
+      end
+    end
+  end
+
+  it "chains the user's on_assigned and on_revoked after its own work" do
+    gt_run(topics: {"t" => 2}) do |broker, coordinator, events|
+      pt_fill(broker, {0 => 3, 1 => 3})
+      processor = pt_processor(broker, commit: :batch, commit_interval: 60,
+        on_assigned: ->(parts) {events << [:user_assigned, parts.size]},
+        on_revoked: ->(parts) {events << [:user_revoked, parts.size]})
+      task = pt_start(processor) {|_m| nil}
+      expect(ct_until {processor.stats.processed == 6}).to be == true
+      processor.stop
+      task.wait
+      expect(events.select {|e| e[0] == :user_assigned}).to be == [[:user_assigned, 2]]
+      expect(events.select {|e| e[0] == :user_revoked}).to be == [[:user_revoked, 2]]
+      # the processor committed before the user's on_revoked ran at close, and before it left
+      expect(events.index {|e| e[0] == :commit}).to be < events.index {|e| e[0] == :user_revoked}
+    end
+  end
+
+  it "reports stats" do
+    gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events|
+      pt_fill(broker, {0 => 4})
+      processor = pt_processor(broker, commit: :message)
+      task = pt_start(processor) {|_m| nil}
+      expect(ct_until {processor.stats.processed == 4}).to be == true
+      stats = processor.stats
+      expect(stats.delivered).to be == 4
+      expect(stats.assigned).to be == [["t", 0]]
+      expect(ct_until {processor.committed_offsets == {["t", 0] => 4}}).to be == true
+      expect(processor.watermarks).to be == {["t", 0] => 4}
+      processor.stop
+      task.wait
+    end
+  end
+end

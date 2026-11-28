@@ -1,0 +1,658 @@
+# frozen_string_literal: true
+
+require "async"
+require "async/condition"
+require "async/semaphore"
+require "console"
+
+require_relative "errors"
+require_relative "wakeup"
+require_relative "consumer"
+require_relative "processing/offset_tracker"
+require_relative "processing/commit_policy"
+
+module Async
+  module Kafka
+    # Added to an exception a handler raised that ended a Processor (the exception itself is raised unchanged, so
+    # `rescue MyError` and `rescue_from MyError` keep working): says which message it was about.
+    module MessageFailure
+      attr_accessor :kafka_record
+
+      def kafka_topic = kafka_record&.topic
+      def kafka_partition = kafka_record&.partition
+      def kafka_offset = kafka_record&.offset
+    end
+
+    # What Processor#stats returns. Offsets are "next offset to read" (what a commit stores).
+    ProcessorStats = Data.define(:delivered, :processed, :failed, :skipped, :in_flight, :queued, :commits,
+      :stale_commits, :committed_offsets, :watermarks, :paused, :assigned)
+
+    # The message-processing layer on top of a group Consumer: it polls, runs your handler for every message under
+    # an ordering rule and a concurrency limit, tracks which offsets are finished, and commits them.
+    #
+    #   processor = Async::Kafka::Processor.new(["orders"], bootstrap_servers: "localhost:9092", group_id: "billing",
+    #     commit: :batch, ordering: :partition)
+    #   processor.run {|message| handle(message)}      # returns after #stop, raises when a handler failed
+    #
+    # `Async::Kafka.consume` is the same in one call. The processor owns the commit policy: its consumer is created
+    # with `enable_auto_commit: false` (a consumer passed in with `consumer:` must have it off) and every commit goes
+    # through `Consumer#commit(offsets)` with the processor's own watermarks. The consumer is closed by `run`.
+    #
+    # Commit modes (`commit:`; the committed offset is always the last finished message + 1):
+    # * `:batch` (default): finished offsets are resolved in memory and committed every `commit_interval` seconds or
+    #   `commit_threshold` finished messages, whichever comes first, and always on revoke, on shutdown and after a
+    #   handler error. A crash re-delivers at most what finished since the last commit (plus what was running).
+    # * `:message`: a commit is started as soon as a message finished. One commit request is in flight at a time;
+    #   messages that finish meanwhile are covered by the next request (latest watermark wins), so under load one
+    #   request covers many messages, but nothing waits on a timer. A crash re-delivers at most the running messages.
+    #
+    # Ordering (`ordering:`):
+    # * `:partition` (default): one message at a time per partition, in offset order; partitions run concurrently.
+    # * `:key`: messages of one partition with the same key run one at a time in order, other keys concurrently.
+    #   Messages without a key are one more serial lane per partition. Same key in different partitions is not ordered.
+    # * `:none`: every message is a concurrent task. Unsafe for order-sensitive work.
+    # For `:key` and `:none` (and always) only the contiguous prefix of finished offsets is committed: the watermark of
+    # a partition never passes a message that has not finished or has failed.
+    #
+    # Concurrency: at most `concurrency` handlers run at once (an Async::Semaphore), or whatever the `spawn:` hook
+    # allows: `spawn` is called with a block that must run as a concurrent task, and may block its caller while its
+    # own limit is reached (the async-runner integration passes the job's `--jobs` semaphore this way).
+    #
+    # Backpressure: the dispatcher polls only while fewer than `max_queued_records` (default 2 x concurrency) messages are
+    # queued or running; a partition with `max_lane_records` messages queued is paused (and resumed when its queue
+    # drained to half), so one slow partition cannot take the whole budget. While nothing is polled the dispatcher calls
+    # `Consumer#keepalive!` every `keepalive_interval` seconds, so `max_poll_interval` is never hit by a busy handler;
+    # the heartbeat is independent anyway (see Consumer). The consumer's own fetch buffer is capped too
+    # (`max_buffered_records`, default 4 x max_queued_records).
+    #
+    # Errors (`on_error:`): a StandardError from the handler is passed to `on_error`.
+    # * `:raise` (default): unhandled. The processor stops dispatching, lets the running handlers finish (bounded by
+    #   `shutdown_timeout`), commits what finished below the failed message, leaves the group, closes, and `run`
+    #   raises the original error (with MessageFailure, see `failure`).
+    # * `:skip`: logged at error level; the message counts as finished.
+    # * a callable `->(error, message) {}`: handled when it returns, unhandled when it raises.
+    # Cancellation (Async::Cancel/Stop, Interrupt, Terminate) is not an error: `run` shuts down gracefully, then the
+    # exception continues on its way. Handlers that did not finish are never marked as done.
+    #
+    # Rebalances (the group callbacks run in the member's fiber): on revoke, queued messages of the revoked
+    # partitions are dropped, their running handlers are awaited (at most `revoke_timeout`, default 80% of the
+    # consumer's rebalance_timeout; then cancelled), their watermarks committed synchronously, and only then the
+    # callback returns, so the rejoin waits for it. On lost membership nothing is committed: the handlers are
+    # cancelled and their results discarded (a handler that cannot be cancelled may still finish, harmlessly).
+    # `on_assigned` / `on_revoked` / `on_lost` of the user run after the processor's own work.
+    class Processor
+      Failure = Struct.new(:error, :record)
+      WaitExpired = Class.new(StandardError)
+      private_constant :WaitExpired
+
+      COMMIT_MODES = %i[batch message].freeze
+      ORDERINGS = %i[partition key none].freeze
+      NO_KEY = :no_key
+      CANCEL_GRACE = 2
+
+      # Everything the processor knows about one assigned partition.
+      class PartitionState
+        attr_reader :tp, :tracker, :lanes
+        attr_accessor :queued, :running, :paused, :closed
+
+        def initialize(tp)
+          @tp = tp
+          @tracker = Processing::OffsetTracker.new(tp)
+          @lanes = {}
+          @queued = 0
+          @running = 0
+          @paused = false
+          @closed = false
+        end
+      end
+
+      # A queue of messages that must run one after the other (`serial`) or may overlap (`:none`).
+      class Lane
+        attr_reader :partition, :key, :queue, :serial
+        attr_accessor :running, :ready
+
+        def initialize(partition, key, serial:)
+          @partition = partition
+          @key = key
+          @serial = serial
+          @queue = []
+          @running = 0
+          @ready = false
+        end
+      end
+      private_constant :Lane
+
+      attr_reader :consumer, :failure, :commit_mode, :ordering
+
+      # `topics` are subscribed by `run`. Options not listed here (bootstrap_servers:, group_id:, client_id:,
+      # group_instance_id:, session_timeout:, ... see Consumer) go to the Consumer. Must be called inside a reactor.
+      def initialize(topics, consumer: nil, commit: :batch, ordering: :partition, concurrency: 100,
+        commit_interval: 5, commit_threshold: 1000, shutdown_timeout: 30, on_error: :raise, spawn: nil,
+        max_queued_records: nil, max_lane_records: nil, revoke_timeout: nil, poll_timeout: 0.5,
+        keepalive_interval: 1.0, on_assigned: nil, on_revoked: nil, on_lost: nil, logger: Console, clock: Processing::MONOTONIC_CLOCK,
+        **consumer_options)
+        @commit_mode = commit.respond_to?(:to_sym) ? commit.to_sym : commit
+        @ordering = ordering.respond_to?(:to_sym) ? ordering.to_sym : ordering
+        raise ConfigError, "commit must be :batch or :message (got #{commit.inspect})" unless COMMIT_MODES.include?(@commit_mode)
+        raise ConfigError, "ordering must be :partition, :key or :none (got #{ordering.inspect})" unless ORDERINGS.include?(@ordering)
+        positive_integer!(:concurrency, concurrency)
+        positive_integer!(:commit_threshold, commit_threshold)
+        positive_number!(:commit_interval, commit_interval)
+        positive_number!(:poll_timeout, poll_timeout)
+        positive_number!(:keepalive_interval, keepalive_interval)
+        raise ConfigError, "shutdown_timeout must be a non-negative number (got #{shutdown_timeout.inspect})" unless
+          shutdown_timeout.is_a?(Numeric) && shutdown_timeout >= 0
+        unless on_error == :raise || on_error == :skip || on_error.respond_to?(:call)
+          raise ConfigError, "on_error must be :raise, :skip or a callable taking (error, message) (got #{on_error.inspect})"
+        end
+        raise ConfigError, "spawn must respond to #call (a block runs as a concurrent task)" unless spawn.nil? || spawn.respond_to?(:call)
+        @max_queued = max_queued_records || 2 * concurrency
+        positive_integer!(:max_queued_records, @max_queued)
+        @max_lane = max_lane_records || [@max_queued / 2, 1].max
+        positive_integer!(:max_lane_records, @max_lane)
+        @callbacks = {on_assigned: on_assigned, on_revoked: on_revoked, on_lost: on_lost}
+        @callbacks.each do |name, callback|
+          raise ConfigError, "#{name} must respond to #call" unless callback.nil? || callback.respond_to?(:call)
+        end
+        @topics = topics
+        @on_error = on_error
+        @spawn = spawn
+        @concurrency = concurrency
+        @shutdown_timeout = shutdown_timeout
+        @poll_timeout = poll_timeout
+        @keepalive_interval = keepalive_interval
+        @logger = logger
+        @policy = Processing::CommitPolicy.build(@commit_mode, interval: commit_interval, threshold: commit_threshold,
+          clock: clock)
+        @consumer = build_consumer(consumer, consumer_options)
+        # a poll that waits longer than max_poll_interval would itself make the member leave
+        if (interval = @consumer.max_poll_interval)
+          @poll_timeout = [@poll_timeout, interval / 4.0].min
+          @keepalive_interval = [@keepalive_interval, interval / 4.0].min
+        end
+        @revoke_timeout = revoke_timeout || (rebalance = @consumer.rebalance_timeout || 300
+                                             [rebalance * 0.8, rebalance - 5].max)
+        init_state
+      end
+
+      # Subscribes and processes messages with the block (called with a ConsumerRecord) until `stop`, a failure or
+      # cancellation; then shuts down (see `shutdown`). Returns the stats; raises the failure, if any.
+      def run(&handler)
+        raise ArgumentError, "run needs a block that takes the message" unless handler
+        raise StateError, "this processor was already started" if @started
+        raise ReactorRequiredError, "Processor#run must be called inside an Async reactor" unless Async::Task.current?
+        @started = true
+        @handler = handler
+        begin
+          start
+          @stop_wakeup.wait until @stop_requested
+        ensure
+          shutdown
+        end
+        raise @failure.error if @failure
+        stats
+      end
+
+      # Asks the processor to shut down: nothing new is dispatched, running handlers finish, offsets are committed,
+      # the group is left and the consumer closed, all by the fiber that is in `run`. Idempotent; never blocks
+      # unless `wait: true` (ignored when called from a handler, which would wait for itself).
+      def stop(wait: false)
+        request_stop
+        self.wait if wait && @started && !@running.key?(Async::Task.current?)
+        self
+      end
+
+      # Blocks until `run` finished its shutdown.
+      def wait
+        @finished_condition.wait until @finished
+        self
+      end
+
+      def stopped? = @stop_requested
+      def finished? = @finished
+
+      # Commits every watermark now and waits for the broker. Returns the offsets stored. A commit refused because
+      # the member left its generation is dropped (counted in stats) and returns {}.
+      def commit_now = commit_offsets
+
+      def in_flight = @in_flight
+      def queued = @queued
+      def committed_offsets = @committed.dup
+      def watermarks = @partitions.each_with_object({}) {|(tp, part), acc| acc[tp] = part.tracker.watermark if part.tracker.watermark}
+
+      def stats
+        ProcessorStats.new(delivered: @delivered, processed: @processed, failed: @failed, skipped: @skipped,
+          in_flight: @in_flight, queued: @queued, commits: @commits, stale_commits: @stale_commits,
+          committed_offsets: committed_offsets, watermarks: watermarks,
+          paused: @partitions.values.select(&:paused).map(&:tp), assigned: @partitions.keys)
+      end
+
+      private
+
+      def init_state
+        @partitions = {}
+        @ready = []
+        @running = {}
+        @committed = {}
+        @queued = 0
+        @in_flight = 0
+        @delivered = 0
+        @processed = 0
+        @failed = 0
+        @skipped = 0
+        @commits = 0
+        @stale_commits = 0
+        @started = false
+        @stop_requested = false
+        @stopping = false
+        @shut_down = false
+        @finished = false
+        @failure = nil
+        @commit_error = nil
+        @stop_wakeup = Wakeup.new
+        @work = Wakeup.new
+        @capacity = Wakeup.new
+        @commit_wakeup = Wakeup.new
+        @idle = Async::Condition.new
+        @finished_condition = Async::Condition.new
+        @commit_lock = Async::Semaphore.new(1)
+      end
+
+      def build_consumer(consumer, options)
+        if consumer
+          raise ConfigError, "pass either consumer: or consumer options, not both (got #{options.keys.inspect})" unless options.empty?
+          raise ConfigError, "consumer must be an Async::Kafka::Consumer" unless consumer.is_a?(Consumer)
+          raise ConfigError, "the consumer needs a group_id" if consumer.group_state.nil?
+          if consumer.auto_commit?
+            raise ConfigError, "the processor commits offsets itself: create the consumer with enable_auto_commit: false"
+          end
+          return consumer
+        end
+        raise ConfigError, "a processor needs a group_id: (or a consumer:)" unless options[:group_id]
+        if options.fetch(:enable_auto_commit, false)
+          raise ConfigError, "the processor commits offsets itself: enable_auto_commit cannot be turned on (use commit: :batch or :message)"
+        end
+        options = {max_buffered_records: [4 * @max_queued, 1000].max}.merge(options)
+        Consumer.new(**options, enable_auto_commit: false)
+      end
+
+      def positive_integer!(name, value)
+        raise ConfigError, "#{name} must be a positive Integer (got #{value.inspect})" unless value.is_a?(Integer) && value.positive?
+      end
+
+      def positive_number!(name, value)
+        raise ConfigError, "#{name} must be a positive number (got #{value.inspect})" unless value.is_a?(Numeric) && value.positive?
+      end
+
+      # ---- start and stop ----
+
+      def start
+        @semaphore = Async::Semaphore.new(@concurrency, parent: Async::Task.current) unless @spawn
+        @spawn ||= ->(&block) {@semaphore.async {block.call}}
+        parent = Async::Task.current
+        @committer = parent.async(transient: true, annotation: "kafka processor commits") {guarded(:commit_loop)}
+        @scheduler = parent.async(transient: true, annotation: "kafka processor scheduler") {guarded(:schedule_loop)}
+        @dispatcher = parent.async(transient: true, annotation: "kafka processor dispatcher") {guarded(:dispatch_loop)}
+        @consumer.subscribe(@topics, on_assigned: method(:on_assigned), on_revoked: method(:on_revoked),
+          on_lost: method(:on_lost))
+      end
+
+      def guarded(name)
+        send(name)
+      rescue StandardError => e
+        fail_processor(e) unless @stopping
+      end
+
+      def request_stop
+        return if @stop_requested
+        @stop_requested = true
+        @stop_wakeup.set
+      end
+
+      def fail_processor(error)
+        @failure ||= Failure.new(error, nil)
+        request_stop
+      end
+
+      # Graceful shutdown, run by the fiber in `run` (also when it was cancelled): stop polling and dispatching, let
+      # the running handlers finish (shutdown_timeout, then cancel them), commit the watermarks, leave the group and
+      # close. Nothing in here raises: a problem is logged, or kept to be raised once `run` is not being cancelled.
+      def shutdown
+        return if @shut_down
+        @shut_down = true
+        @stopping = true
+        @stop_requested = true
+        step("stopping the dispatcher") {@dispatcher&.stop}
+        step("dropping queued messages") {@partitions.each_value {|part| discard(part)}}
+        # The scheduler stays until the handlers are done: a spawn hook may make its tasks children of the caller.
+        @work.set
+        step("waiting for running handlers") {drain}
+        step("stopping the scheduler") {@scheduler&.stop}
+        step("the final commit") do
+          commit_offsets
+        rescue StandardError => e
+          @commit_error ||= e
+          log_error("final commit failed", e)
+        end
+        step("stopping the commit loop") {@committer&.stop}
+        step("closing the consumer") do
+          @partitions.each_value {|part| part.closed = true}
+          @partitions.clear
+          @consumer.close(commit: false)
+        rescue ConsumerFatalError => e
+          @failure ||= Failure.new(e, nil)
+        end
+        @failure ||= Failure.new(@commit_error, nil) if @commit_error
+      ensure
+        @finished = true
+        @finished_condition.signal
+      end
+
+      def step(what)
+        yield
+      rescue StandardError => e
+        log_error("shutdown failed while #{what}", e)
+      end
+
+      def drain
+        return if wait_until(@shutdown_timeout) {@in_flight.zero?}
+        @logger.warn(self, "#{@in_flight} handler(s) did not finish within shutdown_timeout (#{@shutdown_timeout}s); " \
+          "cancelling them (their offsets stay uncommitted)")
+        cancel_tasks(@running.keys)
+      end
+
+      def cancel_tasks(tasks)
+        tasks.each {|task| task.stop unless task.equal?(Async::Task.current?)}
+        wait_until(CANCEL_GRACE) {@in_flight.zero?}
+      end
+
+      # Waits until the block is true, signalled by every completion. True, or false after `timeout` seconds.
+      def wait_until(timeout)
+        return true if yield
+        Async::Task.current.with_timeout(timeout, WaitExpired) {@idle.wait until yield}
+        true
+      rescue WaitExpired
+        false
+      end
+
+      # ---- dispatcher ----
+
+      def dispatch_loop
+        until @stop_requested
+          free = @max_queued - (@queued + @in_flight)
+          if free <= 0
+            @consumer.keepalive!
+            @capacity.wait(@keepalive_interval)
+            next
+          end
+          records = @consumer.poll(timeout: @poll_timeout, max_records: [free, 500].min)
+          route(records) unless records.empty?
+        end
+      rescue ConsumerClosedError
+        raise unless @stopping
+      end
+
+      # No yielding in here: revocation (another fiber) never sees a half-routed batch.
+      def route(records)
+        touched = {}
+        records.each do |record|
+          part = (@partitions[[record.topic, record.partition]] ||= PartitionState.new([record.topic, record.partition].freeze))
+          next if part.closed
+          part.tracker.delivered(record.offset)
+          lane = lane_for(part, record)
+          lane.queue << record
+          part.queued += 1
+          @queued += 1
+          @delivered += 1
+          touched[part] = true
+          ready(lane)
+        end
+        touched.each_key {|part| pause_if_full(part)}
+        @work.set
+      end
+
+      def lane_for(part, record)
+        key = @ordering == :key ? (record.key || NO_KEY) : nil
+        part.lanes[key] ||= Lane.new(part, key, serial: @ordering != :none)
+      end
+
+      def ready(lane)
+        return if lane.ready || lane.queue.empty? || lane.partition.closed || (lane.serial && lane.running.positive?)
+        lane.ready = true
+        @ready << lane
+        @work.set
+      end
+
+      def pause_if_full(part)
+        return if part.paused || part.closed || part.queued < @max_lane
+        part.paused = true
+        @consumer.pause(part.tp)
+      rescue ArgumentError
+        part.paused = false
+      end
+
+      def resume_if_drained(part)
+        return unless part.paused && part.queued <= @max_lane / 2
+        part.paused = false
+        @consumer.resume(part.tp) unless part.closed
+      rescue ArgumentError
+        nil
+      end
+
+      # ---- scheduler: one message at a time out of the ready lanes, a slot per message ----
+
+      def schedule_loop
+        until @stop_requested
+          lane = @ready.shift
+          unless lane
+            @work.wait
+            next
+          end
+          lane.ready = false
+          next if lane.queue.empty? || lane.partition.closed || (lane.serial && lane.running.positive?)
+          record = claim(lane)
+          ready(lane)
+          launch(lane, record)
+        end
+      end
+
+      def claim(lane)
+        part = lane.partition
+        record = lane.queue.shift
+        part.queued -= 1
+        part.running += 1
+        lane.running += 1
+        @queued -= 1
+        @in_flight += 1
+        resume_if_drained(part)
+        record
+      end
+
+      def launch(lane, record)
+        started = false
+        @spawn.call do
+          started = true
+          execute(lane, record)
+        end
+      ensure
+        release(lane) unless started
+      end
+
+      # Runs in the task the spawn hook provides.
+      def execute(lane, record)
+        part = lane.partition
+        task = Async::Task.current
+        @running[task] = part
+        return if part.closed || @stop_requested
+        resolved = false
+        begin
+          @handler.call(record)
+          @processed += 1
+          resolved = true
+        rescue StandardError => e
+          resolved = handler_failed(e, record)
+        end
+        if resolved
+          part.tracker.done(record.offset)
+          @policy.resolved
+          @commit_wakeup.set
+        else
+          part.tracker.fail(record.offset)
+        end
+      ensure
+        @running.delete(task) if task
+        release(lane)
+      end
+
+      def release(lane)
+        part = lane.partition
+        part.running -= 1
+        lane.running -= 1
+        @in_flight -= 1
+        part.lanes.delete(lane.key) if @ordering == :key && lane.running.zero? && lane.queue.empty? && !lane.ready
+        ready(lane)
+        @capacity.set
+        @idle.signal
+      end
+
+      def discard(part)
+        part.closed = true
+        part.lanes.each_value {|lane| lane.queue.clear}
+        @queued -= part.queued
+        part.queued = 0
+        @capacity.set
+      end
+
+      # ---- handler errors ----
+
+      # True when the message counts as finished.
+      def handler_failed(error, record)
+        case @on_error
+        when :skip
+          log_error("handler failed for #{describe(record)}; skipping the message (on_error: :skip)", error)
+          @skipped += 1
+          true
+        when :raise
+          unhandled(error, record)
+        else
+          begin
+            @on_error.call(error, record)
+            @skipped += 1
+            true
+          rescue StandardError => e
+            log_error("on_error raised #{e.class} for #{describe(record)}", e) unless e.equal?(error)
+            unhandled(error, record)
+          end
+        end
+      end
+
+      def unhandled(error, record)
+        @failed += 1
+        log_error("handler failed for #{describe(record)}; stopping (its offset stays uncommitted)", error)
+        unless @failure
+          begin
+            error.extend(MessageFailure)
+            error.kafka_record = record
+          rescue FrozenError
+            nil
+          end
+          @failure = Failure.new(error, record)
+        end
+        request_stop
+        false
+      end
+
+      def describe(record) = "#{record.topic}-#{record.partition} offset #{record.offset}"
+
+      def log_error(message, error) = @logger.error(self, message, error)
+
+      # ---- commits ----
+
+      def commit_loop
+        loop do
+          @commit_wakeup.wait(@policy.wait_time)
+          commit_offsets if @policy.due?
+        end
+      end
+
+      # {tp => watermark} of the partitions (all by default) that moved since they were committed.
+      def collect_offsets(tps)
+        @partitions.each_with_object({}) do |(tp, part), acc|
+          next if tps && !tps.include?(tp)
+          tracker = part.tracker
+          acc[tp] = tracker.watermark if tracker.advanced? && @committed[tp] != tracker.watermark
+        end
+      end
+
+      # Serialised: one request in flight, offsets read at the moment it is sent (latest watermark wins).
+      def commit_offsets(tps = nil)
+        @commit_lock.acquire do
+          @policy.committed!
+          offsets = collect_offsets(tps)
+          next {} if offsets.empty?
+          begin
+            stored = @consumer.commit(offsets, sync: true)
+            @committed.merge!(stored)
+            @commits += 1
+            stored
+          rescue CommitFailedError => e
+            @stale_commits += 1
+            @logger.warn(self, "dropping a commit the group refused (the messages are redelivered): #{e.message}")
+            {}
+          end
+        end
+      end
+
+      # ---- rebalance callbacks (run in the member's fiber) ----
+
+      def on_assigned(partitions)
+        partitions.each do |tp|
+          stale = @partitions.delete(tp)
+          discard(stale) if stale
+        end
+        @callbacks[:on_assigned]&.call(partitions)
+      end
+
+      def on_revoked(partitions)
+        revoke(partitions)
+        @callbacks[:on_revoked]&.call(partitions)
+      end
+
+      def on_lost(partitions)
+        partitions.each do |tp|
+          part = @partitions.delete(tp) or next
+          discard(part)
+          cancel_tasks(@running.select {|_, owner| owner.equal?(part)}.keys)
+        end
+        @callbacks[:on_lost]&.call(partitions)
+      end
+
+      def revoke(partitions)
+        parts = partitions.filter_map {|tp| @partitions[tp]}
+        return if parts.empty?
+        parts.each {|part| discard(part)}
+        unless wait_until(@revoke_timeout) {parts.all? {|part| part.running.zero?}}
+          @logger.warn(self, "handlers of revoked partitions did not finish within #{@revoke_timeout}s; cancelling them")
+          cancel_tasks(@running.select {|_, owner| parts.include?(owner)}.keys)
+        end
+        begin
+          commit_offsets(parts.map(&:tp))
+        rescue StandardError => e
+          log_error("commit before the rebalance failed (messages may be processed again)", e)
+        end
+        parts.each {|part| @partitions.delete(part.tp)}
+      end
+    end
+
+    # Subscribes to `topics` as a group member and runs the block for every message; see Processor for the options.
+    # A block with two parameters (`|message, processor|`) also gets the Processor, e.g. to `processor.stop`.
+    # Returns the processor's stats after a stop (or raises the cancellation when the surrounding task is stopped,
+    # after the graceful shutdown), raises when a handler failed (`on_error: :raise`) or the consumer failed.
+    def self.consume(topics, **options, &handler)
+      raise ArgumentError, "consume needs a block taking the message" unless handler
+      processor = Processor.new(topics, **options)
+      arity = handler.arity
+      processor.run(&(arity == 2 || arity < -2 ? ->(message) {handler.call(message, processor)} : handler))
+    end
+  end
+end
