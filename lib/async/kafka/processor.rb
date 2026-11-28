@@ -544,7 +544,7 @@ module Async
           # A failure after the partition was lost (a cleanup that raises while the handler is cancelled, a handler
           # that could not be cancelled) is part of the discarded result: no on_error, no stop.
           return if part.lost || @cancelled.key?(task)
-          resolved = handler_failed(e, record, part)
+          resolved = handler_failed(e, record, part, task)
         end
         # the result of a lost partition, or of a handler we cancelled, is discarded whatever it was: the offset stays
         # uncommitted
@@ -586,9 +586,11 @@ module Async
       # ---- handler errors ----
 
       # True when the message counts as finished.
-      # `part` is looked at again after a callable on_error ran: it may have been lost meanwhile, and then nothing is
+      # `part` (and whether `task` was cancelled by us) is looked at again after a callable on_error ran, and in its
+      # rescue: the partition may have been lost, or the callback cut short by a shutdown/revoke timeout (whatever it
+      # reports then, even swallowing the cancellation or raising from its cleanup, is void), and then nothing is
       # recorded (no counter, no stop of the healthy partitions).
-      def handler_failed(error, record, part)
+      def handler_failed(error, record, part, task)
         case @on_error
         when :skip
           log_error("handler failed for #{describe(record)}; skipping the message (on_error: :skip)", error)
@@ -599,11 +601,11 @@ module Async
         else
           begin
             @on_error.call(error, record)
-            return false if part.lost
+            return false if part.lost || @cancelled.key?(task)
             @skipped += 1
             true
           rescue StandardError => e
-            return false if part.lost
+            return false if part.lost || @cancelled.key?(task)
             log_error("on_error raised #{e.class} for #{describe(record)}", e) unless e.equal?(error)
             unhandled(error, record)
           end
