@@ -76,7 +76,12 @@ module Async
           return self if @ready && !@closed
           raise_closed! if @closed
           begin
-            @io = open_socket
+            socket = open_socket
+            if @closed # close ran while the dial was suspended: nothing may stay open
+              close_quietly(socket)
+              raise_closed!
+            end
+            @io = socket
             start_reader
             @versions = negotiate_versions
             @ready = true
@@ -172,6 +177,15 @@ module Async
         )
         terminate(error)
         raise error
+      rescue Exception # rubocop:disable Lint/RescueException
+        # Cancelled (or otherwise interrupted) while waiting: the response would arrive for a request nobody
+        # waits for and the in-flight slot is about to be released, so fail the connection like a timeout does.
+        id = pending.correlation_id
+        if id && @in_flight.key?(id)
+          terminate(ConnectionClosedError.new("request #{id} to #{address} was abandoned before its response",
+            host: @host, port: @port))
+        end
+        raise
       end
 
       def base_timeout(message, timeout)
@@ -283,12 +297,14 @@ module Async
         pendings.each {|pending| pending.slot << [:error, error.dup]}
         reader = @reader
         reader.stop if reader && !reader.equal?(Async::Task.current?)
-        begin
-          @io&.close
-        rescue IOError, SystemCallError
-          nil
-        end
+        close_quietly(@io)
         true
+      end
+
+      def close_quietly(io)
+        io&.close
+      rescue IOError, SystemCallError
+        nil
       end
 
       def setup_error(error)
