@@ -59,6 +59,7 @@ module Async
         request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: Connection::MAX_FRAME_SIZE,
         metadata_min_age: 5, metadata_max_age: 300, clock: MONOTONIC_CLOCK, parent: Async::Task.current?)
         @bootstrap_servers = self.class.parse_servers(bootstrap_servers).freeze
+        Connection.validate_max_in_flight!(max_in_flight)
         @client_id = client_id
         @metadata_min_age = metadata_min_age
         @metadata_max_age = metadata_max_age
@@ -80,7 +81,7 @@ module Async
         parsed = list.map(&:strip).reject(&:empty?).map do |entry|
           match = entry.match(/\A(?:\[(?<host>[^\]]+)\]|(?<host>[^:]+))(?::(?<port>\d+))?\z/) or
             raise ArgumentError, "invalid bootstrap server #{entry.inspect} (expected host:port)"
-          [match[:host], Integer(match[:port] || DEFAULT_PORT)]
+          [match[:host], match[:port] ? Integer(match[:port], 10) : DEFAULT_PORT]
         end
         raise ArgumentError, "bootstrap_servers is empty" if parsed.empty?
         parsed

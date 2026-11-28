@@ -133,6 +133,73 @@ describe "Async::Kafka::Producer delivery" do
       end
     end
 
+    # Appends the request's batches to the log (as a broker does) and then answers `code` for the partitions.
+    def append_then_error(code)
+      lambda do |call|
+        call.partitions.each {|pc| call.broker.directory.append(pc.topic, pc.partition, pc.batches)}
+        FakeBroker::Fail.new(call.partitions.to_h {|pc| [[pc.topic, pc.partition], code]})
+      end
+    end
+
+    [20, 7].each do |code|
+      it "without idempotence and retry_ambiguous: false does not resend a batch the broker answered with post-append error #{code}" do
+        pt_run(topics: {"t" => 1}, idempotent: false, retry_ambiguous: false) do |producer, broker|
+          first = true
+          hook = append_then_error(code)
+          broker.produce_hook = ->(call) {first ? (first = false; hook.call(call)) : nil}
+          error = pt_outcome {producer.produce_sync("t", "v", timeout: 3)}
+          expect(error).to be_a(PK::Error)
+          expect(error.retriable?).to be == true # the broker's own classification is unchanged
+          expect(pt_log(broker, "t", 0).size).to be == 1 # at most once
+          expect(broker.produce_calls.size).to be == 1
+        end
+      end
+    end
+
+    it "still retries errors the broker rejected before appending (error 19) under retry_ambiguous: false" do
+      pt_run(topics: {"t" => 1}, idempotent: false, retry_ambiguous: false) do |producer, broker|
+        pt_script(broker, pt_fail(19))
+        expect(producer.produce_sync("t", "v", timeout: 3).offset).to be == 0
+        expect(pt_log(broker, "t", 0).size).to be == 1
+      end
+    end
+
+    it "retries post-append error 20 with retry_ambiguous: true (at least once)" do
+      pt_run(topics: {"t" => 1}, idempotent: false, retry_ambiguous: true) do |producer, broker|
+        first = true
+        hook = append_then_error(20)
+        broker.produce_hook = ->(call) {first ? (first = false; hook.call(call)) : nil}
+        producer.produce_sync("t", "v", timeout: 3)
+        expect(pt_log(broker, "t", 0).size).to be == 2
+      end
+    end
+
+    it "with idempotence resends after post-append error 20 and the broker stores the batch once" do
+      pt_run(topics: {"t" => 1}, retry_ambiguous: false) do |producer, broker|
+        first = true
+        hook = append_then_error(20)
+        broker.produce_hook = ->(call) {first ? (first = false; hook.call(call)) : nil}
+        producer.produce_sync("t", "v", timeout: 3)
+        expect(pt_log(broker, "t", 0).map(&:value)).to be == %w[v]
+      end
+    end
+
+    it "with idempotence treats a Produce response that omits the partition as an unknown outcome (new producer id)" do
+      pt_run(topics: {"t" => 1}) do |producer, broker|
+        first = true
+        broker.produce_hook = lambda do |call|
+          next nil unless first
+          first = false
+          call.partitions.each {|pc| broker.directory.append(pc.topic, pc.partition, pc.batches)} # stored...
+          PK::Protocol::Messages::ProduceResponse.new(responses: [], throttle_time_ms: 0)       # ...but not reported
+        end
+        expect(pt_outcome {producer.produce_sync("t", "a", timeout: 3)}).to be_a(PK::Error)
+        report = pt_outcome {producer.produce_sync("t", "b", timeout: 3)}
+        expect(report).not.to be_a(StandardError)
+        expect(pt_log(broker, "t", 0).map(&:value)).to be == %w[a b] # "b" is really stored, not swallowed as a duplicate
+      end
+    end
+
     it "with idempotence resends with the same sequence and the broker's duplicate detection stores it once" do
       pt_run(topics: {"t" => 1}) do |producer, broker|
         pt_script(broker, FakeBroker::ApplyThenDisconnect.new)
@@ -456,6 +523,35 @@ describe "Async::Kafka::Producer delivery" do
           expect(two.produce_calls.flat_map {|c| c.partitions.size}.sum).to be >= 3
           3.times {|p| expect(pt_log(two, "t", p).size).to be == 4} # the warm-up record and three more
           expect(one.produce_calls.size).to be >= 1 # the stale attempts
+        ensure
+          producer.close(flush: false)
+        end
+      end
+    end
+
+    it "backs off between age-triggered metadata refreshes that keep failing instead of redialling in a loop" do
+      pt_run(topics: {"t" => 1}, metadata_max_age: 0.1, connect_timeout: 0.2, retry_backoff: 0.2,
+        retry_backoff_max: 0.5) do |producer, broker, _task|
+        producer.produce_sync("t", "v", timeout: 3)
+        cluster = producer.instance_variable_get(:@cluster)
+        calls = 0
+        cluster.singleton_class.prepend(Module.new {define_method(:refresh_metadata!) {|*a, **k| calls += 1; super(*a, **k)}})
+        broker.stop
+        sleep 1.0
+        expect(calls).to be <= 8
+        expect(calls).to be >= 1
+      end
+    end
+
+    it "renews metadata of a topic that was served from already cached (shared cluster) metadata" do
+      FakeBroker.run(topics: {"t" => 1}) do |broker, _task|
+        cluster = PK::Cluster.new(bootstrap_servers: broker.address, metadata_max_age: 0.2)
+        cluster.refresh_metadata!(force: true) # all topics, as a consumer or admin sharing the cluster would
+        producer = PK::Producer.new(cluster: cluster, **pt_options)
+        begin
+          producer.produce_sync("t", "v", timeout: 3)
+          broker.directory.topics["t"] << 1 << 1 # expand to 3 partitions
+          expect(pt_until(3) {cluster.cached_metadata.topics["t"].partitions.size == 3}).to be == true
         ensure
           producer.close(flush: false)
         end

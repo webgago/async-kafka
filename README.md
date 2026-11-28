@@ -125,7 +125,11 @@ end
 * A request whose outcome is unknown (the connection broke after it was sent): with idempotence it is resent
   and the broker's duplicate detection keeps exactly-once per partition; without it `retry_ambiguous: true`
   (default) retries, so a record can be stored twice (at least once), and `false` fails those records with the
-  `ConnectionError` (at most once). A `DUPLICATE_SEQUENCE_NUMBER` answer counts as success; its offset is -1
+  `ConnectionError` (at most once). The broker's answers that come after the batch may already have been
+  appended, `NOT_ENOUGH_REPLICAS_AFTER_APPEND` (20) and `REQUEST_TIMED_OUT` (7), count as ambiguous too:
+  with `retry_ambiguous: false` and no idempotence they fail the records instead of resending (Java retries
+  them whenever `retries > 0`; this is a deliberately stricter at-most-once mode); errors rejected before the
+  append (e.g. `NOT_ENOUGH_REPLICAS`, 19) are still retried. A `DUPLICATE_SEQUENCE_NUMBER` answer counts as success; its offset is -1
   when the broker does not say where the batch is. With `acks: 0` the broker sends no response, so records
   complete as soon as they are written, with offset -1.
 * If the broker forgets the producer id (`UNKNOWN_PRODUCER_ID`, `INVALID_PRODUCER_EPOCH`, `PRODUCER_FENCED`, an
