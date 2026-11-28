@@ -186,7 +186,9 @@ module Async
       rescue DeadlineExceeded
         error = RequestTimeoutError.new(
           "#{ClientVersions.api_name(api_key)} v#{version} write to #{address} timed out after #{deadline}s; " \
-          "closing the connection", host: @host, port: @port
+          "closing the connection", host: @host, port: @port,
+          # Nothing handed to the socket yet (still queued behind the write mutex): the broker cannot have seen it.
+          request_sent: pending.write_started ? true : false
         )
         terminate(error)
         raise error

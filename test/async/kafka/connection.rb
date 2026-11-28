@@ -392,6 +392,22 @@ describe "Async::Kafka::Connection" do
     end
   end
 
+  it "reports request_sent? false when a one-way request times out waiting for the write mutex" do
+    FakeBroker.run do |broker, task|
+      conn = connection_to(broker, request_timeout_overhead: 0.05).connect
+      mutex = conn.instance_variable_get(:@write_mutex)
+      held = Thread::Queue.new
+      holder = task.async {mutex.synchronize {held << 1; sleep 3}}
+      held.pop
+      error = outcome {task.with_timeout(2) {conn.request(MetadataRequestFor.call, timeout: 0.05, response: false)}}
+      holder.stop
+      expect(error).to be_a(AKC::RequestTimeoutError)
+      expect(broker.requests.count {|r| r.api_key == 3}).to be == 0
+      expect(error.request_sent?).to be == false
+      expect(error.retriable?).to be == true
+    end
+  end
+
   it "closes the socket and starts no reader when close runs while the socket is being opened" do
     FakeBroker.run do |broker, parent|
       entered = Thread::Queue.new
