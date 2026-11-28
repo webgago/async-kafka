@@ -120,11 +120,16 @@ module Async
         # ---- appending ----
 
         # Adds a record (whose room was reserved) to its partition's open batch.
+        #
+        # The `batch_sealed` notifications of the batches sealed here are sent only after the record is registered:
+        # a partitioner hook may suspend the fiber (the producer can be closed meanwhile), and nothing may suspend
+        # between the caller's closed check and the registration of the record.
         def append(entry)
           queue = queue_for(entry.topic, entry.partition)
           batch = queue.open
+          sealed = []
           if batch && !batch.empty? && batch.bytes + entry.size > @max_batch_bytes
-            seal(queue)
+            seal(queue, sealed)
             batch = nil
           end
           fresh = batch.nil?
@@ -136,11 +141,12 @@ module Async
           @unsettled[entry.serial] = entry
           batch.add(entry)
           if batch.bytes >= @max_batch_bytes
-            seal(queue)
+            seal(queue, sealed)
             @wake.call
           elsif fresh
             @wake.call # arms the linger timer
           end
+          sealed.each {|topic, partition| @on_batch_sealed&.call(topic, partition)}
           queue
         end
 
@@ -352,11 +358,17 @@ module Async
           @by_leader[leader] << queue if leader
         end
 
-        def seal(queue)
+        # `deferred` (an Array) collects [topic, partition] for the caller to announce later instead of calling the
+        # partitioner's `batch_sealed` hook right away.
+        def seal(queue, deferred = nil)
           batch = queue.open or return
           queue.open = nil
           queue.ready << batch
-          @on_batch_sealed&.call(batch.topic, batch.partition)
+          if deferred
+            deferred << [batch.topic, batch.partition]
+          else
+            @on_batch_sealed&.call(batch.topic, batch.partition)
+          end
         end
 
         # The batch to send next for `queue`, or nil: the head of `ready` once its retry backoff has passed,
