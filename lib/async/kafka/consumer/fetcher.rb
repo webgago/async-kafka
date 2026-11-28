@@ -408,7 +408,7 @@ module Async
           return unless state.current?(token)
           state.error_count += 1
           state.backoff_until = clock + backoff(state)
-          if error.retriable? || error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError)
+          if Retry.retriable_error?(error) || error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError)
             mark_stale(state, sent_at)
             Console.debug(self, "#{state}: #{error.class}: #{error.message}")
           else
@@ -521,7 +521,7 @@ module Async
           seq = @started_seq
           @last_refresh_started = now
           @last_refresh_topics = topics
-          @refresh_task = @root.async(annotation: "kafka consumer metadata refresh") do
+          task = @root.async(annotation: "kafka consumer metadata refresh") do
             @cluster.refresh_metadata!(topics: topics, force: true)
             refresh_done(seq, topics)
           rescue StandardError => e
@@ -535,13 +535,16 @@ module Async
             @refresh_task = nil
             @wakeup.set
           end
+          # The task runs at once and may already be over (a factory that raises before any I/O): its ensure has
+          # cleared the field, so the finished task must not be stored again or no refresh would ever start.
+          @refresh_task = task if task.alive?
           nil
         end
 
         # Broker trouble is retried quietly; anything else (authentication, TLS, authorization) is handed to
         # poll through the partitions that were waiting for the metadata, and the refresh is retried with backoff.
         def surface_refresh_failure(topics, error)
-          return if error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || error.retriable?
+          return if error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || Retry.retriable_error?(error)
           @positions.states.each do |state|
             state.error ||= error if topics.include?(state.topic)
           end

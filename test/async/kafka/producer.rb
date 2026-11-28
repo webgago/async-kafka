@@ -905,4 +905,31 @@ describe "Async::Kafka::Producer metadata refresh failures" do
       expect(pt_now - started).to be < 1.0
     end
   end
+
+describe "Async::Kafka::Producer metadata refresh with a failing socket_factory" do
+  it "fails the queued leaderless batch with the factory's own error instead of losing it in the refresh task" do
+    failing = false
+    factory = lambda do |host, port, connect_timeout:|
+      raise "custom factory failure" if failing
+      PK::Connection::DEFAULT_SOCKET_FACTORY.call(host, port, connect_timeout: connect_timeout)
+    end
+    directory = FakeBroker::Directory.new({"t" => [-1]})
+    pt_run(directory: directory, idempotent: false, delivery_timeout: 3, request_timeout: 0.1, socket_factory: factory) do |producer, _broker|
+      handle = producer.produce("t", "v", partition: 0)
+      failing = true # every later metadata refresh has to dial again, and the factory raises
+      started = pt_now
+      error = pt_outcome {handle.wait(timeout: 5)}
+      expect(error).to be_a(RuntimeError)
+      expect(error.message).to be(:include?, "custom factory failure")
+      expect(pt_now - started).to be < 2.0
+    end
+  end
+
+  it "classifies an error that does not answer retriable? as not transient" do
+    pt_run(topics: {"t" => 1}, idempotent: false) do |producer|
+      expect(producer.send(:transient?, RuntimeError.new("x"))).to be == false
+      expect(producer.send(:transient?, PK::ConnectFailedError.new("x"))).to be == true
+    end
+  end
+end
 end

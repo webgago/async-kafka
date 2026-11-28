@@ -287,4 +287,27 @@ describe "Async::Kafka::Consumer error handling" do
       end
     end
   end
+
+  describe "a socket_factory that raises a non-Kafka error" do
+    it "hands the error to poll and keeps refreshing with backoff instead of killing the refresh task" do
+      calls = 0
+      factory = lambda do |_host, _port, connect_timeout:|
+        calls += 1
+        raise "custom factory failure"
+      end
+      FakeBroker.run(topics: {"t" => 1}) do |broker|
+        consumer = CK::Consumer.new(bootstrap_servers: broker.address, socket_factory: factory, **ct_options)
+        begin
+          consumer.assign([["t", 0]], offsets: {["t", 0] => 0})
+          failure, = ce_poll_until_error(consumer, seconds: 3)
+          expect(failure).to be_a(RuntimeError)
+          expect(failure.message).to be(:include?, "custom factory failure")
+          seen = calls
+          expect(ct_until(3) {ct_outcome {consumer.poll(timeout: 0.01)}; calls > seen}).to be == true # retried after its backoff
+        ensure
+          consumer.close
+        end
+      end
+    end
+  end
 end

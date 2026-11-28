@@ -628,7 +628,7 @@ module Async
         topics = @refresh_topics.to_a
         @refresh_topics.clear
         topics.each {|topic| @refresh_started[topic] = now}
-        @refresh_task = @root.async(annotation: "kafka metadata refresh") do
+        task = @root.async(annotation: "kafka metadata refresh") do
           fail_topics_with_errors(@cluster.refresh_metadata!(topics: topics, force: true), topics)
         rescue StandardError => e
           Console.debug(self, "metadata refresh failed", e)
@@ -637,13 +637,14 @@ module Async
           @refresh_task = nil
           @wakeup.set
         end
+        @refresh_task = task if task.alive? # it may be over already (see the consumer's fetcher)
         deadline
       end
 
       # Errors a later refresh may get past: broker trouble and anything marked retriable. The rest
       # (authentication, TLS, authorization) would only repeat.
       def transient?(error)
-        error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || error.retriable?
+        error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || Retry.retriable_error?(error)
       end
 
       # A refresh that succeeded can still say that a topic is not usable: its batches that wait for a leader fail
