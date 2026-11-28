@@ -365,8 +365,22 @@ module Async
         log_error("shutdown failed while #{what}", e)
       end
 
+      # Waits for the running handlers (at most shutdown_timeout) and keeps the group member alive meanwhile: the
+      # dispatcher, which does that while running, is already stopped, and a member that stays silent for
+      # max_poll_interval leaves the group and revokes (with revoke_timeout, not shutdown_timeout) under the handlers.
       def drain
-        return if wait_until(@shutdown_timeout) {@in_flight.zero?}
+        deadline = Processing::MONOTONIC_CLOCK.call + @shutdown_timeout
+        until @in_flight.zero?
+          left = deadline - Processing::MONOTONIC_CLOCK.call
+          break if left <= 0
+          begin
+            @consumer.keepalive!
+          rescue StandardError
+            nil # a closed or failed consumer has nothing to keep alive; the final steps report it
+          end
+          wait_until([left, @keepalive_interval].min) {@in_flight.zero?}
+        end
+        return if @in_flight.zero?
         @logger.warn(self, "#{@in_flight} handler(s) did not finish within shutdown_timeout (#{@shutdown_timeout}s); " \
           "cancelling them (their offsets stay uncommitted)")
         cancel_tasks(@running.keys)

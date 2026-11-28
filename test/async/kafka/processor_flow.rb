@@ -173,4 +173,45 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
       task.wait
     end
   end
+
+  describe "shutdown drain longer than max_poll_interval" do
+    def drain_scenario(**options)
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, events|
+        pt_fill(broker, {0 => 1})
+        logger = PtLogger.new
+        processor = pt_processor(broker, "p1", concurrency: 1, max_poll_interval: 0.4, keepalive_interval: 0.1,
+          commit: :batch, commit_interval: 60, shutdown_timeout: 5, logger: logger, **options)
+        started = Async::Condition.new
+        running = false
+        finished = false
+        task = pt_start(processor) do |_m|
+          running = true
+          started.signal
+          sleep 1.2 # three times max_poll_interval, well inside shutdown_timeout
+          finished = true
+        end
+        started.wait until running
+        processor.stop
+        task.wait
+        yield processor, coordinator, events, logger, finished
+      end
+    end
+
+    it "keeps the member alive while draining, so a handler that fits in shutdown_timeout finishes and commits" do
+      drain_scenario(revoke_timeout: 0.2) do |processor, coordinator, _events, logger, finished|
+        warnings = logger.at(:warn).map {|l| l[2].to_s}
+        expect(warnings.grep(/revoked partitions did not finish/)).to be == []
+        expect(finished).to be == true
+        expect(pt_offsets(coordinator).values).to be == [1]
+        expect(processor.stats.commits).to be >= 1
+      end
+    end
+
+    it "commits the same drain with the default revoke_timeout" do
+      drain_scenario do |_processor, coordinator, _events, _logger, finished|
+        expect(finished).to be == true
+        expect(pt_offsets(coordinator).values).to be == [1]
+      end
+    end
+  end
 end
