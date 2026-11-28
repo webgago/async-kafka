@@ -357,7 +357,7 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
     it "does not send LeaveGroup for a static member unless leave_on_close is true" do
       gt_run do |broker, coordinator, events|
         gt_append(broker, "t", 0, %w[a])
-        a = gt_consumer(broker, "a", group_instance_id: "i1", enable_auto_commit: false)
+        a = gt_consumer(broker, "a", group_instance_id: "i1", enable_auto_commit: false, session_timeout: 0.3)
         gt_subscribe(a, "a", events)
         expect(ct_collect(a, 1).size).to be == 1
         a.unsubscribe
@@ -491,7 +491,7 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
         consumer = gt_consumer(broker, "c1", group_instance_id: "inst-1", leave_on_close: true)
         gt_subscribe(consumer, "c1", events)
         expect(gt_stable(consumer)).to be == true
-        sleep 0.15
+        expect(ct_until {broker.requests_for(12).size >= 1}).to be == true
         consumer.commit({["t", 0] => 1})
         consumer.close
         [11, 14, 12, 13, 8].each do |api|
