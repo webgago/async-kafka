@@ -1,0 +1,134 @@
+# frozen_string_literal: true
+
+require_relative "errors/codes"
+
+module Async
+  module Kafka
+    # Root of every error this client raises itself (the codec has its own Protocol::Error tree).
+    class Error < StandardError
+      # Whether repeating the same operation, unchanged, may succeed.
+      def retriable? = false
+    end
+
+    # An error code returned by a broker. Concrete classes live in Errors (one per code).
+    class KafkaError < Error
+      attr_reader :code, :error_name, :context
+
+      def initialize(code, name, message, context = nil, retriable: false)
+        @code = code
+        @error_name = name
+        @context = context
+        @retriable = retriable
+        text = "#{name} (#{code}): #{message}"
+        text = "#{context}: #{text}" if context
+        super(text)
+      end
+
+      def retriable? = @retriable
+    end
+
+    # Transport-level failure on one broker connection.
+    #
+    # `request_sent?` tells whether bytes of the request may have reached the broker. A dial error
+    # (nothing sent) is always safe to retry; after a send the request may have been applied, so
+    # `retriable?` is false and `maybe_delivered?` is true. Retry.run(idempotent: true) retries those too.
+    class ConnectionError < Error
+      attr_reader :host, :port
+
+      def initialize(message = nil, host: nil, port: nil, request_sent: true)
+        @host = host
+        @port = port
+        @request_sent = request_sent
+        super(message)
+      end
+
+      def request_sent? = @request_sent
+      def retriable? = !@request_sent
+      def maybe_delivered? = @request_sent
+
+      # A copy of this error carrying its own `request_sent?` verdict. Used when one failure is fanned out to
+      # several requests whose write state differs.
+      def with_request_sent(flag)
+        copy = dup
+        copy.instance_variable_set(:@request_sent, flag ? true : false)
+        copy
+      end
+    end
+
+    # TCP connect (or the socket factory) failed: refused, unreachable, DNS failure, ...
+    class ConnectFailedError < ConnectionError
+      def initialize(message = nil, **) = super(message, request_sent: false, **)
+    end
+
+    class ConnectTimeoutError < ConnectFailedError; end
+
+    # Raised for a request on a connection that is closed (or was closed while the request waited).
+    class ConnectionClosedError < ConnectionError; end
+
+    # The response deadline passed. The connection is closed and every request in flight on it fails.
+    class RequestTimeoutError < ConnectionError; end
+
+    # A response carried a correlation id that matches no request in flight. Fatal for the connection.
+    class UnexpectedCorrelationIdError < ConnectionError; end
+
+    # A response frame is larger than the configured limit. Fatal for the connection.
+    class FrameTooLargeError < ConnectionError; end
+
+    # No bootstrap or known broker could be reached. `failures` is [[address, error], ...].
+    class NoBrokerAvailableError < Error
+      attr_reader :failures
+
+      def initialize(failures)
+        @failures = failures
+        detail = failures.map {|address, error| "#{address} (#{error.class}: #{error.message})"}.join("; ")
+        super("no broker available: #{detail.empty? ? "no candidate addresses" : detail}")
+      end
+
+      def retriable? = true
+    end
+
+    # Version negotiation found no version both sides support (or the broker lacks the API).
+    class UnsupportedVersionError < Error; end
+
+    # Table of all Kafka protocol error codes (generated, see tasks/kafka_errors.rake) and one KafkaError
+    # subclass per code, e.g. Errors::LeaderNotAvailable.
+    module Errors
+      Entry = Data.define(:name, :code, :retriable, :message) do
+        def retriable? = retriable
+        def none? = code.zero?
+      end
+
+      ENTRIES = TABLE.map {|name, code, retriable, message| Entry.new(name, code, retriable, message)}.freeze
+      BY_CODE = ENTRIES.to_h {|entry| [entry.code, entry]}.freeze
+      BY_NAME = ENTRIES.to_h {|entry| [entry.name, entry]}.freeze
+
+      CLASSES = {}
+      ENTRIES.each do |entry|
+        next if entry.none?
+        klass = Class.new(KafkaError)
+        const_set(entry.name.split("_").map(&:capitalize).join, klass)
+        CLASSES[entry.code] = klass
+      end
+      CLASSES.freeze
+
+      # An unknown code (newer broker) is reported as non-retriable.
+      def self.for_code(code)
+        BY_CODE.fetch(code) {Entry.new("UNKNOWN_ERROR_CODE_#{code}", code, false, "Unrecognised error code #{code}")}
+      end
+
+      def self.for_name(name) = BY_NAME.fetch(name)
+
+      def self.exception_class(code) = CLASSES.fetch(code, KafkaError)
+
+      def self.exception_for(code, context = nil)
+        entry = for_code(code)
+        exception_class(code).new(entry.code, entry.name, entry.message, context, retriable: entry.retriable?)
+      end
+
+      # Raises the exception for `code`; does nothing for 0 (NONE).
+      def self.raise_for(code, context = nil)
+        raise exception_for(code, context) unless code.zero?
+      end
+    end
+  end
+end

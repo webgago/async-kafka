@@ -86,7 +86,7 @@ Each runs in its own worktree under `.worktrees/`. Nothing is pushed without app
 1. Skeleton: gemspec, `sus`, Docker Compose KRaft broker, CI.
 2. Schema codegen and primitives, with golden-byte tests.
 3. RecordBatch v2 and CRC-32C, compared against `kafka-dump-log` output.
-4. Connection, ApiVersions and Metadata: first contact with a real broker.
+4. Connection, ApiVersions and Metadata: first contact with a real broker. **Done** (see notes below).
 5. Producer MVP, then idempotence.
 6. Consumer MVP (manual assignment), then groups (classic eager protocol), then `commit:` and `ordering:`.
 7. Runner integration and `examples/consume.rb`, tested with `--forked` and `--threaded`.
@@ -95,6 +95,23 @@ Each runs in its own worktree under `.worktrees/`. Nothing is pushed without app
 10. Transactions and admin.
 
 Milestones 2 and 3 are independent and can run in parallel.
+
+### Milestone 4 notes
+
+- One reader fiber per connection; writes are serialised by a mutex rather than a writer fiber (same ordering
+  guarantee, no extra fiber). Responses are matched by correlation id; an unknown id is fatal.
+- An ApiVersions request answered with error 35 is decoded as a v0 body (KIP-511) and retried at the broker's max.
+- The pool is keyed by `[node_id, purpose]` for brokers found via metadata and `[:bootstrap, host, port]` for
+  bootstrap addresses, which are never shared. A bootstrap connection is closed once it has delivered metadata (and
+  dialed again only if every known broker is unreachable). If a refresh shows a node at a new host:port (or gone),
+  that node's connections are closed and reopened lazily.
+- A caller cancelled while its request is in flight terminates that connection (like a timeout does): the response
+  would otherwise arrive unclaimed while the in-flight permit is already free. Callers sharing the connection get
+  `ConnectionClosedError` (`request_sent: true`) and reconnect on their next request.
+- Metadata needs v4+ (`allow_auto_topic_creation`); a broker that offers less raises `UnsupportedVersionError`.
+- `Retry.run(idempotent: true)` also retries errors that may have reached the broker (`maybe_delivered?`).
+- Error table generated from `Errors.java` 4.0.0; retriable = exception class descends from `RetriableException`.
+- Verified live against Kafka 4.0.0 (`rake test:integration`).
 
 ## 7. Unverified
 

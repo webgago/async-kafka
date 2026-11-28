@@ -45,8 +45,47 @@ ships no snappy helper and has not been verified against a real Xerial payload.
 `decode_all` skips a trailing truncated batch (`partial: true`), raises `Protocol::CorruptBatchError` on a CRC
 mismatch and enforces a decompressed-size limit (256 MiB by default).
 
+## Connection, cluster and retries
+
+Everything runs inside an Async task (`Sync { ... }`). The supported range is `async ~> 2.46` (the version the
+test suite runs against; older 2.x releases wake `Async::Condition` waiters synchronously, which the metadata
+refresh does not support).
+
+```ruby
+require "async/kafka"
+
+Sync do
+  cluster = Async::Kafka::Cluster.new(bootstrap_servers: "localhost:9092")  # or ["a:9092", "b:9092"]
+  cluster.metadata                                  # cached; refreshed after metadata_max_age (5 min)
+  cluster.refresh_metadata!(topics: ["orders"], force: true)  # single-flight; min age 5 s unless force
+  leader = cluster.leader_for("orders", 0)          # => Async::Kafka::Broker
+  conn = cluster.connection(leader.node_id, purpose: :fetch) # :normal, :fetch, :produce or :group
+  conn.request(Async::Kafka::Protocol::Messages::MetadataRequest.new(topics: nil)) # version negotiated
+  cluster.close
+end
+
+Async::Kafka::Retry.run(retries: 5, deadline: 30) {|attempt| cluster.refresh_metadata!(force: true)}
+```
+
+`Async::Kafka::Connection` is one TCP connection: pipelined requests (`max_in_flight`, default 5), one reader
+fiber, per-request deadlines (the request's own wait + `request_timeout_overhead`, default 10 s; a timeout closes
+the connection), ApiVersions negotiation with the v0 fallback, and a `socket_factory:` hook for TLS later.
+Broker error codes are `Async::Kafka::Errors` (generated from Kafka's `Errors.java`; `rake kafka:errors:fetch
+kafka:errors:generate`); transport failures are `Async::Kafka::ConnectionError` subclasses.
+
 ## Tests
 
 ```sh
-bundle exec sus
+bundle exec sus                    # unit tests: no network, no Docker (an in-process fake broker)
 ```
+
+Integration tests need a real broker. They are inert unless `KAFKA_BOOTSTRAP` is set:
+
+```sh
+docker compose up -d               # the repo's single-node KRaft broker on localhost:9092
+bundle exec rake test:integration  # sets KAFKA_BOOTSTRAP=localhost:9092 if unset
+docker compose down -v
+```
+
+Any broker works (`KAFKA_BOOTSTRAP=host:port`); the tests create the 3-partition topic `async-kafka-it`
+(`KAFKA_TEST_TOPIC` to rename) themselves and assume the broker advertises `localhost:9092`.
