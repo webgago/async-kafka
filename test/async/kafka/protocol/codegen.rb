@@ -100,7 +100,10 @@ describe Codegen do
         expect(demo.new(id: 0x01020304, label: "ab", items: [demo::Item.new(key: 1)]).encode(0))
           .to be == hex("01020304 0002 6162 00000001 0001")
         # v1 (flexible): id | compact nullable "ab" | compact array{key, blob compact bytes, tagged 00} | tagged: tag 5 = int64 8
-        expect(req.encode(1)).to be == hex("01020304 03 6162 02 0001 02 ff 00 01 05 08 0000000000000008")
+        v1 = demo.new(id: 0x01020304, label: "ab", items: [item], extra: 8)
+        expect(v1.encode(1)).to be == hex("01020304 03 6162 02 0001 02 ff 00 01 05 08 0000000000000008")
+        # Config is v2+ and not ignorable: a non-default value is refused rather than dropped at v1
+        expect {req.encode(1)}.to raise_exception(Async::Kafka::Protocol::EncodeError, message: be =~ /config/)
         # v2 adds Config{int8 level + tagged}
         expect(req.encode(2)).to be == hex("01020304 03 6162 02 0001 02 ff 00 09 00 01 05 08 0000000000000008")
         expect(demo.decode(req.encode(2), 2)).to be == req
@@ -140,6 +143,103 @@ describe Codegen do
     it "fails clearly when a schema file is missing" do
       gen = Codegen::Generator.new(tag: "t", schema_dir: fixtures, output_dir: "x", apis: {"Missing" => 1}, out: StringIO.new)
       expect {gen.render_all}.to raise_exception(Codegen::SchemaError, message: be =~ /kafka:schemas:fetch/)
+    end
+  end
+
+  describe "schema edge cases" do
+    # Renders a throwaway request (versions 0-2, flexible from 1) and evaluates it; yields the class.
+    def with_request(fields, valid: "0-2", flexible: "1+")
+      Dir.mktmpdir do |dir|
+        %w[Request Response].each do |kind|
+          body = {"apiKey" => 98, "type" => kind.downcase, "name" => "Edge#{kind}", "validVersions" => valid,
+                  "flexibleVersions" => flexible, "fields" => (kind == "Request" ? fields : [])}
+          File.write(File.join(dir, "Edge#{kind}.json"), JSON.generate(body))
+        end
+        gen = Codegen::Generator.new(tag: "test", schema_dir: dir, output_dir: "unused", apis: {"Edge" => 98}, out: StringIO.new)
+        source = gen.render_all.fetch("edge_request.rb").sub(/^require_relative.*\n/, "")
+        begin # SyntaxError is not a StandardError; report invalid generated Ruby as an ordinary failure
+          RubyVM::InstructionSequence.compile(source)
+        rescue SyntaxError => e
+          raise "generated Ruby is invalid: #{e.message.lines.first(3).join}"
+        end
+        begin
+          eval(source, TOPLEVEL_BINDING, "generated_edge_request.rb")
+          yield Async::Kafka::Protocol::Messages::EdgeRequest
+        ensure
+          Async::Kafka::Protocol::Messages.send(:remove_const, :EdgeRequest) if
+            Async::Kafka::Protocol::Messages.const_defined?(:EdgeRequest, false)
+        end
+      end
+    end
+
+    it "treats a tagged field as an ordinary field in the versions before taggedVersions" do
+      field = {"name" => "Late", "type" => "int32", "versions" => "0+", "tag" => 3, "taggedVersions" => "1+", "default" => "0"}
+      with_request([field]) do |klass|
+        expect(klass.new(late: 7).encode(0)).to be == [7].pack("N")
+        expect(klass.decode([7].pack("N"), 0).late).to be == 7
+        # From v1 it is a tagged field (tag 3, size 4) and is omitted at its default.
+        expect(klass.new(late: 7).encode(1)).to be == hex("01 03 04 00000007")
+        expect(klass.decode(hex("01 03 04 00000007"), 1).late).to be == 7
+        expect(klass.new.encode(1)).to be == hex("00")
+      end
+    end
+
+    it "rejects a taggedVersions range outside versions or splitting them" do
+      outside = {"name" => "A", "type" => "int32", "versions" => "1+", "tag" => 0, "taggedVersions" => "0+"}
+      expect {with_request([outside]) {}}.to raise_exception(Codegen::SchemaError, message: be =~ /subset/)
+      split = {"name" => "A", "type" => "int32", "versions" => "0+", "tag" => 0, "taggedVersions" => "1"}
+      expect {with_request([split]) {}}.to raise_exception(Codegen::SchemaError, message: be =~ /single range/)
+    end
+
+    it "generates valid Ruby for a nullable struct field" do
+      field = {"name" => "Config", "type" => "Setting", "versions" => "0+", "nullableVersions" => "0+",
+               "fields" => [{"name" => "Level", "type" => "int8", "versions" => "0+"}]}
+      with_request([field]) do |klass|
+        expect(klass.new(config: nil).encode(0)).to be == [-1].pack("c")
+        present = klass.new(config: klass::Setting.new(level: 5))
+        expect(present.encode(0)).to be == hex("01 05")
+        expect(klass.decode(hex("01 05"), 0)).to be == present
+        expect(klass.decode(hex("ff"), 0).config).to be == nil
+      end
+    end
+
+    it "generates valid Ruby for a struct that is nullable only in some versions" do
+      field = {"name" => "Config", "type" => "Setting", "versions" => "0+", "nullableVersions" => "1+",
+               "fields" => [{"name" => "Level", "type" => "int8", "versions" => "0+"}]}
+      with_request([field]) do |klass|
+        value = klass.new(config: klass::Setting.new(level: 5))
+        expect(value.encode(0)).to be == hex("05")
+        expect(klass.new(config: nil).encode(1)).to be == hex("ff 00")
+        expect(klass.decode(value.encode(1), 1)).to be == value
+      end
+    end
+
+    it "refuses to drop a non-default value of a non-ignorable field the version cannot carry" do
+      field = {"name" => "Late", "type" => "string", "versions" => "1+", "default" => "x"}
+      ignorable = {"name" => "Quiet", "type" => "int32", "versions" => "1+", "ignorable" => true}
+      with_request([field, ignorable]) do |klass|
+        expect {klass.new(late: "y").encode(0)}.to raise_exception(Async::Kafka::Protocol::EncodeError, message: be =~ /EdgeRequest\.late.*version 0/)
+        expect(klass.new(late: "x").encode(0)).to be == "".b # the default is not data loss
+        expect(klass.new(late: "y", quiet: 5).encode(1)).to be =~ /y/
+        expect(klass.new(quiet: 5).encode(0)).to be == "".b # ignorable fields are dropped silently
+      end
+    end
+
+    it "checks non-ignorable arrays and fields above the last version too" do
+      early = {"name" => "Early", "type" => "[]int32", "versions" => "0"}
+      with_request([early], valid: "0-1", flexible: "none") do |klass|
+        expect(klass.new(early: [1]).encode(0)).to be == hex("00000001 00000001")
+        expect {klass.new(early: [1]).encode(1)}.to raise_exception(Async::Kafka::Protocol::EncodeError, message: be =~ /early/)
+        expect(klass.new.encode(1)).to be == "".b
+      end
+    end
+
+    it "is enforced in the generated messages (static membership needs JoinGroup v5+)" do
+      messages = Async::Kafka::Protocol::Messages
+      request = messages::JoinGroupRequest.new(group_id: "g", member_id: "m", protocol_type: "consumer", group_instance_id: "w")
+      expect {request.encode(4)}.to raise_exception(Async::Kafka::Protocol::EncodeError, message: be =~ /group_instance_id/)
+      expect(request.encode(5)).to be =~ /w/
+      expect {messages::JoinGroupRequest.new(group_id: "g", member_id: "m", protocol_type: "consumer").encode(4)}.not.to raise_exception
     end
   end
 

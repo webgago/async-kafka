@@ -50,7 +50,8 @@ module Async
       end
 
       # Keyed records go to Murmur2.partition (so they land where the Java client would put them); keyless
-      # records stick to one partition until its batch is sealed, then move to the next available one.
+      # records stick to one partition until its batch is sealed (or it loses its leader), then move to the
+      # next available one.
       class Default
         def initialize
           @sticky = {}
@@ -60,7 +61,10 @@ module Async
         def call(topic:, key:, value: nil, partition_count:, available_partitions:)
           return Murmur2.partition(key, partition_count) unless key.nil?
 
-          @sticky[topic] ||= next_partition(topic, partition_count, available_partitions)
+          sticky = @sticky[topic]
+          # A partition that lost its leader is abandoned (unless none has one: then there is nothing better).
+          sticky = nil if sticky && !available_partitions.empty? && !available_partitions.include?(sticky)
+          @sticky[topic] = sticky || next_partition(topic, partition_count, available_partitions)
         end
 
         def batch_sealed(topic, partition)

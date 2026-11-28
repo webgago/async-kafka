@@ -40,6 +40,8 @@ module Async
 
             def write(enc, version)
               flexible = version >= 12
+              raise EncodeError, "ReplicaState.replica_id is not supported by version #{version}" if version < 15 && @replica_id != -1
+              raise EncodeError, "ReplicaState.replica_epoch is not supported by version #{version}" if version < 15 && @replica_epoch != -1
               if version >= 15
                 enc.int32(@replica_id)
               end
@@ -94,6 +96,7 @@ module Async
 
             def write(enc, version)
               flexible = version >= 12
+              raise EncodeError, "FetchPartition.last_fetched_epoch is not supported by version #{version}" if version < 12 && @last_fetched_epoch != -1
               enc.int32(@partition)
               if version >= 9
                 enc.int32(@current_leader_epoch)
@@ -220,6 +223,7 @@ module Async
 
             def write(enc, version)
               flexible = version >= 12
+              raise EncodeError, "ForgottenTopic.partitions is not supported by version #{version}" if version < 7 && !@partitions.to_a.empty?
               if version >= 7 && version <= 12
                 flexible ? enc.compact_string(@topic) : enc.string(@topic)
               end
@@ -293,6 +297,9 @@ module Async
 
           def write(enc, version)
             flexible = version >= 12
+            raise EncodeError, "FetchRequest.replica_id is not supported by version #{version}" if version > 14 && @replica_id != -1
+            raise EncodeError, "FetchRequest.replica_state is not supported by version #{version}" if version < 15 && @replica_state != ReplicaState.new
+            raise EncodeError, "FetchRequest.forgotten_topics_data is not supported by version #{version}" if version < 7 && !@forgotten_topics_data.to_a.empty?
             if version <= 14
               enc.int32(@replica_id)
             end

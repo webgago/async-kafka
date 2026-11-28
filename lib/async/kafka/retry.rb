@@ -36,8 +36,11 @@ module Async
           raise annotate(error, attempt) unless retryable?(error, idempotent) && attempt <= retries
           delay = backoff(attempt, initial_backoff, max_backoff, multiplier, jitter, random)
           raise annotate(error, attempt) if limit && clock.call + delay > limit
+          # The callback (often a metadata refresh) and the sleep can be slow; do not start an attempt past the deadline.
           on_retry&.call(error, attempt, delay)
+          raise annotate(error, attempt) if limit && clock.call > limit
           sleeper.call(delay)
+          raise annotate(error, attempt) if limit && clock.call > limit
           retry
         end
       end

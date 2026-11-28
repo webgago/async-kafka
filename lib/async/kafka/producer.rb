@@ -59,7 +59,8 @@ module Async
 
       # @api private -- read by the sender fibers.
       attr_reader :cluster, :accumulator, :idempotence, :clock, :random, :acks, :retries, :request_timeout,
-        :retry_backoff, :retry_backoff_max, :retry_ambiguous, :max_in_flight, :max_request_bytes, :partition_limit
+        :retry_backoff, :retry_backoff_max, :retry_ambiguous, :max_in_flight, :max_request_bytes, :partition_limit,
+        :delivery_timeout
 
       def self.open(**options)
         producer = new(**options)
@@ -86,7 +87,8 @@ module Async
       # compression::        :none, :gzip or any codec registered in Async::Kafka::Compression
       # partitioner::        see Async::Kafka::Partitioner (default Partitioner::Default.new)
       # max_in_flight::      requests in flight per broker (and, with idempotence, batches per partition)
-      # metadata_wait::      seconds `produce` waits for the metadata of a topic it has not seen yet
+      # metadata_wait::      seconds `produce` waits for the metadata of a topic it has not seen yet (the refresh
+      #                      included; the first attempt always runs, so 0 means a single attempt)
       def initialize(bootstrap_servers: nil, cluster: nil, client_id: "async-kafka-producer", acks: ACKS_UNSET,
         idempotent: nil, linger: 0.01, max_batch_bytes: 1_000_000, max_message_bytes: nil,
         max_buffered_records: 50_000, max_buffered_bytes: 64 * 1024 * 1024, max_request_bytes: 8_000_000,
@@ -114,6 +116,9 @@ module Async
         positive!(:retry_backoff, retry_backoff)
         positive!(:retry_backoff_max, retry_backoff_max)
         positive!(:metadata_wait, metadata_wait, allow_zero: true)
+        unless owner_check_interval.is_a?(Numeric) && owner_check_interval.positive?
+          raise ArgumentError, "owner_check_interval must be a positive number (got #{owner_check_interval.inspect})"
+        end
         positive!(:retries, retries, allow_zero: true)
         positive!(:max_block, max_block, allow_zero: true) unless max_block.nil?
         @max_message_bytes = max_message_bytes || max_batch_bytes
@@ -163,7 +168,7 @@ module Async
         @snapshot = nil
         @refresh_task = nil
         @init_task = nil
-        @last_refresh_started = nil
+        @refresh_started = {} # topic => when the latest refresh that covered it began
         @leaderless_attempts = 0
         @leaderless_refresh_at = 0
         @closing = false
@@ -174,13 +179,10 @@ module Async
         @callbacks = Async::Queue.new
         @callback_task = @parent.async(transient: true, annotation: "kafka producer callbacks") {run_callbacks}
         @root = @parent.async(transient: true, annotation: "kafka producer") {dispatch_loop}
-        unless owner_check_interval.is_a?(Numeric) && owner_check_interval.positive?
-          raise ArgumentError, "owner_check_interval must be a positive number (got #{owner_check_interval.inspect})"
-        end
         # The task that created the producer ended or was stopped without close: stop everything (async would
         # otherwise leave these transient fibers and the sockets running).
         @watch = OwnerWatch.start(@parent, interval: owner_check_interval, annotation: "kafka producer owner") do
-          close(flush: false) unless @closing
+          close(flush: false, wait_callbacks: false) unless @closing
         end
       end
 
@@ -202,6 +204,7 @@ module Async
         raise ReactorRequiredError, "Producer#produce must be called inside an Async reactor" unless Async::Task.current?
         check_open!
         validate_topic!(topic)
+        topic = topic.dup.freeze unless topic.frozen? # the caller may mutate its String after produce returns
         key = bytes_arg(:key, key)
         value = bytes_arg(:value, value)
         pairs = normalize_headers(headers)
@@ -245,7 +248,8 @@ module Async
       # another fiber is already closing). Flushes first (waiting at
       # most `timeout` seconds if given), then stops every producer fiber and closes the connections it opened.
       # `flush: false`, or a flush that timed out, fails what is left with ProducerClosedError.
-      def close(flush: true, timeout: nil)
+      # (`wait_callbacks:` is @api private: the owner watch passes false to abandon a callback that never returns.)
+      def close(flush: true, timeout: nil, wait_callbacks: true)
         if @closing
           # The closer waits for the callback fiber to finish (see #shutdown), so a callback must not wait for it.
           return self if @callback_task.equal?(Async::Task.current?)
@@ -255,14 +259,19 @@ module Async
         @closing = true
         @watch&.stop unless @watch&.equal?(Async::Task.current?)
         @accumulator.wake_waiters
-        if flush && Async::Task.current? && !@fatal
-          begin
-            self.flush(timeout: timeout)
-          rescue WaitTimeoutError
-            nil
+        begin
+          if flush && Async::Task.current? && !@fatal
+            begin
+              self.flush(timeout: timeout)
+            rescue WaitTimeoutError
+              nil
+            end
           end
+        ensure
+          # Also when this fiber is cancelled (task stop, an outer timeout) while flushing: other closers wait
+          # for the shutdown, so it must always happen once `@closing` is set.
+          shutdown(wait_callbacks: wait_callbacks)
         end
-        shutdown
         self
       end
 
@@ -272,11 +281,23 @@ module Async
       def wake = @wakeup.set
 
       # @api private -- the metadata of `topics` should be fetched again soon. A failure of a request sent
-      # before the refresh that is already under way started is covered by that refresh.
+      # before a refresh that covered the topic started is covered by that refresh (per topic: a refresh of
+      # another topic does not count).
       def request_refresh(topics, sent_at: nil)
-        return if sent_at && @last_refresh_started && sent_at < @last_refresh_started
-        topics.each {|topic| @refresh_topics << topic}
+        stale = sent_at ? topics.reject {|topic| (started = @refresh_started[topic]) && sent_at < started} : topics
+        return if stale.empty?
+        stale.each {|topic| @refresh_topics << topic}
         @wakeup.set
+      end
+
+      # @api private -- the error for a batch that used up its delivery_timeout.
+      def delivery_timeout_error(batch)
+        last = batch.last_error
+        message = "delivery timeout of #{@delivery_timeout}s exceeded for #{batch} (#{batch.size} records, " \
+          "#{batch.attempts} retries)"
+        message += "; last error: #{last.class}: #{last.message}" if last
+        message += "; no leader is known for the partition" if last.nil? && leader_of(batch.topic, batch.partition).nil?
+        DeliveryTimeoutError.new(message, last_error: last)
       end
 
       # @api private -- the producer id can no longer be trusted (see #init_producer_id).
@@ -422,7 +443,9 @@ module Async
       end
 
       # Auto-creation is off, so a topic that does not exist yet may appear (created by someone else): keep
-      # asking, with backoff, for up to `metadata_wait` seconds.
+      # asking, with backoff, for up to `metadata_wait` seconds. The wait covers the refresh itself too: it
+      # runs in its own task (other callers may share the cluster's refresh, so it is not cancelled) and we
+      # stop waiting for it when the budget is gone.
       def wait_for_topic(topic)
         deadline = @clock.call + @metadata_wait
         attempt = 0
@@ -430,7 +453,7 @@ module Async
         loop do
           check_open!
           begin
-            snapshot = @cluster.refresh_metadata!(topics: [topic], force: true)
+            snapshot = refresh_topic(topic, deadline, first: attempt.zero?)
             info = snapshot.topics[topic]
             if usable?(info)
               @known_topics << topic
@@ -441,17 +464,43 @@ module Async
             raise last_error unless last_error.retriable?
           rescue ConnectionError, NoBrokerAvailableError => e
             last_error = e
+          rescue MetadataWaitExceeded
+            raise unavailable_error(topic, last_error)
           end
           attempt += 1
           delay = Retry.backoff(attempt, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
-          if @clock.call + delay > deadline
-            if last_error.is_a?(KafkaError)
-              raise Errors.exception_for(last_error.code, "topic #{topic.inspect} did not become available within " \
-                "#{@metadata_wait}s (does it exist? the producer never auto-creates topics)")
-            end
-            raise last_error
-          end
+          raise unavailable_error(topic, last_error) if @clock.call + delay > deadline
           sleep(delay)
+        end
+      end
+
+      class MetadataWaitExceeded < StandardError; end
+      private_constant :MetadataWaitExceeded
+
+      # Refreshes the metadata of `topic`, giving up (MetadataWaitExceeded) when `deadline` passes. The first
+      # attempt always runs, even with `metadata_wait: 0`, bounded by the request timeout only.
+      def refresh_topic(topic, deadline, first:)
+        remaining = deadline - @clock.call
+        refresh = -> {@cluster.refresh_metadata!(topics: [topic], force: true)}
+        return refresh.call if first && remaining <= 0
+        task = @root.async(annotation: "kafka metadata wait") do
+          [:ok, refresh.call]
+        rescue StandardError => e
+          [:error, e] # nobody may be waiting any more when it fails
+        end
+        kind, value = Async::Task.current.with_timeout(remaining, MetadataWaitExceeded) {task.wait}
+        check_open! if kind.nil? # the task was stopped: the producer is shutting down
+        raise value if kind == :error
+        value
+      end
+
+      def unavailable_error(topic, last_error)
+        if last_error.is_a?(KafkaError)
+          Errors.exception_for(last_error.code, "topic #{topic.inspect} did not become available within " \
+            "#{@metadata_wait}s (does it exist? the producer never auto-creates topics)")
+        else
+          last_error || RequestTimeoutError.new("the Metadata request for topic #{topic.inspect} was not answered " \
+            "within metadata_wait (#{@metadata_wait}s)", request_sent: true)
         end
       end
 
@@ -487,6 +536,13 @@ module Async
       ensure
         @senders.each_value(&:stop)
         @accumulator.fail_all(@fatal || ProducerClosedError.new("the producer was stopped before the record was delivered"))
+        # Stopped from outside (the reactor ended) rather than by #close or a fatal error: nothing will ever send
+        # again, so refuse new records and release later closers instead of handing out handles that never settle.
+        unless @closed || @fatal
+          @closing = @closed = @close_done = true
+          @accumulator.wake_waiters
+          @close_signal.signal
+        end
       end
 
       def schedule
@@ -521,15 +577,6 @@ module Async
         end
       end
 
-      def delivery_timeout_error(batch)
-        last = batch.last_error
-        message = "delivery timeout of #{@delivery_timeout}s exceeded for #{batch} (#{batch.size} records, " \
-          "#{batch.attempts} retries)"
-        message += "; last error: #{last.class}: #{last.message}" if last
-        message += "; no leader is known for the partition" if last.nil? && leader_of(batch.topic, batch.partition).nil?
-        DeliveryTimeoutError.new(message, last_error: last)
-      end
-
       # Starts at most one background metadata refresh for the topics that asked for one. Returns the time the
       # dispatcher should look again (leaderless partitions are polled with backoff, old metadata is renewed).
       def start_refresh(now)
@@ -555,7 +602,7 @@ module Async
         return deadline if @refresh_task || @refresh_topics.empty?
         topics = @refresh_topics.to_a
         @refresh_topics.clear
-        @last_refresh_started = now
+        topics.each {|topic| @refresh_started[topic] = now}
         @refresh_task = @root.async(annotation: "kafka metadata refresh") do
           @cluster.refresh_metadata!(topics: topics, force: true)
         rescue StandardError => e
@@ -648,13 +695,15 @@ module Async
 
       # ---- shutdown ----
 
-      def shutdown
+      # `wait_callbacks: false` (the owner is gone: nobody can be waiting for the callbacks) stops the callback
+      # fiber instead of waiting for it, so a callback that never returns cannot keep the sockets open.
+      def shutdown(wait_callbacks: true)
         @closed = true
         @root.stop
         @accumulator.fail_all(@fatal || ProducerClosedError.new("the producer was closed before the record was delivered"))
         @callbacks.close
         unless @callback_task.equal?(Async::Task.current?)
-          @callback_task.wait
+          wait_callbacks ? @callback_task.wait : @callback_task.stop
         end
         @cluster.close if @owns_cluster
       ensure

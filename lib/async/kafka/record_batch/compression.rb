@@ -8,12 +8,17 @@ module Async
     # Compression codecs keyed by the RecordBatch attribute id (bits 0-2).
     #
     # `none` and `gzip` are built in (gzip via stdlib zlib). Snappy, LZ4 and ZSTD need a native gem, so the
-    # application registers them:
+    # application registers them, for example zstd with the zstd-ruby gem:
     #
-    #   Compression.register(:snappy, id: 2) do |codec|
-    #     codec.compress {|data| Snappy.deflate(data)}
-    #     codec.decompress {|data| Snappy.inflate(data)}
+    #   Compression.register(:zstd, id: 4) do |codec|
+    #     codec.compress {|data| Zstd.compress(data)}
+    #     codec.decompress {|data| Zstd.decompress(data)}
     #   end
+    #
+    # Snappy needs extra care: Kafka's Java client writes it with the Xerial SnappyOutputStream framing (a
+    # "\x82SNAPPY\x00" header, two int32 version fields, then blocks each prefixed by a 4-byte big-endian length),
+    # so a snappy codec must add and strip that framing around the gem's raw deflate/inflate. Unverified here
+    # against a real Xerial payload.
     #
     # or with any object that responds to `compress(String)` and `decompress(String)`:
     #
@@ -108,14 +113,20 @@ module Async
           unless codec.respond_to?(:compress) && codec.respond_to?(:decompress)
             raise ArgumentError, "codec must respond to compress and decompress"
           end
+          # Keep both maps one-to-one: drop what this registration displaces (the name's old id and the id's old name).
+          old_id, = @by_name[name]
+          @by_id.delete(old_id) if old_id
+          old_name, = @by_id[id]
+          @by_name.delete(old_name) if old_name
           @by_name[name] = [id, codec].freeze
           @by_id[id] = [name, codec].freeze
           self
         end
 
         def unregister(name)
-          id, = @by_name.delete(name.to_sym)
-          @by_id.delete(id) if id
+          name = name.to_sym
+          id, = @by_name.delete(name)
+          @by_id.delete(id) if id && @by_id[id]&.first == name
           self
         end
 

@@ -48,6 +48,11 @@ module Async
 
             def write(enc, version)
               flexible = version >= 3
+              raise EncodeError, "Coordinator.key is not supported by version #{version}" if version < 4 && @key != ""
+              raise EncodeError, "Coordinator.node_id is not supported by version #{version}" if version < 4 && @node_id != 0
+              raise EncodeError, "Coordinator.host is not supported by version #{version}" if version < 4 && @host != ""
+              raise EncodeError, "Coordinator.port is not supported by version #{version}" if version < 4 && @port != 0
+              raise EncodeError, "Coordinator.error_code is not supported by version #{version}" if version < 4 && @error_code != 0
               if version >= 4
                 flexible ? enc.compact_string(@key) : enc.string(@key)
               end
@@ -123,6 +128,11 @@ module Async
 
           def write(enc, version)
             flexible = version >= 3
+            raise EncodeError, "FindCoordinatorResponse.error_code is not supported by version #{version}" if version > 3 && @error_code != 0
+            raise EncodeError, "FindCoordinatorResponse.node_id is not supported by version #{version}" if version > 3 && @node_id != 0
+            raise EncodeError, "FindCoordinatorResponse.host is not supported by version #{version}" if version > 3 && @host != ""
+            raise EncodeError, "FindCoordinatorResponse.port is not supported by version #{version}" if version > 3 && @port != 0
+            raise EncodeError, "FindCoordinatorResponse.coordinators is not supported by version #{version}" if version < 4 && !@coordinators.to_a.empty?
             if version >= 1
               enc.int32(@throttle_time_ms)
             end

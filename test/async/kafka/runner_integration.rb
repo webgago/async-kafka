@@ -370,5 +370,32 @@ if RT_AVAILABLE
         end
       end
     end
+
+    it "lets a per-call on_error override the on_error of kafka_defaults, and falls back to the defaults" do
+      seen = []
+      fake = Struct.new(:run).new(nil)
+      processor_class = Async::Kafka::Processor
+      original = processor_class.method(:new)
+      processor_class.define_singleton_method(:new) do |*_args, **options|
+        seen << options[:on_error]
+        fake
+      end
+      job = Class.new do
+        include Async::Kafka::Runner::JobExtension
+        def job_id = 0
+        def options = {jobs: 2}
+        def logger = nil
+        def handle_exception(_error) = nil
+        def async(&block) = block.call
+      end.new
+      begin
+        job.kafka_defaults(bootstrap_servers: "127.0.0.1:1", on_error: :skip)
+        job.consume("t", group: "g", on_error: :raise) {|_m| nil}
+        job.consume("t", group: "g") {|_m| nil}
+      ensure
+        processor_class.define_singleton_method(:new, original)
+      end
+      expect(seen).to be == [:raise, :skip]
+    end
   end
 end

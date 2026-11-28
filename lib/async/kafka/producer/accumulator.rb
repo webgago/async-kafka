@@ -164,7 +164,7 @@ module Async
         # ---- draining ----
 
         # Takes the next sendable batch of each partition led by `node_id` (at most `partition_limit` in
-        # flight per partition, at most `max_bytes` in total except for a first big batch), encodes it with
+        # flight per partition, at most `max_bytes` of encoded batches in total except for a first big batch), encodes it with
         # `identity` (an Idempotence, or nil) and moves it to in-flight. Returns [batch, ...].
         def drain(node_id, now:, max_bytes:, partition_limit:, identity: nil)
           queues = @by_leader.fetch(node_id) {return []}
@@ -173,8 +173,18 @@ module Async
           queues.each do |queue|
             next if queue.inflight.size >= partition_limit
             batch = sendable(queue, now) or next
-            next if !taken.empty? && total + batch.bytes > max_bytes
+            next if !taken.empty? && total + (batch.encoded ? batch.encoded.bytesize : batch.bytes) > max_bytes
+            fresh = batch.encoded.nil?
             prepare(queue, batch, identity)
+            if !taken.empty? && total + batch.encoded.bytesize > max_bytes
+              # The estimate let it in but the real encoding (compression can expand) does not fit: leave it for
+              # the next request, with the sequence it just took given back.
+              if fresh
+                queue.next_sequence = batch.base_sequence if batch.sequenced?
+                batch.drop_encoding!
+              end
+              next
+            end
             queue.ready.shift
             queue.inflight << batch
             @inflight_batches += 1

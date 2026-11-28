@@ -18,6 +18,8 @@ module Async
           NOT_COORDINATOR = 16
           ILLEGAL_GENERATION = 22
           INCONSISTENT_GROUP_PROTOCOL = 23
+          INVALID_TOPIC_EXCEPTION = 17
+          TOPIC_AUTHORIZATION_FAILED = 29
           UNKNOWN_MEMBER_ID = 25
           REBALANCE_IN_PROGRESS = 27
           UNSTABLE_OFFSET_COMMIT = 88
@@ -98,22 +100,23 @@ module Async
             @node_id = nil if node_id && node_id == @node_id
           end
 
-          # Closes the connection to the coordinator, failing whatever is in flight on it (a JoinGroup that nobody
-          # waits for any more would otherwise hold up the requests behind it).
+          # Closes this coordinator's connection, failing whatever is in flight on it (a JoinGroup that nobody
+          # waits for any more would otherwise hold up the requests behind it). The connection belongs to this
+          # coordinator alone, so other consumers of the same cluster are not affected; the next request dials again.
           def drop_connection!
-            connection = @connection
             @connection = nil
-            connection&.close
+            @cluster.close_owner_connections(self)
           end
 
           def version_for(request_class) = connection.version_for(request_class)
 
           # Sends `message` to the coordinator (which must be known). Transport failures forget the coordinator.
-          def request(message, timeout: nil, version: nil)
+          # `budget` caps the whole request, transport overhead included (see Connection#request).
+          def request(message, timeout: nil, version: nil, budget: nil)
             node = @node_id or raise Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE,
               "the coordinator of group #{@group_id.inspect} is not known (it moved while the request was prepared)")
             conn = connection(node)
-            conn.request(message, version: version, timeout: timeout)
+            conn.request(message, version: version, timeout: timeout, budget: budget)
           rescue ConnectionError, NoBrokerAvailableError
             invalidate!(node)
             raise
@@ -139,11 +142,11 @@ module Async
 
           def connection(node = @node_id)
             @connection = begin
-              @cluster.connection(node, purpose: :group)
+              @cluster.connection(node, purpose: :group, owner: self)
             rescue KafkaError => e
               raise unless e.code == 8 # the node is not in the metadata we have: refresh once
               @cluster.refresh_metadata!(force: true)
-              @cluster.connection(node, purpose: :group)
+              @cluster.connection(node, purpose: :group, owner: self)
             end
           end
 
@@ -186,8 +189,13 @@ module Async
             brokers.each do |broker|
               conn = @cluster.connection(broker.node_id, purpose: :normal)
               version = conn.version_for(FIND)
-              response = conn.request(FIND.new(key: @group_id, key_type: GROUP_KEY, coordinator_keys: [@group_id]),
-                version: version)
+              # v4+ carries the keys in coordinator_keys, older versions in key (the codec refuses the other one).
+              request = if version >= 4
+                FIND.new(key_type: GROUP_KEY, coordinator_keys: [@group_id])
+              else
+                FIND.new(key: @group_id, key_type: GROUP_KEY)
+              end
+              response = conn.request(request, version: version)
               return coordinator_from(response, version)
             rescue ConnectionError => e
               failures << [broker.address, e]

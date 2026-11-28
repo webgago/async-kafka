@@ -51,6 +51,21 @@ describe "Async::Kafka::Consumer::PartitionBuffer" do
     expect(buffer).to be(:empty?)
   end
 
+  it "coalesces consecutive empty chunks and keeps the latest next_offset" do
+    buffer = CBUF::PartitionBuffer.new
+    buffer.push(CBUF::PartitionBuffer::Chunk.new([], 4, 0))
+    buffer.push(CBUF::PartitionBuffer::Chunk.new([], 9, 0))
+    buffer.push(CBUF::PartitionBuffer::Chunk.new([], 12, 0))
+    expect(buffer.instance_variable_get(:@chunks).size).to be == 1
+    buffer.push(cb_chunk([12, 13]))
+    buffer.push(CBUF::PartitionBuffer::Chunk.new([], 20, 0))
+    expect(buffer.instance_variable_get(:@chunks).size).to be == 3
+    records, position = buffer.take(10)
+    expect(records.map(&:offset)).to be == [12, 13]
+    expect(position).to be == 20
+    expect(buffer).to be(:empty?)
+  end
+
   it "stops inside a chunk when the limit is reached" do
     buffer = CBUF::PartitionBuffer.new
     buffer.push(cb_chunk([0, 1, 2], next_offset: 8))

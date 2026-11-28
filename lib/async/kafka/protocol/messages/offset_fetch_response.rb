@@ -46,6 +46,10 @@ module Async
 
             def write(enc, version)
               flexible = version >= 6
+              raise EncodeError, "OffsetFetchResponsePartition.partition_index is not supported by version #{version}" if version > 7 && @partition_index != 0
+              raise EncodeError, "OffsetFetchResponsePartition.committed_offset is not supported by version #{version}" if version > 7 && @committed_offset != 0
+              raise EncodeError, "OffsetFetchResponsePartition.metadata is not supported by version #{version}" if version > 7 && @metadata != ""
+              raise EncodeError, "OffsetFetchResponsePartition.error_code is not supported by version #{version}" if version > 7 && @error_code != 0
               if version <= 7
                 enc.int32(@partition_index)
               end
@@ -108,6 +112,8 @@ module Async
 
             def write(enc, version)
               flexible = version >= 6
+              raise EncodeError, "OffsetFetchResponseTopic.name is not supported by version #{version}" if version > 7 && @name != ""
+              raise EncodeError, "OffsetFetchResponseTopic.partitions is not supported by version #{version}" if version > 7 && !@partitions.to_a.empty?
               if version <= 7
                 flexible ? enc.compact_string(@name) : enc.string(@name)
               end
@@ -164,6 +170,10 @@ module Async
 
             def write(enc, version)
               flexible = version >= 6
+              raise EncodeError, "OffsetFetchResponsePartitions.partition_index is not supported by version #{version}" if version < 8 && @partition_index != 0
+              raise EncodeError, "OffsetFetchResponsePartitions.committed_offset is not supported by version #{version}" if version < 8 && @committed_offset != 0
+              raise EncodeError, "OffsetFetchResponsePartitions.metadata is not supported by version #{version}" if version < 8 && @metadata != ""
+              raise EncodeError, "OffsetFetchResponsePartitions.error_code is not supported by version #{version}" if version < 8 && @error_code != 0
               if version >= 8
                 enc.int32(@partition_index)
               end
@@ -226,6 +236,8 @@ module Async
 
             def write(enc, version)
               flexible = version >= 6
+              raise EncodeError, "OffsetFetchResponseTopics.name is not supported by version #{version}" if version < 8 && @name != ""
+              raise EncodeError, "OffsetFetchResponseTopics.partitions is not supported by version #{version}" if version < 8 && !@partitions.to_a.empty?
               if version >= 8
                 flexible ? enc.compact_string(@name) : enc.string(@name)
               end
@@ -278,6 +290,9 @@ module Async
 
             def write(enc, version)
               flexible = version >= 6
+              raise EncodeError, "OffsetFetchResponseGroup.group_id is not supported by version #{version}" if version < 8 && @group_id != ""
+              raise EncodeError, "OffsetFetchResponseGroup.topics is not supported by version #{version}" if version < 8 && !@topics.to_a.empty?
+              raise EncodeError, "OffsetFetchResponseGroup.error_code is not supported by version #{version}" if version < 8 && @error_code != 0
               if version >= 8
                 flexible ? enc.compact_string(@group_id) : enc.string(@group_id)
               end
@@ -335,6 +350,8 @@ module Async
 
           def write(enc, version)
             flexible = version >= 6
+            raise EncodeError, "OffsetFetchResponse.topics is not supported by version #{version}" if version > 7 && !@topics.to_a.empty?
+            raise EncodeError, "OffsetFetchResponse.groups is not supported by version #{version}" if version < 8 && !@groups.to_a.empty?
             if version >= 3
               enc.int32(@throttle_time_ms)
             end

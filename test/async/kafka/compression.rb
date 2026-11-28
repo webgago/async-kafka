@@ -122,6 +122,51 @@ describe "Async::Kafka::Compression" do
       expect {CRB.decode(bytes, registry: registry, max_decompressed_size: 1000)}.to raise_exception(CProto::DecompressionSizeError)
     end
 
+    describe "re-registering a name or an id" do
+      def tagged(tag)
+        Object.new.tap do |c|
+          c.define_singleton_method(:compress) {|d| tag + d}
+          c.define_singleton_method(:decompress) {|d| d.delete_prefix(tag)}
+        end
+      end
+
+      it "replaces the name that previously owned the id" do
+        r = Comp::Registry.new
+        r.register(:a, id: 2, codec: tagged("A"))
+        r.register(:b, id: 2, codec: tagged("B"))
+        expect(r.registered?(:a)).to be == false
+        expect(r.name_for(2)).to be == :b
+        expect(r.id_for(:b)).to be == 2
+        expect(r.compress(2, "x")).to be == "Bx"
+      end
+
+      it "keeps the replacement when the displaced name is unregistered" do
+        r = Comp::Registry.new
+        r.register(:a, id: 2, codec: tagged("A"))
+        r.register(:b, id: 2, codec: tagged("B"))
+        r.unregister(:a)
+        expect(r.registered?(:b)).to be == true
+        expect(r.registered?(2)).to be == true
+      end
+
+      it "frees the old id when a name moves to another id" do
+        r = Comp::Registry.new
+        r.register(:a, id: 2, codec: tagged("A"))
+        r.register(:a, id: 3, codec: tagged("A"))
+        expect(r.registered?(2)).to be == false
+        expect(r.id_for(:a)).to be == 3
+        expect(r.name_for(2)).to be == :snappy # falls back to the well-known name
+      end
+
+      it "unregisters cleanly" do
+        r = Comp::Registry.new
+        r.register(:a, id: 2, codec: tagged("A"))
+        r.unregister(:a)
+        expect(r.registered?(2)).to be == false
+        expect(r.registered?(:a)).to be == false
+      end
+    end
+
     it "validates registrations" do
       r = Comp::Registry.new
       expect {r.register(:x, id: 9) {}}.to raise_exception(ArgumentError)

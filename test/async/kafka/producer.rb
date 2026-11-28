@@ -686,3 +686,159 @@ describe "Async::Kafka::Producer" do
     end
   end
 end
+
+describe "Async::Kafka::Producer caller-owned input" do
+  it "is not affected by a topic String the caller mutates after produce returns" do
+    pt_run(topics: {"orders" => 1}, linger: 3600, delivery_timeout: 7200) do |producer, broker|
+      topic = +"orders"
+      handle = producer.produce(topic, "v")
+      topic.replace("ordexs")
+      producer.flush(timeout: 5)
+      expect(handle.wait(timeout: 5).topic).to be == "orders"
+      expect(pt_values(broker, "orders")).to be == ["v"]
+    end
+  end
+end
+
+describe "Async::Kafka::Producer#close when its caller is cancelled" do
+  def hanging_broker
+    FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+      broker.produce_hook = ->(_call) {FakeBroker::Hang.new}
+      producer = PK::Producer.new(bootstrap_servers: broker.address, **pt_options)
+      producer.produce("t", "v")
+      yield producer, broker, task
+    end
+  end
+
+  it "still shuts down, so later closers do not wait forever, when the first closer is stopped while flushing" do
+    hanging_broker do |producer, broker, task|
+      closer = task.async {producer.close}
+      expect(pt_until {broker.requests_for(0).size == 1}).to be == true # the flush is waiting for the answer
+      closer.stop
+      task.with_timeout(3) {producer.close(flush: false)}
+      expect(producer.closed?).to be == true
+    end
+  end
+
+  it "shuts down when an outer timeout interrupts the flush" do
+    hanging_broker do |producer, broker, task|
+      expect(pt_until {broker.requests_for(0).size == 1}).to be == true
+      expect {task.with_timeout(0.2) {producer.close}}.to raise_exception(Async::TimeoutError)
+      expect(producer.closed?).to be == true
+      task.with_timeout(3) {producer.close} # returns at once
+    end
+  end
+end
+
+describe "Async::Kafka::Producer refresh requests" do
+  class RefreshClock
+    attr_accessor :now
+
+    def initialize(now) = @now = now
+    def call = @now
+  end
+
+  def metadata_topics(broker) = broker.requests_for(3).map {|r| r.message.topics&.map(&:name)}
+
+  it "does not let a refresh of one topic swallow an older failure of another topic" do
+    clock = RefreshClock.new(100.0)
+    pt_run(topics: {"a" => 1, "b" => 1}, clock: clock) do |producer, broker|
+      producer.produce("a", "x")
+      producer.produce("b", "y")
+      sent_at = clock.now
+      clock.now = 101.0
+      before = broker.requests_for(3).size # produce fetched the metadata of a and b itself
+      producer.request_refresh(["a"])
+      expect(pt_until {broker.requests_for(3).size == before + 1}).to be == true
+      expect(metadata_topics(broker).last).to be == ["a"]
+      producer.request_refresh(["b"], sent_at: sent_at) # b's request was sent before a's refresh began
+      expect(pt_until {broker.requests_for(3).size == before + 2}).to be == true
+      expect(metadata_topics(broker).last).to be == ["b"]
+    end
+  end
+
+  it "still treats a failure older than a refresh of the same topic as covered by it" do
+    clock = RefreshClock.new(100.0)
+    pt_run(topics: {"a" => 1}, clock: clock) do |producer, broker|
+      producer.produce("a", "x")
+      sent_at = clock.now
+      clock.now = 101.0
+      before = broker.requests_for(3).size
+      producer.request_refresh(["a"])
+      expect(pt_until {broker.requests_for(3).size == before + 1}).to be == true
+      producer.request_refresh(["a"], sent_at: sent_at)
+      sleep 0.1
+      expect(broker.requests_for(3).size).to be == before + 1
+    end
+  end
+end
+
+describe "Async::Kafka::Producer after its reactor stopped" do
+  it "refuses new records and lets close return instead of accepting handles that never settle" do
+    producer = nil
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      producer = PK::Producer.new(bootstrap_servers: broker.address, **pt_options)
+      producer.produce("t", "first").wait(timeout: 3)
+    end
+    Sync do |task|
+      expect(producer.closed?).to be == true
+      expect {producer.produce("t", "second")}.to raise_exception(PK::ProducerClosedError)
+      task.with_timeout(2) {producer.close} # must not wait for a shutdown nobody will run
+    end
+  end
+
+  it "fails the records that were still buffered when the reactor stopped" do
+    producer = nil
+    handle = nil
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      producer = PK::Producer.new(bootstrap_servers: broker.address, **pt_options(linger: 3600, delivery_timeout: 7200))
+      handle = producer.produce("t", "pending")
+    end
+    Sync do
+      expect(pt_outcome {handle.wait(timeout: 1)}).to be_a(PK::ProducerClosedError)
+    end
+  end
+end
+
+describe "Async::Kafka::Producer metadata_wait" do
+  it "bounds the blocking metadata refresh itself, not just the pauses between attempts" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      broker.on(3) {FakeBroker::Hang.new}
+      producer = PK::Producer.new(bootstrap_servers: broker.address,
+        **pt_options(metadata_wait: 0.2, request_timeout_overhead: 1.0))
+      begin
+        started = pt_now
+        error = pt_outcome {producer.produce("t", "v")}
+        elapsed = pt_now - started
+        expect(error).to be_a(PK::RequestTimeoutError)
+        expect(error.message).to be(:include?, "metadata_wait")
+        expect(elapsed).to be < 0.8 # the Metadata request alone would take its 1.0s deadline
+        expect(producer.buffered_records).to be == 0
+      ensure
+        producer.close(flush: false)
+      end
+    end
+  end
+
+  it "makes one attempt even when metadata_wait is zero" do
+    pt_run(topics: {"t" => 1}, metadata_wait: 0) do |producer|
+      expect(producer.produce("t", "v").wait(timeout: 3)).to be_a(PK::DeliveryReport)
+    end
+  end
+
+  it "lets the refresh it stopped waiting for finish, so its answer is cached" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      broker.on(3) {FakeBroker::Delay.new(0.5)} # a slow, but healthy, broker
+      producer = PK::Producer.new(bootstrap_servers: broker.address,
+        **pt_options(metadata_wait: 0.2, request_timeout_overhead: 5.0))
+      begin
+        expect(pt_outcome {producer.produce("t", "v")}).to be_a(PK::RequestTimeoutError)
+        sleep 0.6 # the abandoned refresh completes on its own
+        expect(producer.produce("t", "w").wait(timeout: 3)).to be_a(PK::DeliveryReport)
+        expect(broker.requests_for(3).size).to be == 1
+      ensure
+        producer.close(flush: false)
+      end
+    end
+  end
+end

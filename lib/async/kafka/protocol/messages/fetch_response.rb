@@ -40,6 +40,8 @@ module Async
 
             def write(enc, version)
               flexible = version >= 12
+              raise EncodeError, "EpochEndOffset.epoch is not supported by version #{version}" if version < 12 && @epoch != -1
+              raise EncodeError, "EpochEndOffset.end_offset is not supported by version #{version}" if version < 12 && @end_offset != -1
               if version >= 12
                 enc.int32(@epoch)
               end
@@ -84,6 +86,8 @@ module Async
 
             def write(enc, version)
               flexible = version >= 12
+              raise EncodeError, "LeaderIdAndEpoch.leader_id is not supported by version #{version}" if version < 12 && @leader_id != -1
+              raise EncodeError, "LeaderIdAndEpoch.leader_epoch is not supported by version #{version}" if version < 12 && @leader_epoch != -1
               if version >= 12
                 enc.int32(@leader_id)
               end
@@ -218,6 +222,10 @@ module Async
 
             def write(enc, version)
               flexible = version >= 12
+              raise EncodeError, "PartitionData.diverging_epoch is not supported by version #{version}" if version < 12 && @diverging_epoch != EpochEndOffset.new
+              raise EncodeError, "PartitionData.current_leader is not supported by version #{version}" if version < 12 && @current_leader != LeaderIdAndEpoch.new
+              raise EncodeError, "PartitionData.snapshot_id is not supported by version #{version}" if version < 12 && @snapshot_id != SnapshotId.new
+              raise EncodeError, "PartitionData.preferred_read_replica is not supported by version #{version}" if version < 11 && @preferred_read_replica != -1
               enc.int32(@partition_index)
               enc.int16(@error_code)
               enc.int64(@high_watermark)
@@ -370,6 +378,10 @@ module Async
 
             def write(enc, version)
               flexible = version >= 12
+              raise EncodeError, "NodeEndpoint.node_id is not supported by version #{version}" if version < 16 && @node_id != 0
+              raise EncodeError, "NodeEndpoint.host is not supported by version #{version}" if version < 16 && @host != ""
+              raise EncodeError, "NodeEndpoint.port is not supported by version #{version}" if version < 16 && @port != 0
+              raise EncodeError, "NodeEndpoint.rack is not supported by version #{version}" if version < 16 && !@rack.nil?
               if version >= 16
                 enc.int32(@node_id)
               end
@@ -429,6 +441,8 @@ module Async
 
           def write(enc, version)
             flexible = version >= 12
+            raise EncodeError, "FetchResponse.session_id is not supported by version #{version}" if version < 7 && @session_id != 0
+            raise EncodeError, "FetchResponse.node_endpoints is not supported by version #{version}" if version < 16 && !@node_endpoints.to_a.empty?
             enc.int32(@throttle_time_ms)
             if version >= 7
               enc.int16(@error_code)

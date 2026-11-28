@@ -24,17 +24,23 @@ derived from Apache-2.0 licensed definitions; see `NOTICE`.
 
 `Async::Kafka::RecordBatch` encodes and decodes Kafka RecordBatch v2 (magic 2) with a pure-Ruby CRC-32C
 (`Async::Kafka::CRC32C`, slice-by-8) and pluggable compression (`Async::Kafka::Compression`). Gzip is built in;
-register snappy, lz4 or zstd yourself:
+register snappy, lz4 or zstd yourself, for example zstd with the `zstd-ruby` gem:
 
 ```ruby
-Async::Kafka::Compression.register(:snappy, id: 2) do |codec|
-  codec.compress {|data| Snappy.deflate(data)}
-  codec.decompress {|data| Snappy.inflate(data)}
+Async::Kafka::Compression.register(:zstd, id: 4) do |codec|
+  codec.compress {|data| Zstd.compress(data)}
+  codec.decompress {|data| Zstd.decompress(data)}
 end
 
 bytes = Async::Kafka::RecordBatch.build([Async::Kafka::Record.new(key: "k", value: "v")], compression: :gzip)
 Async::Kafka::RecordBatch.decode_all(fetch_records_bytes) # => {batches: [...], partial: false}
 ```
+
+Snappy needs care: Kafka's Java client frames snappy batches with the Xerial `SnappyOutputStream` format (a
+`0x82 "SNAPPY" 0x00` header with two version words, then blocks that each carry a 4-byte big-endian length),
+not with a bare snappy block. A snappy codec therefore has to write and strip that framing around the gem's
+raw `deflate`/`inflate`; plain `Snappy.inflate` cannot read batches produced by the Java client. This library
+ships no snappy helper and has not been verified against a real Xerial payload.
 
 `decode_all` skips a trailing truncated batch (`partial: true`), raises `Protocol::CorruptBatchError` on a CRC
 mismatch and enforces a decompressed-size limit (256 MiB by default).
@@ -193,7 +199,10 @@ end
   idempotence at most one request per partition is in flight; with it up to `max_in_flight` (5), and a retried
   batch is resent byte for byte (same producer id, epoch and sequence) before any later batch.
 * Retriable errors refresh the metadata (once for many concurrent failures) and retry with jittered backoff
-  until `delivery_timeout`, then the records fail with `DeliveryTimeoutError` (carrying `last_error`).
+  until `delivery_timeout`, then the records fail with `DeliveryTimeoutError` (carrying `last_error`). The limit
+  holds for a batch in flight too: its request is abandoned when the batch's budget is spent, which closes that
+  connection like a request timeout does and leaves the batch's outcome unknown (an idempotent producer then
+  renews its producer id).
   Non-retriable errors fail only the records of that batch, with the matching `Async::Kafka::Errors::*` class.
 * A request whose outcome is unknown (the connection broke after it was sent): with idempotence it is resent
   and the broker's duplicate detection keeps exactly-once per partition; without it `retry_ambiguous: true`
@@ -211,7 +220,8 @@ end
   settles. The producer's fibers are transient children of the task that created it.
 
 Topics are not auto-created: producing to an unknown topic waits up to `metadata_wait` seconds (default 60) for
-it to appear, then raises `Errors::UnknownTopicOrPartition`.
+it to appear (the metadata request itself counts against that time; the first attempt always runs), then raises
+`Errors::UnknownTopicOrPartition`, or `RequestTimeoutError` if the brokers did not answer in time.
 
 ## Consumer
 
@@ -328,7 +338,11 @@ end
   member's subscription and the cluster metadata), OffsetFetch for the new partitions, `on_assigned`, fetching
   starts. The member id and generation are reset on UNKNOWN_MEMBER_ID; a coordinator that moves or is not ready
   (NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE, LOAD_IN_PROGRESS, dropped connections) is looked up again with jittered
-  backoff, single-flight. No heartbeat answered for `session_timeout` counts as lost. FENCED_INSTANCE_ID,
+  backoff, single-flight. No heartbeat answered for `session_timeout` counts as lost (a heartbeat request is bounded by what is left of the
+  session, transport overhead included). A subscribed topic the consumer may not read (TOPIC_AUTHORIZATION_FAILED) or
+  that is invalid is raised by `poll` (`Errors::TopicAuthorizationFailed`, ...) whenever the member notices it, like
+  the Java client; the consumer keeps working on its other topics. Every consumer has a coordinator connection of its
+  own, so closing one consumer never fails another's requests on a shared `cluster:`. FENCED_INSTANCE_ID,
   INCONSISTENT_GROUP_PROTOCOL and authorization errors are fatal: `poll` (or `close`, if `poll` never reported it)
   raises `ConsumerFatalError` naming the group.
 * **Commits** store "the next offset to read". Automatic commits store the positions the application has been
@@ -340,12 +354,15 @@ end
   records returned by earlier polls that were not committed are processed again there. Retriable coordinator
   errors are retried for `api_timeout` seconds, always under the member id and generation the commit was issued
   with (a rebalance meanwhile fails it with `CommitFailedError`), and a retry never overwrites a newer commit of the
-  same partition. `commit` and `committed` also work with `assign` (no membership,
+  same partition. `api_timeout` is one deadline per `commit` and `committed` call (every request included). `close`
+  waits up to `close_timeout` for asynchronous commits (`sync: false`) that are still running and cancels the rest
+  (their handles fail with `ConsumerClosedError`). `commit` and `committed` also work with `assign` (no membership,
   generation -1, like Java), and `assign` and `subscribe` exclude each other (`StateError`).
 * **Static membership** (`group_instance_id`): a member that restarts with the same id within `session_timeout`
   gets its partitions back without a rebalance (unless it is the group leader: the broker then rebalances once).
   Static members do not send LeaveGroup on close unless `leave_on_close: true`. A second consumer with the same
-  id fences the first one (fatal for it).
+  id fences the first one (fatal for it). A broker without JoinGroup v5 (before Kafka 2.3) cannot do static
+  membership: the consumer fails with `UnsupportedVersionError` instead of joining as a dynamic member.
 * **`unsubscribe`** follows the rules of `close` (callbacks, commit with auto-commit, LeaveGroup except for static
   members without `leave_on_close`), clears the subscription and the assignment (also a manual one), and leaves the
   consumer ready for a new `subscribe` or `assign`; `poll` returns `[]` meanwhile. Idempotent; not from a callback.

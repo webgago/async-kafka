@@ -111,7 +111,12 @@ module Async
           return self if @ready && !@closed
           raise_closed! if @closed
           begin
-            @io = open_socket
+            socket = open_socket
+            if @closed # close ran while the dial was suspended: nothing may stay open
+              close_quietly(socket)
+              raise_closed!
+            end
+            @io = socket
             start_reader
             @versions = negotiate_versions_checked
             authenticate if @authenticator
@@ -128,15 +133,16 @@ module Async
       # Sends `message` (a generated request instance) and returns the decoded response. Blocks only the
       # calling fiber. `version` defaults to the highest version both sides support. `timeout` is the
       # broker-side wait (seconds) when the message does not carry one; the deadline is that plus the
-      # configured overhead. A timeout closes the connection.
+      # configured overhead. A timeout closes the connection. `budget` caps the whole deadline (overhead included)
+      # in seconds, for callers that have their own overall deadline.
       #
       # With `response: false` the request is written and nothing is read back (for the few requests the broker
       # never answers, such as Produce with acks=0); returns nil once the frame is on the socket.
-      def request(message, version: nil, timeout: nil, response: true)
+      def request(message, version: nil, timeout: nil, response: true, budget: nil)
         connect
         version ||= version_for(message.class)
-        return perform(message, version, timeout) if response
-        send_without_response(message, version, timeout)
+        return perform(message, version, timeout, budget) if response
+        send_without_response(message, version, timeout, budget)
       end
 
       # Highest version of `request_class` both sides support, optionally capped.
@@ -193,7 +199,7 @@ module Async
 
       def authenticate
         @session_lifetime_ms = @authenticator.authenticate(@versions) do |message, version|
-          perform(message, version, nil, gated: false)
+          perform(message, version, nil, nil, gated: false)
         end
         schedule_reauthentication
         @logger.debug("kafka #{address}") {"authenticated with SASL #{@authenticator.mechanism_name}"}
@@ -205,7 +211,7 @@ module Async
           request = Protocol::Messages::ApiVersionsRequest.new(
             client_software_name: "async-kafka", client_software_version: VERSION
           )
-          response = perform(request, version, nil)
+          response = perform(request, version, nil, nil)
           if response.error_code == UNSUPPORTED_VERSION && version.positive?
             # The body is a v0 response that still lists the broker's ApiVersions range.
             broker_max = response.api_keys.find {|k| k.api_key == API_VERSIONS}&.max_version || 0
@@ -218,11 +224,11 @@ module Async
       end
 
       # `gated: false` is for the SASL exchange itself, which must run while ordinary requests are held back.
-      def perform(message, version, timeout, gated: true)
+      def perform(message, version, timeout, budget, gated: true)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
-        deadline = base_timeout(message, timeout) + @request_timeout_overhead
+        deadline = deadline_for(message, timeout, budget)
         admitted(gated) do |ticket|
           @semaphore.acquire do
             raise_closed! if @closed
@@ -233,11 +239,11 @@ module Async
         end
       end
 
-      def send_without_response(message, version, timeout)
+      def send_without_response(message, version, timeout, budget)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
-        deadline = base_timeout(message, timeout) + @request_timeout_overhead
+        deadline = deadline_for(message, timeout, budget)
         pending = Pending.new(nil, api_key, version, nil, nil, nil)
         admitted(true) do |ticket|
           Async::Task.current.with_timeout(deadline, DeadlineExceeded) do
@@ -268,6 +274,20 @@ module Async
         )
         terminate(error)
         raise error
+      rescue Exception # rubocop:disable Lint/RescueException
+        # Cancelled (or otherwise interrupted) while waiting: the response would arrive for a request nobody
+        # waits for and the in-flight slot is about to be released, so fail the connection like a timeout does.
+        id = pending.correlation_id
+        if id && @in_flight.key?(id)
+          terminate(ConnectionClosedError.new("request #{id} to #{address} was abandoned before its response",
+            host: @host, port: @port))
+        end
+        raise
+      end
+
+      def deadline_for(message, timeout, budget)
+        deadline = base_timeout(message, timeout) + @request_timeout_overhead
+        budget ? [deadline, budget].min : deadline
       end
 
       def base_timeout(message, timeout)
@@ -422,11 +442,12 @@ module Async
         parked, @parked = @parked, []
         parked.each {|ticket| ticket.go << :closed}
         current = Async::Task.current?
-        [@reader, @reauth_task].each {|task| task.stop if task && !task.equal?(current)}
         begin
-          @io&.close
-        rescue IOError, SystemCallError
-          nil
+          [@reader, @reauth_task].each {|task| task.stop if task && !task.equal?(current)}
+        ensure
+          # Also when this fiber is itself being stopped (a cancelled request terminates its connection): the
+          # socket must never stay open on a connection that is already marked closed.
+          close_quietly(@io)
         end
         true
       end
@@ -471,7 +492,7 @@ module Async
         @drained.wait until @admitted.zero? || @closed
         return if @closed
         @session_lifetime_ms = @authenticator.authenticate(@versions) do |message, version|
-          perform(message, version, nil, gated: false)
+          perform(message, version, nil, nil, gated: false)
         end
         schedule_reauthentication # before the replay: a slow replay must not push the next one past the session
         @reauthentications += 1
@@ -493,6 +514,12 @@ module Async
           ticket.go << :go
           ticket.written.pop
         end
+      end
+
+      def close_quietly(io)
+        io&.close
+      rescue IOError, SystemCallError
+        nil
       end
 
       def setup_error(error)
