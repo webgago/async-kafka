@@ -76,7 +76,7 @@ describe "Async::Kafka::Consumer positions" do
         expect(resolved).to be == 3
         expect(ct_until {!state.reset_inflight}).to be == true
         expect(consumer.position("t", 0)).to be == 3 # the late reset did not move the partition
-        expect(state.fetch_offset).to be == 3
+        expect(ct_values(ct_collect(consumer, 2))).to be == %w[d e] # and nothing was skipped
       end
     end
 
