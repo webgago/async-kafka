@@ -176,6 +176,7 @@ module Async
         @refresh_failures = 0
         @refresh_retry_at = 0
         @closing = false
+        @closer_task = nil
         @closed = false
         @close_done = false
         @close_signal = Async::Condition.new
@@ -266,10 +267,15 @@ module Async
         if @closing
           # The closer waits for the callback fiber to finish (see #shutdown), so a callback must not wait for it.
           return self if @callback_task.equal?(Async::Task.current?)
+          # A reentrant call on the task that is shutting down (e.g. from a partitioner's batch_sealed hook that
+          # runs while the outer close flushes) must not wait for the shutdown it is itself suspending.
+          current = Async::Task.current?
+          return self if current && @closer_task.equal?(current)
           @close_signal.wait until @close_done
           return self
         end
         @closing = true
+        @closer_task = Async::Task.current?
         @accumulator.wake_waiters
         begin
           if flush && Async::Task.current? && !@fatal
