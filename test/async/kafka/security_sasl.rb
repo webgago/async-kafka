@@ -183,6 +183,38 @@ describe "Async::Kafka SASL" do
     end
   end
 
+  it "keeps passwords, tokens and key passwords out of logs, error messages, backtraces and inspect output" do
+    log = SecLog.new
+    secret = "s3cret-Pw-#{rand(10**6)}"
+    token = "tok-#{rand(10**6)}-jwt-body"
+    texts = []
+    FakeBroker.run(topics: {"a" => 1}, tls: TestPki.server_context, sasl: FakeSasl.new(users: {"alice" => secret}, tokens: [token],
+      session_lifetime_ms: 200, enforce_expiry: true)) do |broker|
+      %i[plain scram_sha_256 scram_sha_512].each do |mechanism|
+        security = AKS::Security.new(protocol: :sasl_ssl, ssl: TestPki.client_options.merge(verify: false), logger: log,
+          sasl: {mechanism: mechanism, username: "alice", password: secret})
+        conn = sec_connection(broker, security: security)
+        conn.request(sec_metadata_request("a"))
+        sleep 0.35 # one re-authentication
+        texts << security.inspect << conn.instance_variable_get(:@authenticator).inspect
+        conn.close
+        bad = AKS::Security.new(protocol: :sasl_ssl, ssl: TestPki.client_options.merge(verify: false), logger: log,
+          sasl: {mechanism: mechanism, username: "alice", password: secret + "x"})
+        error = sec_outcome {sec_connection(broker, security: bad).connect}
+        texts << error.message << error.full_message(highlight: false) << error.inspect << error.backtrace.join("\n")
+      end
+      oauth = AKS::Security.new(protocol: :sasl_ssl, ssl: TestPki.client_options.merge(verify: false), logger: log,
+        sasl: {mechanism: :oauthbearer, token: -> {token + "-wrong"}})
+      error = sec_outcome {sec_connection(broker, security: oauth).connect}
+      texts << error.message << error.full_message(highlight: false) << oauth.inspect
+    end
+    expect(log.lines).not.to be == []
+    ([log.text] + texts).each do |text|
+      expect(text).not.to be(:include?, secret)
+      expect(text).not.to be(:include?, token)
+    end
+  end
+
   it "runs SASL over TLS (sasl_ssl)" do
     FakeBroker.run(topics: {"a" => 1}, tls: TestPki.server_context, sasl: FakeSasl.new(users: sec_users)) do |broker|
       security = sec_tls(protocol: :sasl_ssl, sasl: sec_sasl(mechanism: :scram_sha_256))

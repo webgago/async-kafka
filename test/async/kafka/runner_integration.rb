@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "processing_support"
+require_relative "security_support"
 require "tempfile"
 require "json"
 require "rbconfig"
@@ -39,7 +40,7 @@ if RT_AVAILABLE
 
     def after(error = nil)
       @files&.each(&:unlink)
-      %w[RT_OPTIONS RT_HANDLER RT_LOG].each {|name| Object.send(:remove_const, name) if Object.const_defined?(name)}
+      %w[RT_OPTIONS RT_HANDLER RT_LOG RT_SECURITY].each {|name| Object.send(:remove_const, name) if Object.const_defined?(name)}
       ENV.delete("ASYNC_KAFKA_COMMIT")
       ENV.delete("KAFKA_BOOTSTRAP_SERVERS")
       super
@@ -82,6 +83,35 @@ if RT_AVAILABLE
         job.kafka_processor.stop
         task.wait
         expect(job.kafka_processor).to be_nil
+      end
+    end
+
+    SECURE_SCRIPT = <<~RUBY
+      kafka_defaults security_protocol: RT_SECURITY[:protocol], ssl: RT_SECURITY[:ssl], sasl: RT_SECURITY[:sasl]
+      run do
+        consume "t", group: "g", commit: :message, **RT_OPTIONS[:consumer] do |message|
+          RT_HANDLER.call(message)
+        end
+      end
+    RUBY
+
+    it "passes security options from kafka_defaults to the consumer: TLS + SASL (SCRAM) end to end" do
+      sasl = FakeSasl.new(users: sec_users)
+      FakeBroker.run(topics: {"t" => 1}, tls: TestPki.server_context, sasl: sasl) do |broker, task|
+        coordinator = FakeGroupCoordinator.new([broker], parent: task, log: [], initial_delay: 0.02)
+        pt_fill(broker, {0 => 5})
+        seen = []
+        configure(broker, ->(m) {seen << m.value}, request_timeout_overhead: 2)
+        Object.const_set(:RT_SECURITY, {protocol: :sasl_ssl, ssl: TestPki.client_options,
+          sasl: sec_sasl(mechanism: :scram_sha_256)})
+        job = job_for(SECURE_SCRIPT)
+        runner = execute(job)
+        expect(ct_until(5) {committed(coordinator) == 5}).to be == true
+        expect(seen.size).to be == 5
+        expect(sasl.authentications.map(&:mechanism).uniq).to be == ["SCRAM-SHA-256"]
+        job.kafka_processor.stop
+        runner.wait
+        coordinator.stop
       end
     end
 
