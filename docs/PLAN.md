@@ -1,0 +1,104 @@
+# async-kafka plan
+
+A pure-Ruby, fiber-based Kafka client written from scratch on the [`async`](https://github.com/socketry/async) gem.
+Nothing is taken from `ruby-kafka`. The design draws on research into franz-go (Go), kafkajs and platformatic/kafka
+(JavaScript), and the official Kafka protocol definitions. Findings were gathered by reading public source and docs;
+see "Unverified" at the end.
+
+## 1. Decisions
+
+- Pure Ruby (>= 3.3), `async` 2.x, no `librdkafka`.
+- The core depends only on `async`. The `async-runner` integration is an optional file.
+- Two commit modes, switched with one setting (`commit:`).
+- Per-partition ordering is the default (`ordering:`).
+- Target brokers: Kafka 3.x and 4.x (KRaft). Protocol versions are negotiated per broker.
+
+## 2. What the research changes
+
+| Finding | Design decision |
+|---|---|
+| Kafka ships machine-readable message definitions (`clients/src/main/resources/common/message/*.json`). franz-go generates codecs from a schema; kafkajs's hand-written per-version files are heavily copy-pasted. | Generate Ruby codecs from the official JSON: one class per message with `write`/`read` taking a version. A round-trip test checks them against the schema. |
+| Wire quirks: the client-id in the request header is never compact; the ApiVersions response header is always v0; flexible request headers add an empty tagged-field byte. | Handle these in the header code with golden-byte tests. |
+| franz-go and kafkajs pick the highest version both sides support; kafkajs ignores the broker's minimum. | `min(client max, broker max, user cap)`; raise a clear error if the result is below our minimum. |
+| franz-go splits connections by request class so long polls do not block other requests. | One writer fiber and one reader fiber per connection, responses matched by correlation ID. Separate connections for fetch, produce and group traffic. |
+| Fetch and JoinGroup need a read timeout longer than their own wait time. | Every request gets a deadline equal to its timeout plus overhead; a timeout closes the connection and fails everything in flight on it. |
+| kafkajs only heartbeats as handlers make progress, so one slow handler triggers a group-wide rebalance. | A dedicated heartbeat fiber, independent of handlers. |
+| kafkajs restarts the whole fetch pipeline on one handler error. | Failure and recovery are scoped to one partition. |
+| kafkajs retries by count only; no cooperative rebalance or static membership. | Jittered backoff with a retry count and an overall deadline. Static membership from the start. |
+
+## 3. Architecture
+
+1. **Codec layer**: primitives and generated messages. RecordBatch v2 with CRC-32C. Gzip via `zlib`; snappy, lz4 and
+   zstd are optional plug-ins registered by the user.
+2. **Connection**: reader and writer fibers, an in-flight map, a configurable limit on pipelined requests. TLS via
+   `OpenSSL::SSL`. SASL PLAIN and SCRAM with stdlib OpenSSL; OAUTHBEARER later. Re-authentication drains in-flight
+   requests and queues new ones in order.
+3. **Cluster**: a single metadata fiber with coalesced refresh requests and a minimum refresh interval. Error
+   classification with a retriable flag per error code. Leader-epoch tracking.
+4. **Producer**: bounded buffer per partition with a linger time. Murmur2 partitioning compatible with the Java client.
+   Idempotence by default: up to 5 in-flight batches per partition, sequences assigned at send time, retried batches
+   stay at the head of the queue.
+5. **Consumer**: one fetch fiber per broker, at most one fetch outstanding, backpressure from handlers. Group
+   coordination with the heartbeat in its own fiber. Pause and resume per partition.
+6. **Admin**: basic topic and group calls, later.
+
+API versions to target (recommendations, to be confirmed against the JSON definitions): Metadata v12, Produce v9 to
+v11 (v13 needs Kafka 4.1+ brokers), Fetch v12, JoinGroup v7+, OffsetCommit v8, OffsetFetch v8, ApiVersions v3.
+
+## 4. Consumer semantics
+
+**Ordering (`ordering:`)**
+
+- `:partition` (default). One message at a time per partition, in order. Different partitions run concurrently,
+  bounded by the concurrency limit.
+- `:key` (opt-in, later). Same key stays in order, different keys run concurrently. Offsets are committed up to the
+  contiguous processed watermark.
+- `:none` (opt-in, later). Maximum throughput, same watermark commit. Documented as unsafe for order-sensitive work.
+
+Running one partition's messages in parallel reorders processing and makes "commit the next offset" unsafe, which is why
+it is not the default.
+
+**Commit modes (`commit:`)**
+
+- `:batch` (default). Resolve offsets in memory after each message; commit on an interval or threshold. Always commit
+  on revoke, on shutdown, and after a handler error for the offsets already done. At-least-once, fast.
+- `:message`. Commit after each message finishes. Safer, slower.
+
+The committed offset is always last processed + 1. A commit on revoke is synchronous and the rejoin waits for it.
+
+**Shutdown.** Idempotent and safe to call from inside a handler: stop fetching, wait for in-flight tasks, commit, send
+LeaveGroup.
+
+## 5. async-runner integration (optional, `async/kafka/runner`)
+
+- Adds a `consume` helper to the runner script DSL. The consumer is created inside each instance, never in `setup`
+  (which runs before fork).
+- Concurrency uses the job's existing `--jobs` semaphore as the backpressure limit.
+- `job_id` sets `client.id` and the static group instance id, so restarts keep their partitions.
+- `Terminate` and `Interrupt` trigger the shutdown above. A handler exception goes to the job's `rescue_from`: if
+  handled, the offset advances; if unhandled, the instance fails and the offset is not committed, so the message is
+  redelivered.
+
+## 6. Milestones
+
+Each runs in its own worktree under `.worktrees/`. Nothing is pushed without approval.
+
+1. Skeleton: gemspec, `sus`, Docker Compose KRaft broker, CI.
+2. Schema codegen and primitives, with golden-byte tests.
+3. RecordBatch v2 and CRC-32C, compared against `kafka-dump-log` output.
+4. Connection, ApiVersions and Metadata: first contact with a real broker.
+5. Producer MVP, then idempotence.
+6. Consumer MVP (manual assignment), then groups (classic eager protocol), then `commit:` and `ordering:`.
+7. Runner integration and `examples/consume.rb`, tested with `--forked` and `--threaded`.
+8. Compression, TLS and SASL.
+9. KIP-848 (new group protocol), then cooperative-sticky rebalancing if needed.
+10. Transactions and admin.
+
+Milestones 2 and 3 are independent and can run in parallel.
+
+## 7. Unverified
+
+- Snappy's Xerial framing and which lz4 gem to use.
+- Which CRC-32C gem to use, or whether to write a table-driven version.
+- The default `group.version` for KIP-848 on 4.0 brokers.
+- The kafkajs consumer and the transaction code were not read in full.
