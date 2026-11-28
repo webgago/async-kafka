@@ -7,6 +7,7 @@ require_relative "cluster"
 require_relative "record_batch"
 require_relative "consumer/record"
 require_relative "consumer/fetcher"
+require_relative "consumer/assignors"
 
 module Async
   module Kafka
