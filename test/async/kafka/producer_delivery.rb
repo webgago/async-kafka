@@ -662,3 +662,33 @@ describe "Async::Kafka::Producer delivery_timeout for batches in flight" do
     end
   end
 end
+
+describe "Async::Kafka::Producer InitProducerId failures" do
+  it "asks for fresh metadata when the cached brokers cannot be reached, so moved brokers are found" do
+    pt_run(topics: {"t" => 1}) do |producer, broker|
+      cluster = producer.instance_variable_get(:@cluster)
+      state = {refreshes: 0, failed: 0, refreshes_when_failed: nil}
+      cluster.singleton_class.prepend(Module.new do
+        define_method(:refresh_metadata!) do |*args, **kwargs|
+          state[:refreshes] += 1
+          super(*args, **kwargs)
+        end
+
+        define_method(:request) do |node_id, message, **options|
+          if message.is_a?(PK::Protocol::Messages::InitProducerIdRequest) && state[:failed] < 1
+            state[:failed] += 1
+            state[:refreshes_when_failed] = state[:refreshes]
+            raise PK::ConnectFailedError, "cached broker is unreachable"
+          end
+          super(node_id, message, **options)
+        end
+      end)
+      handle = producer.produce("t", "v")
+      expect(pt_until {state[:failed] == 1}).to be == true
+      # Nothing else asks for metadata here (no Produce is sent without a producer id, the cached leader is
+      # known, metadata_max_age is 300 s), so only the failure itself can have triggered a refresh.
+      expect(pt_until {state[:refreshes] > state[:refreshes_when_failed]}).to be == true
+      expect(handle.wait(timeout: 3)).to be_a(PK::DeliveryReport)
+    end
+  end
+end

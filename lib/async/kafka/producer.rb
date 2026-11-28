@@ -725,6 +725,9 @@ module Async
             error = Errors.exception_for(response.error_code, "InitProducerId")
           rescue ConnectionError, NoBrokerAvailableError => e
             error = e
+            # The cached broker list may be stale (every advertised address unreachable): nothing else asks for
+            # metadata while the leaders are cached, so ask here; a refresh falls back to the bootstrap addresses.
+            request_refresh(@known_topics.to_a)
           rescue UnsupportedVersionError => e
             return fatal!(self.class.fatal_error("the broker cannot give out producer ids: #{e.message} " \
               "(pass idempotent: false)", e))
