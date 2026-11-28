@@ -264,3 +264,24 @@ describe "Async::Kafka::Consumer error handling" do
     end
   end
 end
+
+describe "Async::Kafka::Consumer background metadata refresh" do
+  it "keeps refreshing after an attempt that fails before its first suspension" do
+    ct_run(topics: {}, metadata_wait: 30) do |consumer, broker|
+      real = consumer.cluster.method(:refresh_metadata!)
+      failures = 0
+      # The first attempt raises at once: its task ends (and runs its ensure) before Task#async returns.
+      consumer.cluster.define_singleton_method(:refresh_metadata!) do |**options|
+        (failures += 1; raise CK::ConnectionError, "immediate failure") if failures.zero?
+        real.call(**options)
+      end
+      consumer.assign([["later", 0]])
+      consumer.poll(timeout: 0.1)
+      expect(ct_until {failures >= 1}).to be == true
+      broker.directory.topics["later"] = [broker.node_id]
+      broker.directory.log("later", 0).append(%w[hello])
+      got = ct_collect(consumer, 1)
+      expect(ct_values(got)).to be == %w[hello] # a dead task left in the slot would block every later refresh
+    end
+  end
+end
