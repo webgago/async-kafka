@@ -59,6 +59,7 @@ module Async
         request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: Connection::MAX_FRAME_SIZE,
         metadata_min_age: 5, metadata_max_age: 300, clock: MONOTONIC_CLOCK, parent: Async::Task.current?)
         @bootstrap_servers = self.class.parse_servers(bootstrap_servers).freeze
+        Connection.validate_max_in_flight!(max_in_flight)
         @client_id = client_id
         @metadata_min_age = metadata_min_age
         @metadata_max_age = metadata_max_age

@@ -219,6 +219,12 @@ describe "Async::Kafka::Connection" do
     end
   end
 
+  it "rejects a non-positive or non-Integer max_in_flight instead of hanging on connect" do
+    [0, -1, 2.5, nil].each do |bad|
+      expect {AKC::Connection.new("127.0.0.1", 1, max_in_flight: bad)}.to raise_exception(ArgumentError)
+    end
+  end
+
   it "fails requests waiting on a connection that is closed under them" do
     FakeBroker.run do |broker, task|
       broker.on(3) {FakeBroker::Hang.new}
