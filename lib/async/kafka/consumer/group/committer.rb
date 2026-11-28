@@ -19,8 +19,9 @@ module Async
 
         # OffsetCommit and OffsetFetch against the group coordinator, with retries.
         #
-        # `identity` is called for every attempt and returns the Identity to commit under (or raises
-        # CommitFailedError when the member is not in a state to commit). Offsets are "next offset to read".
+        # `identity` is called once when a commit starts, and again after every retry delay, and returns the Identity
+        # to commit under (or raises CommitFailedError when the member is not in a state to commit). A commit whose
+        # identity changed while it was retrying fails with CommitFailedError instead of committing under the new one. Offsets are "next offset to read".
         # The committer remembers what it committed (or fetched at assignment) per partition, so unchanged
         # offsets are never sent again.
         class Committer
@@ -67,8 +68,10 @@ module Async
             started = @settings.clock.call
             attempt = 0
             stored = {}
+            # Every attempt of this commit is made under the identity it was issued with: a retry must never be
+            # accepted under a newer generation after a rebalance.
+            identity = @identity.call
             loop do
-              identity = @identity.call
               left = timeout - (@settings.clock.call - started)
               error = begin
                 @coordinator.ensure!(deadline: [left, 0].max)
@@ -90,6 +93,8 @@ module Async
                 raise error || Error.new("committing offsets of group #{group_id.inspect} did not complete in #{timeout}s")
               end
               sleep(delay)
+              current = @identity.call
+              raise identity_changed(identity, current) unless current == identity
             end
           end
 
@@ -142,6 +147,16 @@ module Async
               end
             end
             [retriable, fatal]
+          end
+
+          def identity_changed(issued, current)
+            CommitFailedError.new(
+              "offset commit for group #{group_id.inspect} was issued by member #{issued.member_id.inspect} in " \
+              "generation #{issued.generation} and not completed before the group changed (now member " \
+              "#{current.member_id.inspect}, generation #{current.generation}): the group rebalanced, so the " \
+              "partitions may be processed again by another member.",
+              group_id: group_id, member_id: issued.member_id, generation: issued.generation, code: Codes::REBALANCE_IN_PROGRESS
+            )
           end
 
           def membership_failure(code, identity)

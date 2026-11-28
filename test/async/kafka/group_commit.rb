@@ -267,4 +267,44 @@ describe "Async::Kafka::Consumer groups: offsets" do
       consumer.close
     end
   end
+
+  describe "retried commits" do
+    COORDINATOR_LOAD_IN_PROGRESS = 14 unless defined?(COORDINATOR_LOAD_IN_PROGRESS)
+
+    def commit_offset(request) = request.message.topics.first.partitions.first.committed_offset
+
+    it "does not resend a commit under a newer generation after a rebalance during the retry backoff" do
+      gt_run do |broker, coordinator, events|
+        # long backoff: the whole rebalance of the second member fits into the first retry delay
+        consumer = joined(broker, events, "c1", retry_backoff: 1.0, retry_backoff_max: 1.0, api_timeout: 10)
+        first_generation = consumer.generation
+        coordinator.fail(8, COORDINATOR_LOAD_IN_PROGRESS, times: 1)
+        handle = consumer.commit({["t", 0] => 5}, sync: false)
+        expect(ct_until {coordinator.request_count(8) >= 1}).to be == true # the first attempt got the retriable error
+
+        other = gt_consumer(broker, "c2", enable_auto_commit: false)
+        gt_subscribe(other, "c2", events)
+        expect(ct_until(5) {consumer.generation > first_generation && consumer.group_state == :stable}).to be == true
+
+        expect(ct_until(5) {handle.done?}).to be == true
+        expect(ct_outcome {handle.wait}).to be_a(CK::CommitFailedError)
+        generations = broker.requests_for(8).map {|r| r.message.generation_id_or_member_epoch}.uniq
+        # every attempt of this commit carries the generation it was issued under
+        expect(generations).to be == [first_generation]
+        expect(coordinator.group("g").offsets[["t", 0]]).to be_nil
+        other.close
+        consumer.close
+      end
+    end
+
+    it "still lets a deliberate rewind commit a lower offset" do
+      gt_run do |broker, coordinator, events|
+        consumer = joined(broker, events)
+        consumer.commit({["t", 0] => 20})
+        expect(consumer.commit({["t", 0] => 5})).to be == {["t", 0] => 5}
+        expect(coordinator.group("g").offsets[["t", 0]]).to be == 5
+        consumer.close
+      end
+    end
+  end
 end
