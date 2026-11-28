@@ -252,9 +252,9 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
           expect(ig_state(group)["ASSIGNMENT-STRATEGY"]).to be == "range"
           # both keep working: records produced now reach one of them each, exactly once
           ig_produce(topic, 60)
-          expect(ig_until(30) {seen.size + java_out.read.lines.grep(/Partition:/).size >= 60}).to be == true
-          java_out.rewind
-          java_rows = java_out.read.lines.grep(/Partition:/).map {|l| l.split("\t").first(2).join(":")}
+          # every check counts all rows written so far (java_out.read would continue where the last check stopped)
+          expect(ig_until(30) {seen.size + File.read(java_out.path).lines.grep(/Partition:/).size >= 60}).to be == true
+          java_rows = File.read(java_out.path).lines.grep(/Partition:/).map {|l| l.split("\t").first(2).join(":")}
           expect(java_rows.size + seen.size).to be == 60
           expect(java_rows.uniq.size).to be == java_rows.size
           ours.close
