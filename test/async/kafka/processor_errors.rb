@@ -233,6 +233,51 @@ describe "Async::Kafka::Processor: handler errors" do
       end
     end
 
+    # A callable on_error that shutdown_timeout cancels: whatever the callback reports afterwards is void.
+    def stop_during_on_error(on_error_body)
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+        pt_fill(broker, {0 => 3})
+        entered = false
+        on_error = lambda do |e, m|
+          entered = true
+          on_error_body.call(e, m)
+        end
+        processor = pt_processor(broker, commit: :batch, commit_interval: 60, shutdown_timeout: 0.1, on_error: on_error)
+        task = pt_start(processor) {|m| raise ArgumentError, "boom" if m.offset == 1}
+        expect(ct_until {entered}).to be == true
+        processor.stop
+        result = task.wait
+        yield processor, coordinator, result
+      end
+    end
+
+    it "records no skipped count when shutdown_timeout cancels a callable on_error that swallows the cancellation" do
+      swallow = lambda do |_e, _m|
+        sleep 30
+      rescue Exception # rubocop:disable Lint/RescueException
+        nil
+      end
+      stop_during_on_error(swallow) do |processor, coordinator, _result|
+        expect(processor.stats.skipped).to be == 0
+        expect(processor.stats.failed).to be == 0
+        expect(pt_offsets(coordinator)[["t", 0]]).to be == 1 # offset 1 never completed
+      end
+    end
+
+    it "does not fail the processor when the cleanup of a callable on_error cancelled by shutdown_timeout raises" do
+      broken_cleanup = lambda do |_e, _m|
+        sleep 30
+      ensure
+        raise IOError, "cleanup failed"
+      end
+      stop_during_on_error(broken_cleanup) do |processor, coordinator, result|
+        expect(processor.stats.failed).to be == 0
+        expect(processor.stats.skipped).to be == 0
+        expect(result).to be_a(Async::Kafka::ProcessorStats) # an ordinary shutdown, not a failure
+        expect(pt_offsets(coordinator)[["t", 0]]).to be == 1
+      end
+    end
+
     it "does not stop the processor when on_error raises after the partition was lost" do
       gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events|
         pt_fill(broker, {0 => 1})
