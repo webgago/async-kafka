@@ -539,6 +539,62 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
     end
   end
 
+  describe "callback chosen on close and unsubscribe" do
+    def callback_kinds(events) = events.map(&:first).select {|k| %i[revoked lost].include?(k)}
+
+    it "runs on_revoked when a healthy member closes" do
+      gt_run(topics: {"t" => 1}) do |broker, _c, events, _task|
+        consumer = gt_consumer(broker, "c1", session_timeout: 0.3)
+        gt_subscribe(consumer, "c1", events)
+        expect(gt_stable(consumer, count: 1)).to be == true
+        consumer.close
+        expect(callback_kinds(events)).to be == [:revoked]
+      end
+    end
+
+    it "runs on_lost when the fiber itself noticed the lost membership" do
+      gt_run(topics: {"t" => 1}) do |broker, _c, events, _task|
+        consumer = gt_consumer(broker, "c1", session_timeout: 0.3)
+        begin
+          gt_subscribe(consumer, "c1", events)
+          expect(gt_stable(consumer, count: 1)).to be == true
+          consumer.member.lost!(:test)
+          expect(ct_until(3) {consumer.poll(timeout: 0.01); callback_kinds(events).include?(:lost)}).to be == true
+          expect(callback_kinds(events)).to be == [:lost]
+        ensure
+          consumer.close
+        end
+      end
+    end
+
+    it "runs on_lost, not on_revoked, when closed right after the membership was lost" do
+      gt_run(topics: {"t" => 1}) do |broker, _c, events, _task|
+        consumer = gt_consumer(broker, "c1", session_timeout: 0.3)
+        gt_subscribe(consumer, "c1", events)
+        expect(gt_stable(consumer, count: 1)).to be == true
+        expect(ct_until {consumer.member.state == :stable}).to be == true
+        consumer.member.lost!(:test)
+        consumer.close
+        expect(callback_kinds(events)).to be == [:lost]
+      end
+    end
+
+    it "runs on_lost, not on_revoked, when unsubscribed right after the membership was lost" do
+      gt_run(topics: {"t" => 1}) do |broker, _c, events, _task|
+        consumer = gt_consumer(broker, "c1", session_timeout: 0.3)
+        begin
+          gt_subscribe(consumer, "c1", events)
+          expect(gt_stable(consumer, count: 1)).to be == true
+          consumer.member.lost!(:test)
+          consumer.unsubscribe
+          expect(callback_kinds(events)).to be == [:lost]
+        ensure
+          consumer.close
+        end
+      end
+    end
+  end
+
   describe "close" do
     it "commits, runs on_revoked and leaves the group (dynamic member)" do
       gt_run do |broker, coordinator, events|
