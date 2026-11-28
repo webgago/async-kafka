@@ -107,7 +107,8 @@ end
   they raise `ConfigError`. `max_in_flight` above 5 raises `ConfigError` whenever idempotence is not
   explicitly `false`.
   A block given to `produce` is called with the handle when the record is delivered or failed (in its own
-  fiber, so it may call `close`).
+  fiber, so it may call `close`). Callbacks run one after another on one fiber, so keep them short: settled
+  records queue up behind a slow callback without counting against the buffer limits.
 * Partitioning: keyed records go to `murmur2(key) % partition_count` exactly like the Java client's default
   partitioner (`Partitioner::Murmur2`); keyless records stick to one partition per batch, then rotate over the
   partitions that have a leader. Also `Partitioner::RoundRobin`, `Partitioner::Manual`, any callable

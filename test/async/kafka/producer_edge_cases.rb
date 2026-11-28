@@ -68,3 +68,21 @@ describe "Async::Kafka::Producer close during produce" do
   end
 end
 
+describe "Async::Kafka::Producer delivery callbacks" do
+  # White-box: the callback fiber is stuck in the first callback, so the second settled record waits in the queue.
+  it "queues only the callback and the handle, not the record payload" do
+    gate = Async::Condition.new
+    blocked = true
+    pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+      callback = proc {gate.wait while blocked}
+      producer.produce("t", "first", &callback).wait(timeout: 3)
+      second = producer.produce("t", "second" + ("x" * 100), &callback)
+      second.wait(timeout: 3)
+      queued = producer.instance_variable_get(:@callbacks).dequeue
+      expect(queued).to be == [callback, second]
+      blocked = false
+      gate.signal
+    end
+  end
+end
+

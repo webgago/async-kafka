@@ -522,13 +522,15 @@ module Async
       end
 
       def entry_settled(entry)
-        @callbacks.enqueue(entry) if entry.callback
+        # Only the callback and the handle are queued: a slow callback must not keep record payloads alive.
+        @callbacks.enqueue([entry.callback, entry.handle]) if entry.callback
       end
 
       def run_callbacks
-        while (entry = @callbacks.dequeue)
+        while (item = @callbacks.dequeue)
+          callback, handle = item
           begin
-            entry.callback.call(entry.handle)
+            callback.call(handle)
           rescue StandardError => e
             Console.warn(self, "delivery callback raised", e)
           end
