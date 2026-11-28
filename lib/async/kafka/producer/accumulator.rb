@@ -228,6 +228,19 @@ module Async
           end
         end
 
+        # Like `expire` for the batches of `topics` that have no leader (and so were never sent): used when the
+        # metadata of those topics cannot be fetched for a reason retrying will not fix.
+        def expire_leaderless(topics)
+          @queues.each_value do |queue|
+            next unless queue.leader.nil? && topics.include?(queue.topic)
+            if (batch = queue.open)
+              queue.open = nil
+              yield batch
+            end
+            yield queue.ready.shift until queue.ready.empty?
+          end
+        end
+
         # The next moment something time-driven happens (a linger, a retry backoff, an expiry), or nil.
         def next_deadline(now)
           @now = now

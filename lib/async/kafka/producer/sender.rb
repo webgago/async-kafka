@@ -90,8 +90,12 @@ module Async
           connection_failed(batches, e)
         rescue UnsupportedVersionError => e
           batches.each {|batch| fail_batch(batch, e, applied: false)}
-        rescue Error => e # e.g. the leader vanished from the metadata between draining and sending
-          batches.each {|batch| retry_or_fail(batch, e, refresh: true)}
+        rescue Error => e
+          if e.retriable? # e.g. the leader vanished from the metadata between draining and sending
+            batches.each {|batch| retry_or_fail(batch, e, refresh: true)}
+          else # e.g. AuthenticationError or TlsError from dialing the broker: retrying cannot help
+            batches.each {|batch| fail_batch(batch, e, applied: false)}
+          end
         rescue StandardError => e
           @producer.fatal!(e)
         end

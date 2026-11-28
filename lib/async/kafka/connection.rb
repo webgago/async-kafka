@@ -56,6 +56,10 @@ module Async
       # Re-authenticate after this fraction of the session lifetime (a random point in the range, as franz-go does).
       REAUTH_FRACTION = (0.85..0.95)
 
+      # The first bytes of a TLS record (alert, handshake, application data; version 3.x): what a TLS listener says
+      # to a client that does not speak TLS, mistaken for a Kafka frame length.
+      TLS_RECORD = /\A[\x14-\x17]\x03[\x00-\x04]/n
+
       attr_reader :host, :port, :node_id, :client_id, :versions, :session_lifetime_ms, :reauthentications
 
       def initialize(host, port, node_id: nil, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
@@ -168,7 +172,8 @@ module Async
       def negotiate_versions_checked
         negotiate_versions
       rescue ConnectionError => e
-        raise unless @frames_read.zero? && !e.is_a?(RequestTimeoutError) && !e.is_a?(SecurityProtocolMismatchError)
+        closed_early = e.is_a?(ConnectionClosedError) || e.instance_of?(ConnectionError)
+        raise unless @frames_read.zero? && closed_early && !e.is_a?(RequestTimeoutError)
         raise SecurityProtocolMismatchError.new(mismatch_text(e), host: @host, port: @port)
       end
 
@@ -352,6 +357,12 @@ module Async
         raise closed_by_peer("before a response frame") if prefix.nil?
         raise closed_by_peer("inside a frame length") if prefix.bytesize < 4
         length = prefix.unpack1("l>")
+        if @frames_read.zero? && prefix.match?(TLS_RECORD)
+          raise SecurityProtocolMismatchError.new(
+            "#{address} answered with what looks like a TLS record instead of a Kafka response. The listener " \
+            "expects TLS: set security_protocol to :ssl or :sasl_ssl", host: @host, port: @port
+          )
+        end
         if length > @max_frame_size
           raise FrameTooLargeError.new("#{address} sent a frame of #{length} bytes (limit #{@max_frame_size})",
             host: @host, port: @port)

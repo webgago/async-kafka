@@ -557,11 +557,28 @@ module Async
           @cluster.refresh_metadata!(topics: topics, force: true)
         rescue StandardError => e
           Console.debug(self, "metadata refresh failed", e)
+          fail_leaderless(topics, e) unless transient?(e)
         ensure
           @refresh_task = nil
           @wakeup.set
         end
         deadline
+      end
+
+      # Errors a later refresh may get past: broker trouble and anything marked retriable. The rest
+      # (authentication, TLS, authorization) would only repeat.
+      def transient?(error)
+        error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || error.retriable?
+      end
+
+      # Batches that wait for a leader whose metadata cannot be fetched fail with the reason instead of
+      # timing out as "no leader is known".
+      def fail_leaderless(topics, error)
+        @accumulator.expire_leaderless(topics) do |batch|
+          reset_producer_id(error) if batch.sequenced?
+          @accumulator.settle_batch(batch, error: error)
+        end
+        wake
       end
 
       # ---- idempotence: acquiring and renewing the producer id ----

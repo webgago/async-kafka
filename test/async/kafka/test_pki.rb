@@ -118,7 +118,7 @@ module TestPki
   end
 
   def encrypted_key_pem(name, password)
-    path = File.join(dir, "#{name}.enc.key")
+    path = File.join(dir, "#{name}.#{OpenSSL::Digest::SHA256.hexdigest(password)[0, 8]}.enc.key")
     cipher = OpenSSL::Cipher.new("aes-256-cbc")
     File.write(path, self[name].key.to_pem(cipher, password), perm: 0o600) unless File.exist?(path)
     path

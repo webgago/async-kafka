@@ -517,6 +517,7 @@ module Async
             refresh_done(seq, topics)
           rescue StandardError => e
             Console.debug(self, "metadata refresh failed", e)
+            surface_refresh_failure(topics, e)
             @refresh_failures += 1
             @refresh_not_before = clock + Retry.backoff(@refresh_failures, @settings.retry_backoff,
               @settings.retry_backoff_max, 2, 0.2, @settings.random)
@@ -526,6 +527,16 @@ module Async
             @wakeup.set
           end
           nil
+        end
+
+        # Broker trouble is retried quietly; anything else (authentication, TLS, authorization) is handed to
+        # poll through the partitions that were waiting for the metadata, and the refresh is retried with backoff.
+        def surface_refresh_failure(topics, error)
+          return if error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || error.retriable?
+          @positions.states.each do |state|
+            state.error ||= error if topics.include?(state.topic)
+          end
+          @events.notify
         end
 
         def refresh_done(seq, _topics)

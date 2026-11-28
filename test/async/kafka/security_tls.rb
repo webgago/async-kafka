@@ -154,12 +154,13 @@ describe "Async::Kafka TLS" do
     tls_broker do |broker|
       broker.on(0) do |request|
         topic = request.message.topic_data.first
-        AKS::Protocol::Messages::ProduceResponse.new(responses: [
+        response = AKS::Protocol::Messages::ProduceResponse.new(responses: [
           AKS::Protocol::Messages::ProduceResponse::TopicProduceResponse.new(name: topic.name, partition_responses: [
             AKS::Protocol::Messages::ProduceResponse::PartitionProduceResponse.new(index: 0, error_code: 0,
               base_offset: topic.partition_data.first.records.bytesize)
           ])
         ])
+        FakeBroker::Delay.new(0.01, response) # keeps several requests pending at once
       end
       conn = sec_connection(broker, security: sec_tls, max_in_flight: 5).connect
       klass = AKS::Protocol::Messages::ProduceRequest
