@@ -15,6 +15,8 @@ module Async
         @factory = factory
         @connections = {}
         @locks = Hash.new {|hash, key| hash[key] = Mutex.new}
+        @dialing = {}
+        @generations = Hash.new(0) # bumped by close_where so a dial that overlapped it is discarded
         @closed = false
       end
 
@@ -23,20 +25,17 @@ module Async
         @locks[key].synchronize do
           raise ConnectionClosedError.new("connection pool is closed", host: host, port: port, request_sent: false) if @closed
           connection = @connections[key]
-          return connection if connection&.connected?
+          return connection if connection&.connected? && connection.host == host && connection.port == port
           @connections.delete(key)
-          connection = @factory.call(host, port, node_id)
-          connection.connect # closes itself when it fails
-          if @closed # the pool was closed while this connection was being dialed
-            connection.close
-            raise ConnectionClosedError.new("connection pool is closed", host: host, port: port, request_sent: false)
-          end
-          @connections[key] = connection
+          connection&.close # unusable, or dialed for an address the caller no longer wants
+          dial(key, host, port, node_id)
         end
       end
 
-      # Closes and forgets every connection whose key matches the block.
+      # Closes and forgets every connection whose key matches the block, and makes a dial in progress for a
+      # matching key fail instead of being cached.
       def close_where
+        @dialing.each_key {|key| @generations[key] += 1 if yield(key)}
         doomed = @connections.select {|key, _| yield key}
         doomed.each_key {|key| @connections.delete(key)}
         doomed.each_value(&:close)
@@ -52,6 +51,27 @@ module Async
       end
 
       def closed? = @closed
+
+      private
+
+      # Called with the key's lock held.
+      def dial(key, host, port, node_id)
+        generation = @generations[key]
+        @dialing[key] = true
+        begin
+          connection = @factory.call(host, port, node_id)
+          connection.connect # closes itself when it fails
+        ensure
+          @dialing.delete(key)
+        end
+        # The pool was closed, or close_where hit this key (e.g. the node moved), while the dial was suspended.
+        if @closed || @generations[key] != generation
+          connection.close
+          reason = @closed ? "connection pool is closed" : "connection to #{host}:#{port} was discarded while it was being dialed"
+          raise ConnectionClosedError.new(reason, host: host, port: port, request_sent: false)
+        end
+        @connections[key] = connection
+      end
     end
   end
 end
