@@ -30,7 +30,7 @@ describe "Async::Kafka::Consumer::PartitionBuffer" do
     records, position = buffer.take(3)
     expect(records.map(&:offset)).to be == [0, 1, 2]
     expect(position).to be == 3
-    expect([buffer.bytes, buffer.record_count]).to be == [30, 3]
+    expect([buffer.bytes, buffer.record_count]).to be == [60, 3] # chunk 1 is not drained yet: its bytes stay charged
 
     records, position = buffer.take(10)
     expect(records.map(&:offset)).to be == [3, 4, 5]
@@ -84,12 +84,45 @@ describe "Async::Kafka::Consumer::PartitionBuffer" do
     records, position = buffer.take(999)
     expect(records.size).to be == 999
     expect(position).to be == 999
-    expect([buffer.record_count, buffer.bytes]).to be == [1, 100]
+    expect([buffer.record_count, buffer.bytes]).to be == [1, 100_000]
     # only the one record still to be delivered may be referenced by the buffer's chunk
     expect(chunk.records.count {|r| !r.nil?}).to be == 1
     records, position = buffer.take(5)
     expect(records.map(&:offset)).to be == [999]
     expect(position).to be == 1000
+    expect(buffer).to be(:empty?)
+  end
+
+  it "keeps a chunk's full byte charge until its last record is taken" do
+    changes = [0, 0]
+    buffer = CBUF::PartitionBuffer.new(on_change: ->(b, r) {changes[0] += b; changes[1] += r})
+    # nine small records, then one that makes up most of the chunk's bytes
+    buffer.push(cb_chunk((0..9).to_a, bytes: 10_000))
+    records, position = buffer.take(9)
+    expect(records.size).to be == 9
+    expect(position).to be == 9
+    # the large record is still undelivered: its share (and the rest of the charge) must stay counted
+    expect([buffer.bytes, buffer.record_count]).to be == [10_000, 1]
+    expect(changes).to be == [10_000, 1]
+    records, position = buffer.take(1)
+    expect(records.map(&:offset)).to be == [9]
+    expect(position).to be == 10
+    expect([buffer.bytes, buffer.record_count]).to be == [0, 0]
+    expect(changes).to be == [0, 0]
+    expect(buffer).to be(:empty?)
+  end
+
+  it "releases each chunk's bytes only when that chunk is drained, with several chunks and gaps" do
+    buffer = CBUF::PartitionBuffer.new
+    buffer.push(cb_chunk([0, 1], next_offset: 5, bytes: 100))
+    buffer.push(CBUF::PartitionBuffer::Chunk.new([], 8, 0))
+    buffer.push(cb_chunk([8, 9], bytes: 300))
+    buffer.take(1)
+    expect([buffer.bytes, buffer.record_count]).to be == [400, 3]
+    buffer.take(2) # finishes the first chunk and takes one record of the third
+    expect([buffer.bytes, buffer.record_count]).to be == [300, 1]
+    buffer.take(1)
+    expect([buffer.bytes, buffer.record_count]).to be == [0, 0]
     expect(buffer).to be(:empty?)
   end
 
