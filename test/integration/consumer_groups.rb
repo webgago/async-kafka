@@ -35,7 +35,20 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
     result
   end
 
+  # `docker restart` returns when the container started, long before the broker answers: wait until it does.
+  def ig_wait_ready(seconds = 90)
+    deadline = ig_clock + seconds
+    loop do
+      out, _err, status = Open3.capture3("docker", "exec", IG_CONTAINER, "#{IG_CLI}/kafka-consumer-groups.sh",
+        "--bootstrap-server", "localhost:9092", "--list")
+      return out if status.success?
+      raise "broker not ready after #{seconds}s" if ig_clock > deadline
+      sleep 1
+    end
+  end
+
   def ig_topic(prefix, partitions)
+    ig_wait_ready
     name = ig_unique(prefix)
     ig_cli("kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--create", "--topic", name,
       "--partitions", partitions.to_s, "--replication-factor", "1")
@@ -404,11 +417,14 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
           ig_run_consumer(task, consumer, seen, -> {false})
           expect(ig_until(30) {seen.size >= 100}).to be == true
           system("docker", "restart", "-t", "5", IG_CONTAINER, out: File::NULL)
-          expect(ig_until(120) {seen.size == 300}).to be == true
-          expect(seen.keys.size).to be == 300
-          duplicates = seen.values.sum - 300
+          ig_wait_ready
+          # records produced after the restart must reach the (recovered) member as well
+          ig_produce(topic, 100, from: 300)
+          expect(ig_until(120) {seen.size == 400}).to be == true
+          expect(seen.keys.size).to be == 400
+          duplicates = seen.values.sum - 400
           puts "broker restart: generation #{consumer.generation}, duplicates #{duplicates}"
-          expect(duplicates).to be <= 300
+          expect(duplicates).to be <= 400
           consumer.close
         end
       end

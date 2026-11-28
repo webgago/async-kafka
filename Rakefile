@@ -21,6 +21,18 @@ namespace :test do
     end
     sh "bundle exec sus test/integration"
   end
+
+  namespace :integration do
+    desc "Integration tests including the ones that restart the broker's container (KAFKA_CONTAINER required), one file per process"
+    task :restart do
+      ENV["KAFKA_BOOTSTRAP"] ||= "localhost:9092"
+      ENV["KAFKA_CONTAINER"] ||= `docker compose ps -q kafka 2>/dev/null`.strip
+      abort "KAFKA_CONTAINER must name the broker's container" if ENV["KAFKA_CONTAINER"].to_s.empty?
+      ENV["KAFKA_RESTART_TEST"] = "1"
+      # Each file ends with the broker ready again; separate processes keep a restart from leaking into the next file.
+      %w[broker consumer consumer_groups producer].each {|file| sh "bundle exec sus test/integration/#{file}.rb"}
+    end
+  end
 end
 
 task default: :test
