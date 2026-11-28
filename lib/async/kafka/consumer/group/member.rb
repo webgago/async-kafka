@@ -40,6 +40,7 @@ module Async
           SYNC = Protocol::Messages::SyncGroupRequest
           LEAVE = Protocol::Messages::LeaveGroupRequest
           PROTOCOL_TYPE = "consumer"
+          STATIC_MEMBERSHIP_JOIN_VERSION = 5
           COMMIT_STATES = %i[stable rebalancing].freeze
 
           # Unwinds the member fiber when `close` ran inside one of its callbacks.
@@ -456,6 +457,11 @@ module Async
             @coordinator.ensure!
             check_closing!
             message = JOIN.new(group_id: @group.group_id, session_timeout_ms: ms(@group.session_timeout),
+            if @group.static? && @coordinator.version_for(JOIN) < STATIC_MEMBERSHIP_JOIN_VERSION
+              raise UnsupportedVersionError, "group #{@group.group_id.inspect}: static membership (group_instance_id) " \
+                "needs JoinGroup v#{STATIC_MEMBERSHIP_JOIN_VERSION} or newer, but the broker only supports up to " \
+                "v#{@coordinator.version_for(JOIN)}"
+            end
               rebalance_timeout_ms: ms(@group.rebalance_timeout), member_id: @member_id,
               group_instance_id: @group.group_instance_id, protocol_type: PROTOCOL_TYPE, protocols: protocols)
             response = @coordinator.request(message)
