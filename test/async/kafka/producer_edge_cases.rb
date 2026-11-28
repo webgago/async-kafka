@@ -82,6 +82,52 @@ describe "Async::Kafka::Producer close during produce" do
       expect(producer.buffered_records).to be == 0
     end
   end
+
+  it "does not leave a record registered on a producer closed while the batch_sealed hook was suspended" do
+    gate = Async::Condition.new
+    hook_calls = 0
+    gated = true
+    partitioner = Object.new
+    partitioner.define_singleton_method(:call) {|**| 0}
+    partitioner.define_singleton_method(:batch_sealed) do |_topic, _partition|
+      hook_calls += 1
+      gate.wait if gated
+    end
+    pt_run(topics: {"t" => 1}, idempotent: false, partitioner: partitioner, max_batch_bytes: 300, linger: 10,
+      delivery_timeout: 60, request_timeout: 1) do |producer, _broker, task|
+      producer.produce("t", "a" * 150)
+      second = task.async {pt_outcome {producer.produce("t", "b" * 150)}} # seals the first batch -> hook suspends
+      expect(pt_until {hook_calls >= 1}).to be == true
+      producer.close(flush: false)
+      gated = false
+      gate.signal
+      result = second.wait
+      settled = result.is_a?(StandardError) ? result : pt_outcome {result.wait(timeout: 0.5)}
+      expect(hook_calls).to be >= 1
+      expect(settled).to be_a(PK::ProducerClosedError)
+      expect(producer.buffered_records).to be == 0
+    end
+  end
+
+  it "logs and ignores a raising batch_sealed hook: produce succeeds, delivers once and releases the reservation once" do
+    partitioner = Object.new
+    partitioner.define_singleton_method(:call) {|**| 0}
+    partitioner.define_singleton_method(:batch_sealed) {|_topic, _partition| raise "hook failure"}
+    logged = []
+    logger = Object.new
+    logger.define_singleton_method(:warn) {|*args| logged << args}
+    logger.define_singleton_method(:info) {|*| nil}
+    pt_run(topics: {"t" => 1}, idempotent: false, partitioner: partitioner, logger: logger, max_batch_bytes: 300,
+      max_message_bytes: 1000, linger: 0.01, delivery_timeout: 5) do |producer, broker|
+      handle = producer.produce("t", "x" * 250) # fills the batch -> seal -> hook raises
+      expect(handle).to be_a(PK::DeliveryHandle)
+      expect(handle.wait(timeout: 3)).to be_a(PK::DeliveryReport)
+      expect(pt_values(broker).size).to be == 1
+      expect(producer.buffered_records).to be == 0
+      expect(producer.buffered_bytes).to be == 0
+      expect(logged.any? {|args| args.last.is_a?(RuntimeError)}).to be == true
+    end
+  end
 end
 
 describe "Async::Kafka::Producer delivery callbacks" do

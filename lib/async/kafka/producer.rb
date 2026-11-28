@@ -162,7 +162,7 @@ module Async
           max_records: max_buffered_records, max_bytes: max_buffered_bytes, delivery_timeout: delivery_timeout,
           compression: compression, clock: clock, wake: -> {@wakeup.set}, leader_lookup: method(:leader_of),
           on_batch_sealed: @partitioner.respond_to?(:batch_sealed) ? @partitioner.method(:batch_sealed) : nil,
-          on_settled: method(:entry_settled))
+          on_settled: method(:entry_settled), logger: @logger)
         @senders = {}
         @known_topics = Set.new
         @refresh_topics = Set.new

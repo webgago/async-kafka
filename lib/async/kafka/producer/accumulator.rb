@@ -42,7 +42,7 @@ module Async
         # `partitioner`, `leader_lookup` (->(topic, partition) { node_id or nil }) and `on_callback`
         # (->(entry) {}) are collaborators from the producer; `wake` is called when a sender should look again.
         def initialize(max_batch_bytes:, linger:, max_records:, max_bytes:, delivery_timeout:, compression:,
-          clock:, wake:, leader_lookup:, on_batch_sealed: nil, on_settled: nil)
+          clock:, wake:, leader_lookup:, on_batch_sealed: nil, on_settled: nil, logger: Console)
           @max_batch_bytes = max_batch_bytes
           @linger = linger
           @max_records = max_records
@@ -54,6 +54,7 @@ module Async
           @leader_lookup = leader_lookup
           @on_batch_sealed = on_batch_sealed
           @on_settled = on_settled
+          @logger = logger
           @now = 0
           @queues = {}
           @by_leader = Hash.new {|hash, node| hash[node] = []}
@@ -146,7 +147,7 @@ module Async
           elsif fresh
             @wake.call # arms the linger timer
           end
-          sealed.each {|topic, partition| @on_batch_sealed&.call(topic, partition)}
+          sealed.each {|topic, partition| notify_sealed(topic, partition)}
           queue
         end
 
@@ -367,8 +368,17 @@ module Async
           if deferred
             deferred << [batch.topic, batch.partition]
           else
-            @on_batch_sealed&.call(batch.topic, batch.partition)
+            notify_sealed(batch.topic, batch.partition)
           end
+        end
+
+        # Calls the partitioner's `batch_sealed` hook. The batch is already sealed (and its records queued), so a
+        # failing hook must not fail the caller (a produce would otherwise raise and release a reservation that
+        # settlement releases again): its error is logged and ignored.
+        def notify_sealed(topic, partition)
+          @on_batch_sealed&.call(topic, partition)
+        rescue StandardError => e
+          @logger.warn(self, "partitioner batch_sealed hook raised (ignored)", e)
         end
 
         # The batch to send next for `queue`, or nil: the head of `ready` once its retry backoff has passed,
