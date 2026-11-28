@@ -327,7 +327,12 @@ module Async
         @close_error = error
         pendings = @in_flight.values
         @in_flight.clear
-        pendings.each {|pending| pending.slot << [:error, error.dup]}
+        # Each request's copy states whether *that* request may have reached the broker, not the originator's flag
+        # (e.g. an unsent request timing out must not make an already-written one look safe to retry).
+        pendings.each do |pending|
+          copy = error.is_a?(ConnectionError) ? error.with_request_sent(pending.write_started) : error.dup
+          pending.slot << [:error, copy]
+        end
         reader = @reader
         reader.stop if reader && !reader.equal?(Async::Task.current?)
         close_quietly(@io)
