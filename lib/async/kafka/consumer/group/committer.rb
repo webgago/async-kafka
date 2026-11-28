@@ -30,6 +30,8 @@ module Async
           # Partition errors worth another attempt after the coordinator was looked up again.
           RETRIABLE_COMMIT = (Codes::COORDINATOR_TROUBLE + [Codes::REQUEST_TIMED_OUT]).freeze
 
+          MIN_BUDGET = 0.001
+
           attr_reader :commits
 
           # `on_membership_error` is called as (code, identity) when the broker says the identity is no longer valid.
@@ -78,7 +80,7 @@ module Async
               left = timeout - (@settings.clock.call - started)
               error = begin
                 @coordinator.ensure!(deadline: [left, 0].max)
-                retriable, final = attempt_commit(pending, identity, stored)
+                retriable, final = attempt_commit(pending, identity, stored, left)
                 raise final if final
                 retriable
               rescue ConnectionError, NoBrokerAvailableError => e
@@ -114,7 +116,7 @@ module Async
               left = timeout - (@settings.clock.call - started)
               begin
                 @coordinator.ensure!(deadline: [left, 0].max)
-                return attempt_fetch(tps)
+                return attempt_fetch(tps, left)
               rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
                 raise unless e.retriable? || e.is_a?(ConnectionError)
                 attempt += 1
@@ -129,9 +131,11 @@ module Async
 
           # One OffsetCommit. Moves committed partitions out of `pending` into `stored`. Returns
           # [retriable error that is left or nil, error to raise or nil].
-          def attempt_commit(pending, identity, stored)
+          # `left` is what remains of the caller's api_timeout: the request (transport overhead included) never
+          # outlives it.
+          def attempt_commit(pending, identity, stored, left)
             message = commit_request(pending, identity)
-            response = @coordinator.request(message, timeout: @settings.request_timeout)
+            response = @coordinator.request(message, timeout: @settings.request_timeout, budget: [left, MIN_BUDGET].max)
             @commits += 1
             retriable = nil
             fatal = nil
@@ -194,9 +198,10 @@ module Async
               member_id: identity.member_id, group_instance_id: identity.instance_id, topics: topics)
           end
 
-          def attempt_fetch(tps)
+          def attempt_fetch(tps, left)
             version = @coordinator.version_for(FETCH)
-            response = @coordinator.request(fetch_request(tps, version), timeout: @settings.request_timeout, version: version)
+            response = @coordinator.request(fetch_request(tps, version), timeout: @settings.request_timeout,
+              version: version, budget: [left, MIN_BUDGET].max)
             results = {}
             code = nil
             if version >= 8
