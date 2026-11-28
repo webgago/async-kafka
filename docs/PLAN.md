@@ -88,7 +88,7 @@ Each runs in its own worktree under `.worktrees/`. Nothing is pushed without app
 3. RecordBatch v2 and CRC-32C, compared against `kafka-dump-log` output.
 4. Connection, ApiVersions and Metadata: first contact with a real broker. **Done** (see notes below).
 5. Producer MVP, then idempotence. **Done** (see notes below).
-6. Consumer MVP (manual assignment, **6a done**, see notes below), then groups (classic eager protocol, 6b), then `commit:` and `ordering:` plus the runner integration (6c).
+6. Consumer MVP (manual assignment, **6a done**, see notes below), then groups (classic eager protocol, **6b done**, see notes below), then `commit:` and `ordering:` plus the runner integration (6c).
 7. Runner integration and `examples/consume.rb`, tested with `--forked` and `--threaded`.
 8. Compression, TLS and SASL.
 9. KIP-848 (new group protocol), then cooperative-sticky rebalancing if needed.
@@ -167,6 +167,50 @@ Milestones 2 and 3 are independent and can run in parallel.
 - Verified live against Kafka 4.0.0 (`test/integration/consumer.rb`): see the notes in the commit history/README; a real
   aborted transaction was produced by killing `kafka-producer-perf-test.sh` mid-transaction with a 3 s transaction
   timeout so the coordinator wrote the ABORT marker.
+
+### Milestone 6b notes (consumer groups)
+
+- Layout (`consumer/group/`): `Coordinator` (FindCoordinator, single-flight lookups with jittered backoff, the `:group`
+  connection of the coordinator node) / `Committer` (OffsetCommit and OffsetFetch with retries, the in-memory "already
+  committed" map) / `Heartbeat` (one fiber per generation) / `Member` (the member fiber: state machine, rebalances,
+  auto-commit, poll-interval and topic-change checks, callbacks, close) / `CommitHandle` / `Settings`. Assignors are in
+  `consumer/assignors.rb`, the subscription/assignment blobs in `protocol/consumer_protocol.rb` on top of two generated
+  messages (the codegen learned API-less `"type": "data"` definitions and `zeroCopy`).
+- Versions: FindCoordinator v4, JoinGroup v7, SyncGroup v5, Heartbeat v4, LeaveGroup v4, OffsetCommit v8, OffsetFetch v8
+  (`require_stable`), all through the existing negotiation (the Committer and Member also handle the pre-v4/v8 shapes).
+  Subscription blobs are written as consumer protocol v0 and decoded up to v3 (a newer version is read as v3, like
+  Java); assignment blobs the same.
+- Assignors are ports of `RangeAssignor` / `RoundRobinAssignor` (4.0.0, no rack awareness); the unit vectors are the
+  ones from `RangeAssignorTest` / `RoundRobinAssignorTest`. A custom assignor is any object with `#name` and
+  `#assign(members, partitions)` (documented in `assignors.rb`; `Member` already carries owned partitions and the
+  generation of v1+ subscriptions for a later sticky assignor).
+- Deviations from the brief / decisions: (1) `close(commit: nil)` commits only with `enable_auto_commit` unless
+  `commit: true` is passed (Java does not commit on close without auto-commit); the revoke path likewise commits only
+  with auto-commit, so a manual committer commits its own watermark from `on_revoked`. (2) The heartbeat keeps running
+  during the revoke callbacks (as Java's does) and is stopped only when JoinGroup is sent; it uses real time, not the
+  injected clock. (3) `commit` while the member is not in a generation (joining, syncing, ...) raises
+  `CommitFailedError` at once instead of queueing behind the JoinGroup on the same connection (the broker answers a
+  connection's requests in order, so it would time out and close the connection). (4) A transient fiber outlives a
+  stopped parent in async 2.x (children are re-parented), so the heartbeat and member fibers check that their parent is
+  still the creating task and abandon the membership (no LeaveGroup) when it is not; the broker's session timeout
+  then evicts the member. (5) No `unsubscribe`.
+- Positions: `Fetcher#assign(tps, offsets, hold: true)` adds partitions that are not fetched until `release` (the
+  `on_assigned` callback runs in between and may seek); `hold` stops fetching and drops buffers but keeps positions
+  (used while revoking). Only "committable" positions (moved by `poll` or set by `seek`) are auto-committed, never a
+  position that only came from a committed offset or `auto_offset_reset`.
+- Verified live against Kafka 4.0.0 (`test/integration/consumer_groups.rb`): three members' assignments equal
+  `kafka-consumer-groups.sh --describe --members --verbose`, exactly-once consumption across a 4th member joining and
+  one leaving, interoperability with `kafka-console-consumer.sh` in both leader roles, commits visible to the tool and
+  resumed from, static member restart without a generation change, a 15 s handler with a 6 s session timeout without a
+  rebalance, abrupt death recovered after the session timeout, and a broker restart in the middle of a run.
+- For 6c: the processing layer should call `consumer.commit(offsets)` with its processed-offset watermark (explicit
+  offsets are supported, unchanged ones skipped, CommitFailedError on a lost generation) from its `on_revoked` callback
+  (which runs before the auto-commit step, and the state allows commits during it) and before `close` (`close(commit:
+  false)` if it committed itself); it must turn off `enable_auto_commit` for `commit: :batch`/`:message`. It needs a
+  per-partition `take` from `Positions` and a hook to learn about assignment changes (`Fetcher#assignment_changed`
+  already wakes polls; `on_assigned`/`on_revoked` are the natural places to start and stop per-partition workers).
+- Not done: cooperative/sticky assignors, rack-aware assignment, pattern subscriptions, `unsubscribe`, KIP-848,
+  follower fetching, LeaveGroup reasons beyond a fixed text, a per-consumer compression registry.
 
 ## 7. Unverified
 

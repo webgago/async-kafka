@@ -89,7 +89,7 @@ module Async
           end
 
           def beat
-            @coordinator.ensure!(attempts: 1)
+            @coordinator.ensure!(attempts: 1, deadline: @group.session_timeout)
             message = HEARTBEAT.new(group_id: @group.group_id, generation_id: @identity.generation,
               member_id: @identity.member_id, group_instance_id: @identity.instance_id)
             timeout = [@settings.request_timeout, @group.session_timeout].min

@@ -45,6 +45,8 @@ module Async
 
           # One lookup in progress; waiters block in #wait.
           class Flight
+            class Expired < StandardError; end
+
             def initialize
               @condition = Async::Condition.new
               @done = false
@@ -87,7 +89,7 @@ module Async
           # (seconds) bound the lookup.
           def ensure!(attempts: nil, deadline: nil)
             return @node_id if @node_id
-            return @flight.wait if @flight
+            return wait_for(@flight, deadline) if @flight
             lookup(attempts, deadline)
           end
 
@@ -123,6 +125,17 @@ module Async
           end
 
           private
+
+          # Joins a lookup another fiber started (which may retry for much longer than `deadline` allows).
+          def wait_for(flight, deadline)
+            return flight.wait if deadline.nil?
+            expired = Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE,
+              "still looking up the coordinator of group #{@group_id.inspect} after #{deadline}s")
+            raise expired if deadline <= 0
+            Async::Task.current.with_timeout(deadline, Flight::Expired) {flight.wait}
+          rescue Flight::Expired
+            raise expired
+          end
 
           def connection(node = @node_id)
             @connection = begin
