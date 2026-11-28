@@ -108,4 +108,62 @@ describe "Async::Kafka::Security::Sasl::Scram" do
     third.receive(SERVER_FIRST_7677)
     expect {third.receive("e=invalid-proof")}.to raise_exception(Scram::Failure, message: be(:include?, "invalid-proof"))
   end
+
+  # Replaces the PBKDF2 call by a recorder for the duration of the block, so no expensive derivation runs.
+  def recording_pbkdf2
+    calls = []
+    pkcs5 = OpenSSL::PKCS5.singleton_class
+    pkcs5.send(:alias_method, :scram_test_original_pbkdf2, :pbkdf2_hmac)
+    pkcs5.send(:define_method, :pbkdf2_hmac) do |_password, _salt, iterations, length, _digest|
+      calls << iterations
+      "\x00".b * length
+    end
+    yield calls
+  ensure
+    pkcs5.send(:alias_method, :pbkdf2_hmac, :scram_test_original_pbkdf2)
+    pkcs5.send(:remove_method, :scram_test_original_pbkdf2)
+  end
+
+  it "refuses a huge iteration count before running PBKDF2 (scram_max_iterations)" do
+    recording_pbkdf2 do |calls|
+      client = scram(nonce: "abc")
+      client.initial_response
+      error = sec_outcome {client.receive("r=abcdef,s=c2FsdA==,i=2000000000")}
+      expect(error).to be_a(Scram::Failure)
+      expect(error.message).to be(:include?, "scram_max_iterations")
+      expect(calls).to be == []
+    end
+  end
+
+  it "refuses an iteration count beyond a C int as a SCRAM failure, not a RangeError" do
+    client = scram(nonce: "abc")
+    client.initial_response
+    error = sec_outcome {client.receive("r=abcdef,s=c2FsdA==,i=9999999999")}
+    expect(error).to be_a(Scram::Failure)
+  end
+
+  it "accepts the configured maximum and refuses one more" do
+    recording_pbkdf2 do |calls|
+      client = scram(nonce: "abc", scram_max_iterations: 6000)
+      client.initial_response
+      expect(client.receive("r=abcdef,s=c2FsdA==,i=6000")).to be(:start_with?, "c=biws,r=abcdef,p=")
+      expect(calls).to be == [6000]
+      again = scram(nonce: "abc", scram_max_iterations: 6000)
+      again.initial_response
+      expect(sec_outcome {again.receive("r=abcdef,s=c2FsdA==,i=6001")}).to be_a(Scram::Failure)
+      expect(calls).to be == [6000]
+    end
+  end
+
+  it "validates scram_max_iterations" do
+    sasl = AKS::Security::Sasl
+    expect(config.scram_max_iterations).to be == 1_000_000
+    expect(config(scram_max_iterations: 2**31 - 1).scram_max_iterations).to be == 2**31 - 1
+    [0, -1, 2**31, "100", nil, 1.5].each do |bad|
+      expect {config(scram_max_iterations: bad)}.to raise_exception(AKS::ConfigError)
+    end
+    expect {config(scram_min_iterations: 5000, scram_max_iterations: 4999)}.to raise_exception(AKS::ConfigError)
+    expect {sasl::Config.new(mechanism: :plain, username: "u", password: "p", scram_max_iterations: 10_000)}
+      .to raise_exception(AKS::ConfigError)
+  end
 end

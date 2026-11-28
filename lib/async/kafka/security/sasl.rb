@@ -16,8 +16,10 @@ module Async
         MECHANISMS = {
           plain: "PLAIN", scram_sha_256: "SCRAM-SHA-256", scram_sha_512: "SCRAM-SHA-512", oauthbearer: "OAUTHBEARER"
         }.freeze
-        KEYS = %i[mechanism username password authzid token extensions scram_min_iterations].freeze
+        KEYS = %i[mechanism username password authzid token extensions scram_min_iterations scram_max_iterations].freeze
         DEFAULT_SCRAM_MIN_ITERATIONS = 4096
+        DEFAULT_SCRAM_MAX_ITERATIONS = 1_000_000
+        MAX_SCRAM_ITERATIONS = 2**31 - 1 # what OpenSSL's PBKDF2 accepts
 
         # A bearer token and its optional KIP-342 extensions (RFC 7628 key/value pairs).
         Token = Data.define(:value, :extensions) do
@@ -35,11 +37,13 @@ module Async
         #               (re)authentication; a plain String is accepted for tests and short-lived processes
         # extensions::  OAUTHBEARER extensions (Hash), merged with those of a returned Token
         # scram_min_iterations::  refuse a SCRAM server that asks for fewer PBKDF2 iterations (default 4096)
+        # scram_max_iterations::  refuse one that asks for more (default 1_000_000, at most 2**31-1): the derivation
+        #                         blocks the whole process, so a hostile or misconfigured server could stall it
         class Config
-          attr_reader :mechanism, :username, :authzid, :extensions, :scram_min_iterations
+          attr_reader :mechanism, :username, :authzid, :extensions, :scram_min_iterations, :scram_max_iterations
 
           def initialize(mechanism: nil, username: nil, password: nil, authzid: nil, token: nil, extensions: {},
-            scram_min_iterations: DEFAULT_SCRAM_MIN_ITERATIONS)
+            scram_min_iterations: DEFAULT_SCRAM_MIN_ITERATIONS, scram_max_iterations: DEFAULT_SCRAM_MAX_ITERATIONS)
             @mechanism = normalize(mechanism)
             @username = username&.to_s&.dup&.freeze
             @authzid = authzid&.to_s&.dup&.freeze
@@ -47,6 +51,7 @@ module Async
             @token = Secret.wrap(token)
             @extensions = validate_extensions(extensions)
             @scram_min_iterations = scram_min_iterations
+            @scram_max_iterations = scram_max_iterations
             validate
             freeze
           end
@@ -121,5 +126,16 @@ module Async
         end
       end
     end
+            if !scram? && @scram_max_iterations != DEFAULT_SCRAM_MAX_ITERATIONS
+              raise ConfigError, "sasl: scram_max_iterations only applies to the SCRAM mechanisms"
+            end
+            unless @scram_max_iterations.is_a?(Integer) && @scram_max_iterations.positive? &&
+                @scram_max_iterations <= MAX_SCRAM_ITERATIONS
+              raise ConfigError, "sasl: scram_max_iterations must be an Integer from 1 to #{MAX_SCRAM_ITERATIONS}"
+            end
+            if @scram_min_iterations > @scram_max_iterations
+              raise ConfigError, "sasl: scram_min_iterations (#{@scram_min_iterations}) must not exceed " \
+                "scram_max_iterations (#{@scram_max_iterations})"
+            end
   end
 end

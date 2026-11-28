@@ -23,10 +23,11 @@ module Async
           # `digest` is a key of DIGESTS (SHA-1 only exists for the RFC 5802 test vector); `nonce` is a callable
           # returning the client nonce (tests pin it).
           def initialize(config, digest: config.mechanism, min_iterations: config.scram_min_iterations,
-            nonce: -> {SecureRandom.base64(24)})
+            max_iterations: config.scram_max_iterations, nonce: -> {SecureRandom.base64(24)})
             @config = config
             @digest_name = DIGESTS.fetch(digest)
             @min_iterations = min_iterations
+            @max_iterations = max_iterations
             @client_nonce = nonce.call
             @state = :start
           end
@@ -72,6 +73,11 @@ module Async
             if iterations < @min_iterations
               raise Failure, "the SCRAM server asked for #{iterations} PBKDF2 iterations, below the minimum of " \
                 "#{@min_iterations} (sasl: scram_min_iterations)"
+            end
+            if iterations > @max_iterations
+              # PBKDF2 runs synchronously and holds the interpreter lock for the whole derivation (RFC 5802 section 9)
+              raise Failure, "the SCRAM server asked for #{iterations} PBKDF2 iterations, above the maximum of " \
+                "#{@max_iterations} (sasl: scram_max_iterations)"
             end
             salt = salt_b64.unpack1("m0")
             without_proof = "c=#{[@gs2_header].pack("m0")},r=#{nonce}"
