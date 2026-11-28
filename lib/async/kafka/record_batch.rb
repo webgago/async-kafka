@@ -258,6 +258,8 @@ module Async
             end
             Record.new(offset: base_offset + off_delta, timestamp: log_append_time || base_ts + ts_delta, key: key, value: value, headers: headers.freeze)
           end
+          # Kafka rejects a batch whose declared count is smaller than the records it carries.
+          raise Protocol::DecodeError, "records still remaining after the declared #{count}" unless dec.eof?
           records.freeze
         end
 
