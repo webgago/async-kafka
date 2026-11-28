@@ -27,6 +27,13 @@ module Async
         def empty? = @chunks.empty?
 
         def push(chunk)
+          last = @chunks.last
+          if chunk.records.empty? && last && last.records.empty?
+            # Consecutive gaps are one gap: keep only the latest next_offset, so a partition that sees nothing but
+            # control batches while nobody polls does not grow its buffer by one chunk per fetch response.
+            last.next_offset = chunk.next_offset
+            return self
+          end
           chunk.index = 0
           chunk.freed = 0
           @chunks << chunk

@@ -224,6 +224,20 @@ describe "Async::Kafka::Consumer positions" do
       end
     end
 
+    it "keeps the buffer bounded when only control batches arrive and nobody polls" do
+      # One batch per response: the fetch size is grown to one batch, then falls back to one byte again.
+      ct_run(isolation_level: :read_uncommitted, max_partition_fetch_bytes: 1) do |consumer, broker|
+        log = ct_log(broker)
+        60.times {|i| log.append_control(:commit, producer_id: 100 + i)}
+        consumer.assign([["t", 0]])
+        state = consumer.instance_variable_get(:@fetcher).positions[["t", 0]]
+        expect(ct_until(5) {state.fetch_offset == 60}).to be == true
+        expect(state.buffer.instance_variable_get(:@chunks).size).to be <= 2
+        expect(consumer.poll(timeout: 0.1)).to be == []
+        expect(consumer.position("t", 0)).to be == 60
+      end
+    end
+
     it "starts fetching right after control records when sought onto them" do
       ct_run do |consumer, broker|
         log = ct_log(broker)
