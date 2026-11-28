@@ -34,8 +34,9 @@ module Async
         end
 
         # One ListOffsets request to `node_id`. `targets` is {[topic, partition] => [timestamp, leader_epoch]}.
-        # Returns {[topic, partition] => Result}. Raises ConnectionError and friends.
-        def request(node_id, targets)
+        # Returns {[topic, partition] => Result}. Raises ConnectionError and friends. `budget` (seconds) caps the
+        # whole request, transport overhead included (see Connection#request).
+        def request(node_id, targets, budget: nil)
           connection = @cluster.connection(node_id, purpose: :normal)
           topics = targets.group_by {|(topic, _), _| topic}.map do |name, entries|
             partitions = entries.map do |(_, partition), (timestamp, epoch)|
@@ -45,7 +46,8 @@ module Async
             LIST::ListOffsetsTopic.new(name: name, partitions: partitions)
           end
           message = LIST.new(replica_id: -1, isolation_level: @isolation_level, topics: topics, timeout_ms: 0)
-          response = connection.request(message, version: connection.version_for(LIST), timeout: @request_timeout)
+          response = connection.request(message, version: connection.version_for(LIST), timeout: @request_timeout,
+            budget: budget)
           results = {}
           response.topics.each do |topic|
             topic.partitions.each do |p|
@@ -71,8 +73,14 @@ module Async
                 last_error = error
                 next
               end
+              # One absolute deadline: a request never outlives what is left of api_timeout.
+              remaining = deadline - @clock.call
+              if remaining <= 0
+                last_error ||= Error.new("ListOffsets did not complete within #{@api_timeout}s")
+                next
+              end
               begin
-                answers = request(node_id, targets.to_h {|tp| [tp, [pending.fetch(tp), nil]]})
+                answers = request(node_id, targets.to_h {|tp| [tp, [pending.fetch(tp), nil]]}, budget: remaining)
               rescue ConnectionError, NoBrokerAvailableError => e
                 last_error = e
                 next

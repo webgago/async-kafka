@@ -122,6 +122,19 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
     end
   end
 
+  describe "api_timeout" do
+    it "bounds beginning_offsets when the broker never answers ListOffsets, transport overhead included" do
+      ct_run(api_timeout: 0.1, request_timeout: 0.5, request_timeout_overhead: 0.5) do |consumer, broker|
+        broker.on(2) {FakeBroker::Hang.new}
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        error = ct_outcome {consumer.beginning_offsets([["t", 0]])}
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        expect(error).to be_a(CK::RequestTimeoutError)
+        expect(elapsed).to be < 0.6
+      end
+    end
+  end
+
   describe "close" do
     it "is idempotent, stops the fibers and makes poll raise ConsumerClosedError" do
       ct_run do |consumer, broker|

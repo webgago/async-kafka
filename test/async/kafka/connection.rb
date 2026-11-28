@@ -143,6 +143,18 @@ describe "Async::Kafka::Connection" do
     end
   end
 
+  it "caps the deadline, overhead included, with a budget" do
+    FakeBroker.run do |broker|
+      broker.on(3) {FakeBroker::Hang.new}
+      conn = connection_to(broker, request_timeout_overhead: 5).connect
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      error = outcome {conn.request(MetadataRequestFor.call, timeout: 30, budget: 0.1)}
+      expect(error).to be_a(AKC::RequestTimeoutError)
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+      expect(conn.closed?).to be == true
+    end
+  end
+
   it "derives the deadline base from the request's own wait field" do
     FakeBroker.run do |broker|
       broker.on(3) {FakeBroker::Hang.new}

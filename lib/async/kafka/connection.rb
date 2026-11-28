@@ -96,15 +96,16 @@ module Async
       # Sends `message` (a generated request instance) and returns the decoded response. Blocks only the
       # calling fiber. `version` defaults to the highest version both sides support. `timeout` is the
       # broker-side wait (seconds) when the message does not carry one; the deadline is that plus the
-      # configured overhead. A timeout closes the connection.
+      # configured overhead. A timeout closes the connection. `budget` caps the whole deadline (overhead included)
+      # in seconds, for callers that have their own overall deadline.
       #
       # With `response: false` the request is written and nothing is read back (for the few requests the broker
       # never answers, such as Produce with acks=0); returns nil once the frame is on the socket.
-      def request(message, version: nil, timeout: nil, response: true)
+      def request(message, version: nil, timeout: nil, response: true, budget: nil)
         connect
         version ||= version_for(message.class)
-        return perform(message, version, timeout) if response
-        send_without_response(message, version, timeout)
+        return perform(message, version, timeout, budget) if response
+        send_without_response(message, version, timeout, budget)
       end
 
       # Highest version of `request_class` both sides support, optionally capped.
@@ -143,7 +144,7 @@ module Async
           request = Protocol::Messages::ApiVersionsRequest.new(
             client_software_name: "async-kafka", client_software_version: VERSION
           )
-          response = perform(request, version, nil)
+          response = perform(request, version, nil, nil)
           if response.error_code == UNSUPPORTED_VERSION && version.positive?
             # The body is a v0 response that still lists the broker's ApiVersions range.
             broker_max = response.api_keys.find {|k| k.api_key == API_VERSIONS}&.max_version || 0
@@ -155,11 +156,11 @@ module Async
         end
       end
 
-      def perform(message, version, timeout)
+      def perform(message, version, timeout, budget)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
-        deadline = base_timeout(message, timeout) + @request_timeout_overhead
+        deadline = deadline_for(message, timeout, budget)
         @semaphore.acquire do
           raise_closed! if @closed
           pending = Pending.new(nil, api_key, version, Protocol::Messages::REGISTRY.fetch(api_key)[:response],
@@ -168,11 +169,11 @@ module Async
         end
       end
 
-      def send_without_response(message, version, timeout)
+      def send_without_response(message, version, timeout, budget)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
-        deadline = base_timeout(message, timeout) + @request_timeout_overhead
+        deadline = deadline_for(message, timeout, budget)
         pending = Pending.new(nil, api_key, version, nil, nil, nil)
         Async::Task.current.with_timeout(deadline, DeadlineExceeded) {write_request(pending, body, track: false)}
         nil
@@ -208,6 +209,11 @@ module Async
             host: @host, port: @port))
         end
         raise
+      end
+
+      def deadline_for(message, timeout, budget)
+        deadline = base_timeout(message, timeout) + @request_timeout_overhead
+        budget ? [deadline, budget].min : deadline
       end
 
       def base_timeout(message, timeout)
