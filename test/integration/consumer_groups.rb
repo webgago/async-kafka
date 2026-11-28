@@ -1,0 +1,417 @@
+# frozen_string_literal: true
+
+# Consumer group integration tests against a real Kafka broker. Inert unless KAFKA_BOOTSTRAP is set (see broker.rb).
+#
+# They compare with the broker's own tools (kafka-consumer-groups.sh, kafka-console-consumer.sh), which run inside
+# the broker's Docker container, so they need KAFKA_CONTAINER (`rake test:integration` finds the compose one).
+# The broker should have group.min.session.timeout.ms <= 1000 and group.initial.rebalance.delay.ms 0. The test that
+# restarts the broker only runs with KAFKA_RESTART_TEST=1.
+require "open3"
+require "tempfile"
+require "async/kafka"
+
+require_relative "support"
+
+if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
+
+  IG_CONTAINER = ENV.fetch("KAFKA_CONTAINER")
+  IG_CLI = "/opt/kafka/bin"
+
+  def ig_cli(tool, *args, allow_failure: false)
+    out, err, status = Open3.capture3("docker", "exec", IG_CONTAINER, "#{IG_CLI}/#{tool}", *args)
+    raise "#{tool} failed (#{status.exitstatus}): #{err}" unless status.success? || allow_failure
+    out
+  end
+
+  def ig_clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  def ig_unique(prefix) = "#{prefix}-#{Process.pid}-#{rand(1_000_000)}"
+
+  def ig_until(seconds = 30)
+    deadline = ig_clock + seconds
+    until (result = yield)
+      return result if ig_clock > deadline
+      sleep 0.05
+    end
+    result
+  end
+
+  def ig_topic(prefix, partitions)
+    name = ig_unique(prefix)
+    ig_cli("kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--create", "--topic", name,
+      "--partitions", partitions.to_s, "--replication-factor", "1")
+    name
+  end
+
+  # Produces `count` records with our Producer: "<index>" values, keys spread over the partitions.
+  def ig_produce(topic, count, from: 0)
+    Sync do
+      producer = IT::Producer.new(bootstrap_servers: IT_BOOTSTRAP, linger: 0.005)
+      handles = Array.new(count) {|i| producer.produce(topic, "v#{from + i}", key: "k#{from + i}")}
+      producer.flush
+      handles.each {|h| h.wait(timeout: 30)}
+      producer.close
+    end
+  end
+
+  # [{consumer_id:, instance:, client:, assignment: [[topic, partition], ...]}, ...] from the group tool.
+  def ig_members(group)
+    out = ig_cli("kafka-consumer-groups.sh", "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
+      "--members", "--verbose", allow_failure: true)
+    lines = out.lines(chomp: true).reject(&:empty?)
+    header = lines.shift&.split || []
+    lines.map do |line|
+      row = header.zip(line.split).to_h
+      assignment = row["CURRENT-ASSIGNMENT"].to_s.split(";").flat_map do |entry|
+        topic, parts = entry.split(":")
+        parts.to_s.split(",").map {|p| [topic, p.to_i]}
+      end
+      {consumer_id: row["CONSUMER-ID"], instance: row["GROUP-INSTANCE-ID"], client: row["CLIENT-ID"],
+       assignment: assignment}
+    end
+  end
+
+  # {[topic, partition] => {current:, end:, lag:}} from the group tool.
+  def ig_offsets(group)
+    out = ig_cli("kafka-consumer-groups.sh", "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
+      allow_failure: true)
+    lines = out.lines(chomp: true).reject(&:empty?)
+    header = lines.shift&.split || []
+    lines.to_h do |line|
+      row = header.zip(line.split).to_h
+      [[row["TOPIC"], row["PARTITION"].to_i], {current: row["CURRENT-OFFSET"].to_i, end: row["LOG-END-OFFSET"].to_i,
+        lag: row["LAG"].to_i}]
+    end
+  end
+
+  def ig_state(group)
+    out = ig_cli("kafka-consumer-groups.sh", "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
+      "--state", allow_failure: true)
+    lines = out.lines(chomp: true).reject(&:empty?)
+    header = lines.shift&.split(/\s{2,}/) || []
+    header.zip((lines.first || "").split(/\s{2,}/)).to_h
+  end
+
+  def ig_consumer(group, client, **options)
+    IT::Consumer.new(bootstrap_servers: IT_BOOTSTRAP, group_id: group, client_id: client, auto_offset_reset: :earliest,
+      **options)
+  end
+
+  # Polls in the background until `stop` is set; every record goes to `seen` ([topic, partition, offset] => times).
+  def ig_run_consumer(task, consumer, seen, stop)
+    task.async do
+      until stop.call
+        consumer.poll(timeout: 0.2).each do |r|
+          key = [r.topic, r.partition, r.offset]
+          seen[key] = seen.fetch(key, 0) + 1
+        end
+      end
+    rescue IT::ConsumerClosedError
+      nil
+    end
+  end
+
+  def ig_stable(consumers, partitions, seconds: 30)
+    ig_until(seconds) do
+      consumers.all? {|c| c.group_state == :stable} && consumers.map(&:generation).uniq.size == 1 &&
+        consumers.sum {|c| c.assignment.size} == partitions
+    end
+  end
+
+  describe "Consumer groups against a real broker (#{IT_BOOTSTRAP})" do
+    it "splits six partitions between three members: disjoint, complete, equal to the group tool's view, exactly once" do
+      topic = ig_topic("m6b-three", 6)
+      group = ig_unique("m6b-g3")
+      ig_produce(topic, 600)
+      Sync do |task|
+        consumers = %w[a b c].map {|n| ig_consumer(group, "m6b-#{n}", enable_auto_commit: false)}
+        seen = {}
+        consumers.each {|c| c.subscribe([topic])}
+        consumers.each {|c| ig_run_consumer(task, c, seen, -> {seen.size >= 600})}
+        expect(ig_until(60) {seen.size == 600}).to be == true
+        expect(ig_stable(consumers, 6)).to be == true
+        all = consumers.flat_map(&:assignment)
+        expect(all.sort).to be == Array.new(6) {|i| [topic, i]}
+        expect(consumers.map {|c| c.assignment.size}).to be == [2, 2, 2]
+        expect(consumers.count(&:group_leader?)).to be == 1
+        expect(seen.values.uniq).to be == [1]
+        consumers.each {|c| c.commit(sync: true)}
+        # the group tool agrees on who owns what
+        members = ig_members(group)
+        expect(members.size).to be == 3
+        consumers.each do |c|
+          theirs = members.find {|m| m[:consumer_id] == c.member_id}
+          expect(theirs).not.to be_nil
+          expect(theirs[:assignment].sort).to be == c.assignment.sort
+          expect(theirs[:client]).to be(:start_with?, "m6b-")
+        end
+        state = ig_state(group)
+        expect(state["STATE"]).to be == "Stable"
+        expect(state["ASSIGNMENT-STRATEGY"]).to be == "range"
+        offsets = ig_offsets(group)
+        expect(offsets.size).to be == 6
+        expect(offsets.values.map {|o| o[:lag]}).to be == [0] * 6
+        expect(offsets.values.sum {|o| o[:current]}).to be == 600
+        consumers.each(&:close)
+        expect(ig_until(10) {ig_members(group).empty?}).to be == true
+      end
+    end
+
+    it "rebalances when a fourth member joins and one leaves: complete and disjoint, nothing lost or repeated" do
+      topic = ig_topic("m6b-reb", 6)
+      group = ig_unique("m6b-greb")
+      ig_produce(topic, 300)
+      Sync do |task|
+        seen = {}
+        stop = false
+        consumers = %w[a b c].map {|n| ig_consumer(group, "m6b-#{n}", auto_commit_interval: 0.5)}
+        consumers.each {|c| c.subscribe([topic])}
+        consumers.each {|c| ig_run_consumer(task, c, seen, -> {stop})}
+        expect(ig_until(60) {seen.size == 300}).to be == true
+        expect(ig_stable(consumers, 6)).to be == true
+        generation = consumers.first.generation
+
+        fourth = ig_consumer(group, "m6b-d", auto_commit_interval: 0.5)
+        fourth.subscribe([topic])
+        ig_run_consumer(task, fourth, seen, -> {stop})
+        everyone = consumers + [fourth]
+        expect(ig_stable(everyone, 6)).to be == true
+        expect(everyone.first.generation).to be > generation
+        expect(everyone.flat_map(&:assignment).sort).to be == Array.new(6) {|i| [topic, i]}
+        expect(everyone.map {|c| c.assignment.size}.sort).to be == [1, 1, 2, 2]
+        ig_produce(topic, 300, from: 300)
+
+        leaving = consumers.last
+        leaving.close
+        remaining = everyone - [leaving]
+        expect(ig_stable(remaining, 6)).to be == true
+        expect(remaining.flat_map(&:assignment).sort).to be == Array.new(6) {|i| [topic, i]}
+        ig_produce(topic, 300, from: 600)
+
+        expect(ig_until(60) {seen.size == 900}).to be == true
+        stop = true
+        # commit-on-revoke happens before the rejoin, so a rebalance without failures repeats nothing
+        expect(seen.values.uniq).to be == [1]
+        expect(seen.keys.group_by {|t, p, _| [t, p]}.transform_values(&:size).values.sum).to be == 900
+        remaining.each(&:close)
+      end
+    end
+
+    it "shares a group with the Java console consumer in both directions (Java leader, then our leader)" do
+      [:java_first, :ours_first].each do |order|
+        topic = ig_topic("m6b-java", 6)
+        group = ig_unique("m6b-gj")
+        java_out = Tempfile.new("java-console")
+        java = nil
+        start_java = lambda do
+          java = Process.spawn("docker", "exec", IG_CONTAINER, "#{IG_CLI}/kafka-console-consumer.sh",
+            "--bootstrap-server", "localhost:9092", "--topic", topic, "--group", group, "--timeout-ms", "25000",
+            "--property", "print.partition=true", "--property", "print.offset=true",
+            out: java_out.path, err: File::NULL)
+        end
+        Sync do |task|
+          ours = ig_consumer(group, "m6b-ours", auto_offset_reset: :earliest)
+          seen = {}
+          if order == :java_first
+            start_java.call
+            expect(ig_until(30) {ig_members(group).size == 1}).to be == true
+            ours.subscribe([topic])
+          else
+            ours.subscribe([topic])
+            ig_run_consumer(task, ours, seen, -> {false}) # keeps polling; closed below
+            expect(ig_until(30) {ours.group_state == :stable}).to be == true
+            start_java.call
+          end
+          ig_run_consumer(task, ours, seen, -> {false}) if order == :java_first
+          expect(ig_until(40) {ours.group_state == :stable && ig_members(group).size == 2 && ours.assignment.size.between?(1, 5)}).to be == true
+          members = ig_members(group)
+          expect(members.flat_map {|m| m[:assignment]}.sort).to be == Array.new(6) {|i| [topic, i]}
+          expect(members.flat_map {|m| m[:assignment]}.uniq.size).to be == 6
+          mine = members.find {|m| m[:consumer_id] == ours.member_id}
+          expect(mine[:assignment].sort).to be == ours.assignment.sort
+          theirs = members.find {|m| m[:consumer_id] != ours.member_id}
+          expect(theirs[:client]).to be(:start_with?, "console-consumer")
+          # range assignor over the two member ids, computed with our implementation of Kafka's algorithm
+          expected = IT::Consumer::Assignors::Range.new.assign(
+            members.map {|m| IT::Consumer::Assignors::Member.new(member_id: m[:consumer_id], topics: [topic])},
+            {topic => 6}
+          )
+          members.each {|m| expect(m[:assignment].sort).to be == expected.fetch(m[:consumer_id]).sort}
+          expect(ig_state(group)["ASSIGNMENT-STRATEGY"]).to be == "range"
+          # both keep working: records produced now reach one of them each, exactly once
+          ig_produce(topic, 60)
+          expect(ig_until(30) {seen.size + java_out.read.lines.grep(/Partition:/).size >= 60}).to be == true
+          java_out.rewind
+          java_rows = java_out.read.lines.grep(/Partition:/).map {|l| l.split("\t").first(2).join(":")}
+          expect(java_rows.size + seen.size).to be == 60
+          expect(java_rows.uniq.size).to be == java_rows.size
+          ours.close
+        ensure
+          Process.kill("TERM", java) if java
+          Process.wait(java) if java
+          java_out.close!
+        end
+      end
+    end
+
+    it "commits what the group tool shows, resumes from it, and committed() agrees" do
+      topic = ig_topic("m6b-commit", 3)
+      group = ig_unique("m6b-gc")
+      ig_produce(topic, 90)
+      Sync do
+        consumer = ig_consumer(group, "m6b-c1", enable_auto_commit: false)
+        consumer.subscribe([topic])
+        records = []
+        deadline = ig_clock + 30
+        records.concat(consumer.poll(timeout: 1.0, max_records: 20)) while records.size < 40 && ig_clock < deadline
+        positions = consumer.positions
+        stored = consumer.commit
+        expect(stored).to be == positions.select {|tp, offset| offset.positive?}
+        offsets = ig_offsets(group)
+        positions.each {|tp, offset| expect(offsets.dig(tp, :current)).to be == offset}
+        expect(consumer.committed(Array.new(3) {|i| [topic, i]})).to be == positions.to_h {|tp, o| [tp, o]}.transform_values {|o| o.zero? ? nil : o}.then {|h| Array.new(3) {|i| [[topic, i], h[[topic, i]]]}.to_h}
+        # an explicit (older) offset is stored as given: "next offset to read"
+        first_tp = positions.keys.first
+        consumer.commit({first_tp => 1})
+        expect(ig_offsets(group).dig(first_tp, :current)).to be == 1
+        consumer.commit({first_tp => positions.fetch(first_tp)})
+        consumer.close
+
+        again = ig_consumer(group, "m6b-c2", enable_auto_commit: false)
+        again.subscribe([topic])
+        resumed = []
+        deadline = ig_clock + 30
+        resumed.concat(again.poll(timeout: 1.0)) while resumed.size < 90 - positions.values.sum && ig_clock < deadline
+        expect(resumed.size).to be == 90 - positions.values.sum
+        resumed.group_by(&:partition).each {|p, rs| expect(rs.first.offset).to be == positions.fetch([topic, p], 0)}
+        again.close
+      end
+    end
+
+    it "commits and reads offsets with manual assignment and a group id" do
+      topic = ig_topic("m6b-manual", 1)
+      group = ig_unique("m6b-gm")
+      ig_produce(topic, 10)
+      Sync do
+        consumer = ig_consumer(group, "m6b-m", enable_auto_commit: false)
+        consumer.assign([[topic, 0]])
+        records = []
+        records.concat(consumer.poll(timeout: 1.0)) while records.size < 10
+        expect(consumer.generation).to be == -1
+        expect(consumer.commit).to be == {[topic, 0] => 10}
+        expect(consumer.committed([[topic, 0]])).to be == {[topic, 0] => 10}
+        expect(ig_offsets(group).dig([topic, 0], :current)).to be == 10
+        consumer.close
+      end
+    end
+
+    it "keeps generation and assignment when a static member restarts within the session timeout" do
+      topic = ig_topic("m6b-static", 6)
+      group = ig_unique("m6b-gs")
+      Sync do |task|
+        options = {session_timeout: 30, heartbeat_interval: 1}
+        members = %w[one two three].map {|n| ig_consumer(group, "m6b-#{n}", group_instance_id: "#{group}-#{n}", **options)}
+        members.each {|c| c.subscribe([topic])}
+        pollers = members.map {|c| task.async {loop {c.poll(timeout: 0.2)}}}
+        expect(ig_stable(members, 6)).to be == true
+        generation = members.first.generation
+        follower = members.find {|c| !c.group_leader?}
+        index = members.index(follower)
+        before = follower.assignment.sort
+        before_id = follower.member_id
+        pollers[index].stop
+        follower.close # static: no LeaveGroup
+        tool_before = ig_members(group).find {|m| m[:instance] == "#{group}-#{%w[one two three][index]}"}
+        expect(tool_before).not.to be_nil # still a member according to the broker
+        restarted = ig_consumer(group, "m6b-restarted", group_instance_id: "#{group}-#{%w[one two three][index]}", **options)
+        restarted.subscribe([topic])
+        poller = task.async {loop {restarted.poll(timeout: 0.2)}}
+        expect(ig_until(30) {restarted.group_state == :stable && !restarted.assignment.empty?}).to be == true
+        expect(restarted.generation).to be == generation
+        expect(restarted.assignment.sort).to be == before
+        expect(restarted.member_id).not.to be == before_id
+        others = members - [follower]
+        sleep 1
+        expect(others.map(&:generation).uniq).to be == [generation]
+        expect(others.all? {|c| c.group_state == :stable}).to be == true
+        tool_after = ig_members(group).find {|m| m[:instance] == "#{group}-#{%w[one two three][index]}"}
+        expect(tool_after[:assignment].sort).to be == before
+        poller.stop
+        pollers.each(&:stop)
+        (others + [restarted]).each(&:close)
+      end
+    end
+
+    it "keeps the session alive while the handler sleeps for much longer than the session timeout" do
+      topic = ig_topic("m6b-slow", 1)
+      group = ig_unique("m6b-gh")
+      ig_produce(topic, 5)
+      Sync do
+        consumer = ig_consumer(group, "m6b-slow", session_timeout: 6, heartbeat_interval: 1, max_poll_interval: nil)
+        consumer.subscribe([topic])
+        records = []
+        records.concat(consumer.poll(timeout: 1.0)) while records.empty?
+        generation = consumer.generation
+        member_id = consumer.member_id
+        assignment = consumer.assignment
+        sleep 15 # the handler; no poll for 2.5 session timeouts
+        expect(consumer.generation).to be == generation
+        expect(consumer.member_id).to be == member_id
+        expect(consumer.group_state).to be == :stable
+        expect(consumer.assignment).to be == assignment
+        members = ig_members(group)
+        expect(members.map {|m| m[:consumer_id]}).to be == [member_id]
+        expect(ig_state(group)["STATE"]).to be == "Stable"
+        consumer.close
+      end
+    end
+
+    it "hands a dead member's partitions to the others after the session timeout" do
+      topic = ig_topic("m6b-dead", 4)
+      group = ig_unique("m6b-gd")
+      Sync do |task|
+        survivor = ig_consumer(group, "m6b-survivor", session_timeout: 4, heartbeat_interval: 1)
+        survivor.subscribe([topic])
+        survivor_poller = task.async {loop {survivor.poll(timeout: 0.2)}}
+        doomed = nil
+        victim = task.async do
+          doomed = ig_consumer(group, "m6b-doomed", session_timeout: 4, heartbeat_interval: 1)
+          doomed.subscribe([topic])
+          loop {doomed.poll(timeout: 0.2)}
+        end
+        expect(ig_until(30) {survivor.group_state == :stable && survivor.assignment.size == 2 && doomed&.assignment&.size == 2}).to be == true
+        victim.stop # no LeaveGroup, no heartbeat
+        died_at = ig_clock
+        expect(ig_until(30) {survivor.group_state == :stable && survivor.assignment.size == 4}).to be == true
+        recovery = ig_clock - died_at
+        puts "abrupt death recovered in #{recovery.round(2)}s (session_timeout 4s)"
+        expect(recovery).to be < 4 + 6
+        expect(recovery).to be > 1
+        expect(ig_members(group).size).to be == 1
+        survivor_poller.stop
+        survivor.close
+      end
+    end
+
+    if ENV["KAFKA_RESTART_TEST"] == "1"
+      it "recovers when the broker restarts in the middle of a run: nothing lost" do
+        topic = ig_topic("m6b-restart", 3)
+        group = ig_unique("m6b-gr")
+        ig_produce(topic, 300)
+        Sync do |task|
+          seen = {}
+          consumer = ig_consumer(group, "m6b-r", auto_commit_interval: 0.5, retry_backoff_max: 1)
+          consumer.subscribe([topic])
+          ig_run_consumer(task, consumer, seen, -> {false})
+          expect(ig_until(30) {seen.size >= 100}).to be == true
+          system("docker", "restart", "-t", "5", IG_CONTAINER, out: File::NULL)
+          expect(ig_until(120) {seen.size == 300}).to be == true
+          expect(seen.keys.size).to be == 300
+          duplicates = seen.values.sum - 300
+          puts "broker restart: generation #{consumer.generation}, duplicates #{duplicates}"
+          expect(duplicates).to be <= 300
+          consumer.close
+        end
+      end
+    end
+  end
+end
