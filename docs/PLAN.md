@@ -88,7 +88,7 @@ Each runs in its own worktree under `.worktrees/`. Nothing is pushed without app
 3. RecordBatch v2 and CRC-32C, compared against `kafka-dump-log` output.
 4. Connection, ApiVersions and Metadata: first contact with a real broker. **Done** (see notes below).
 5. Producer MVP, then idempotence. **Done** (see notes below).
-6. Consumer MVP (manual assignment), then groups (classic eager protocol), then `commit:` and `ordering:`.
+6. Consumer MVP (manual assignment, **6a done**, see notes below), then groups (classic eager protocol, 6b), then `commit:` and `ordering:` plus the runner integration (6c).
 7. Runner integration and `examples/consume.rb`, tested with `--forked` and `--threaded`.
 8. Compression, TLS and SASL.
 9. KIP-848 (new group protocol), then cooperative-sticky rebalancing if needed.
@@ -133,6 +133,40 @@ Milestones 2 and 3 are independent and can run in parallel.
 - Not done: transactions, SASL/TLS, using `current_leader`/`node_endpoints` from Produce responses (v10+) to skip a
   metadata round trip, batch splitting after a broker MESSAGE_TOO_LARGE (records fail instead), sticky partitioner
   load statistics (Java's adaptive partitioning).
+
+### Milestone 6a notes (consumer core)
+
+- Layout: `Consumer` (facade: validation, public API) / `Fetcher` (manager fiber: routing from cached metadata,
+  coalesced single-flight refreshes, offset resets, "topic missing" reporting; `poll`) / `BrokerFetcher` (one fiber per
+  leader, `:fetch` connection, one request outstanding) / `Positions` + `PartitionState` (state per partition, no I/O)
+  / `PartitionBuffer` (decoded records as chunks; a chunk also carries the offset after the batches it covered) /
+  `FetchParser` (pure: offsets below the fetch offset, control batches, compaction gaps, aborted transactions, partial
+  batches) / `Offsets` (ListOffsets v7: single request for resets, leader-routed retrying lookups for the helpers).
+- Each partition has a `token`; seek, pause, resume, revoke, leader change bump it and every answer carries the token
+  it was requested under, so late responses are dropped. `position` (delivered) and `fetch_offset` (requested) are kept
+  apart; they meet again when the buffer is empty.
+- Deferred actions: OFFSET_OUT_OF_RANGE and a decode error found after good batches in the same response are applied
+  only once the records buffered before them were handed out.
+- Decoding does not use `RecordBatch.decode_all`: it is all-or-nothing and does not tell how big an incomplete first
+  batch is. `FetchParser` walks the batches itself (`RecordBatch.decode` per complete batch), so good batches before a
+  bad one are still delivered and a too-small `max_partition_fetch_bytes` grows (doubling, then the batch's real size)
+  up to `max(fetch_max_bytes, max_partition_fetch_bytes)`.
+- Fetch v12 only is exercised on the wire by the unit tests and Kafka 4.0.0; the code uses no field that is missing
+  from v4-v11. Not done (see 6b/6c and later): fetch sessions (`session_id` 0 always), `last_fetched_epoch` /
+  truncation detection (KIP-320, always -1), follower fetching (`rack_id`, `preferred_read_replica`), fetch v13+
+  (topic ids), interrupting a long poll when the assignment changes (a new partition on a broker waits for that
+  broker's current Fetch, at most `fetch_max_wait`), consumer-level compression registry (uses
+  `Compression.default`), lag metrics.
+- Hooks for 6b/6c: `Fetcher#assign(tps, offsets)`, `Fetcher#revoke(tps)` (drops buffers, stops fetching, late
+  answers ignored), `Fetcher#snapshot` / `Consumer#positions` (`{tp => next offset}`, i.e. what a commit stores),
+  `PartitionState#seek`. 6b still needs: FindCoordinator, JoinGroup/SyncGroup/Heartbeat (own fiber), OffsetCommit/
+  OffsetFetch, rebalance callbacks calling assign/revoke (with a commit on revoke), static membership, a
+  `Consumer#subscribe`. 6c still needs: `commit:` modes (offset watermark tracking on top of `snapshot`), the
+  `ordering:` dispatch (per-partition workers fed from `Positions#take`-like per-partition access, which needs a
+  per-partition `take`), and the async-runner integration.
+- Verified live against Kafka 4.0.0 (`test/integration/consumer.rb`): see the notes in the commit history/README; a real
+  aborted transaction was produced by killing `kafka-producer-perf-test.sh` mid-transaction with a 3 s transaction
+  timeout so the coordinator wrote the ABORT marker.
 
 ## 7. Unverified
 
