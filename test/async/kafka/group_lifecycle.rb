@@ -693,10 +693,11 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
         begin
           [a, b].each {|c| c.subscribe(["t"])}
           expect(ct_until {[a, b].each {|c| c.poll(timeout: 0.01)}; [a, b].all? {|c| c.group_state == :stable}}).to be == true
-          keys = -> {cluster.instance_variable_get(:@pool).instance_variable_get(:@connections).keys}
-          expect(keys.call.count {|key| key.size == 3}).to be == 2 # one private group connection per consumer
+          # (the offset lookups of a consumer have a private connection too: only the group ones are meant here)
+          keys = -> {cluster.instance_variable_get(:@pool).instance_variable_get(:@connections).keys.select {|key| key.size == 3 && key[1] == :group}}
+          expect(keys.call.size).to be == 2 # one private group connection per consumer
           a.close
-          owners = keys.call.filter_map {|key| key[2] if key.size == 3}
+          owners = keys.call.map {|key| key[2]}
           expect(owners).to be == [b.coordinator]
           expect(ct_until(0.3) {b.poll(timeout: 0.01); b.group_state != :stable}).to be == false
         ensure
@@ -983,6 +984,77 @@ describe "Async::Kafka::Consumer groups: cancelled close" do
         beats = broker.requests_for(12).size
         sleep 0.25 # five heartbeat intervals
         expect(broker.requests_for(12).size).to be == beats
+      ensure
+        consumer.close
+        cluster.close
+      end
+    end
+  end
+end
+
+describe "Async::Kafka::Consumer groups: offset lookups on an injected cluster" do
+  def metadata_request = CK::Protocol::Messages::MetadataRequest.new(topics: nil, allow_auto_topic_creation: false)
+
+  # Runs `blocked` (a block called with the consumer) in a fiber while the broker holds ListOffsets back, pipelines
+  # an unrelated request on the cluster's shared connection, then calls `cancel` and returns the unrelated outcome.
+  def spare_shared_connection(blocked, cancel)
+    outcome = nil
+    gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events, task|
+      cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 3)
+      consumer = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "a", close_timeout: 1, api_timeout: 5))
+      begin
+        cluster.metadata # the shared :normal connection is open
+        broker.on(2) {|request| FakeBroker::Delay.new(seconds: 0.5, response: broker.default_response(request, hook: false))}
+        started = blocked.call(consumer, task)
+        expect(ct_until(3) {started.call}).to be == true
+        expect(ct_until(3) {broker.requests_for(2).size >= 1}).to be == true # parked in the lookup
+        unrelated = task.async do
+          cluster.request(broker.node_id, metadata_request)
+        rescue StandardError => e
+          e
+        end
+        sleep 0.02 # the unrelated request is pipelined behind the ListOffsets on the same connection
+        cancel.call(consumer)
+        outcome = unrelated.wait
+      ensure
+        consumer.close
+        cluster.close
+      end
+    end
+    outcome
+  end
+
+  it "does not fail unrelated requests when close cancels a rebalance callback blocked in position()" do
+    entered = false
+    blocked = ->(consumer, _task) do
+      consumer.subscribe(["t"], on_assigned: ->(_parts) {entered = true; consumer.position("t", 0)})
+      -> {entered}
+    end
+    outcome = spare_shared_connection(blocked, ->(consumer) {consumer.close})
+    expect(outcome).not.to be_a(StandardError)
+  end
+
+  it "does not fail unrelated requests when a caller of beginning_offsets is cancelled" do
+    caller = nil
+    blocked = ->(consumer, task) do
+      caller = task.async {consumer.beginning_offsets([["t", 0]])}
+      -> {true}
+    end
+    outcome = spare_shared_connection(blocked, ->(_consumer) {caller.stop})
+    expect(outcome).not.to be_a(StandardError)
+  end
+
+  it "closes its private offsets connection with the consumer" do
+    gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events, _task|
+      cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 1)
+      consumer = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "a"))
+      begin
+        consumer.assign([["t", 0]])
+        consumer.position("t", 0) # a ListOffsets lookup
+        keys = -> {cluster.instance_variable_get(:@pool).instance_variable_get(:@connections).keys.select {|key| key.size == 3}}
+        expect(keys.call.size).to be == 1
+        consumer.close
+        expect(keys.call).to be(:empty?)
       ensure
         consumer.close
         cluster.close

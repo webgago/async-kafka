@@ -221,6 +221,7 @@ module Async
           @root.stop
           # Nothing can drain the buffers any more; do not keep the payloads alive with the closed consumer.
           @positions.states.each {|state| state.buffer.clear}
+          @offsets.close
           @events.notify
         end
 

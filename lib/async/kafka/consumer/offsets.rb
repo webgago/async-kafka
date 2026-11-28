@@ -34,14 +34,20 @@ module Async
           @random = random
         end
 
+        # Closes the connections of this object (see `request`), failing whatever is still in flight on them.
+        def close = @cluster.close_owner_connections(self)
+
         # One ListOffsets request to `node_id`. `targets` is {[topic, partition] => [timestamp, leader_epoch]}.
         # Returns {[topic, partition] => Result}. Raises ConnectionError and friends. `budget` (seconds) caps the
         # whole call: connection checkout (dial, handshake) and the request, transport overhead included (see
-        # Connection#request).
+        # Connection#request). The connection is private to this consumer: a caller that is cancelled while it
+        # waits for the answer (position() inside a rebalance callback that close interrupts, a stopped
+        # beginning_offsets call) closes the connection it is using, which must not fail the unrelated requests
+        # that other clients pipelined on a shared one when the cluster was injected.
         def request(node_id, targets, budget: nil)
           limit = budget && @clock.call + budget
           connection = Deadline.within(budget, "ListOffsets to node #{node_id} exceeded its #{budget}s budget connecting") do
-            @cluster.connection(node_id, purpose: :normal)
+            @cluster.connection(node_id, purpose: :normal, owner: self)
           end
           topics = targets.group_by {|(topic, _), _| topic}.map do |name, entries|
             partitions = entries.map do |(_, partition), (timestamp, epoch)|
