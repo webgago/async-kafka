@@ -64,7 +64,7 @@ describe "Async::Kafka TLS" do
   end
 
   describe "a failure on an established TLS connection" do
-    it "turns an SSLError from the socket write into a retriable-by-the-caller ConnectionError and closes the connection" do
+    it "turns an SSLError from the socket write into a ConnectionError and closes the connection" do
       tls_broker do |broker|
         conn = sec_connection(broker, security: sec_tls).connect
         conn.instance_variable_get(:@io).define_singleton_method(:write) {|*| raise OpenSSL::SSL::SSLError, "SSL_write"}

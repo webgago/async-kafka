@@ -119,8 +119,8 @@ With async-runner: `kafka_defaults bootstrap_servers: "...", security_protocol: 
 protocol; `ssl: {}` means the system trust store, no client certificate) takes `ca_file`, `ca_path`, `cert_file` +
 `key_file` (+ `key_password`, a String or callable), `verify` (default true; only `true` or `false` are accepted, `nil` or anything else raises `ConfigError` instead of turning verification off), `hostname_verification` (default true),
 `min_version` (`:TLS1_2` default, or `:TLS1_3`), `ciphers`, and `ssl_context` (a ready `OpenSSL::SSL::SSLContext`
-replaces all the others except `hostname_verification`; it stays your object, is not copied or frozen, and its live
-`verify_mode` decides whether the broker is verified). `sasl:` (required with a SASL protocol) takes `mechanism`,
+replaces all the others except `hostname_verification`, which also applies to it when it has `verify_hostname` set; it stays your
+object, is not copied, frozen or changed, and its live `verify_mode` decides whether the broker is verified). `sasl:` (required with a SASL protocol) takes `mechanism`,
 `username`/`password`/`authzid` (PLAIN, SCRAM; OAUTHBEARER rejects all three), `token`/`extensions` (OAUTHBEARER; the extensions of a returned `Token`
 are validated like these, and the configuration keeps frozen copies), and `scram_min_iterations` (default 4096) and
 `scram_max_iterations` (default 1_000_000, at most 2**31-1): a SCRAM server that asks for a count outside the range
