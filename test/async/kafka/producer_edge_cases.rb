@@ -257,3 +257,69 @@ describe "Async::Kafka::Producer close called from a batch_sealed hook" do
     end
   end
 end
+
+describe "Async::Kafka::Producer background metadata refresh" do
+  it "keeps refreshing after an attempt that fails before its first suspension" do
+    pt_run(topics: {"t" => 1}, idempotent: false) do |producer|
+      producer.produce_sync("t", "warm", timeout: 3)
+      cluster = producer.instance_variable_get(:@cluster)
+      calls = 0
+      # Raises at once: the child task ends (and runs its ensure) before Task#async returns to start_refresh.
+      cluster.define_singleton_method(:refresh_metadata!) do |**|
+        calls += 1
+        raise PK::ConnectionError, "immediate failure"
+      end
+      producer.request_refresh(["t"])
+      expect(pt_until {calls >= 1}).to be == true
+      producer.request_refresh(["t"])
+      expect(pt_until {calls >= 2}).to be == true # a finished task must not suppress the next refresh
+    end
+  end
+end
+
+describe "Async::Kafka::Producer InitProducerId retries" do
+  it "stops asking once the delivery timeout has failed every buffered record, and recovers on the next produce" do
+    pt_run(topics: {"t" => 1}, delivery_timeout: 0.3, request_timeout: 0.1,
+      request_timeout_overhead: 0.1) do |producer, broker|
+      healthy = false
+      broker.on(22) do
+        healthy ? PK::Protocol::Messages::InitProducerIdResponse.new(producer_id: 77, producer_epoch: 3) :
+          PK::Protocol::Messages::InitProducerIdResponse.new(error_code: 14)
+      end
+      expect(pt_outcome {producer.produce("t", "doomed").wait(timeout: 3)}).to be_a(PK::DeliveryTimeoutError)
+      sleep 0.1 # let an already running request finish
+      settled = broker.requests_for(22).size
+      expect(settled).to be > 0
+      sleep 0.3 # retry_backoff_max is 0.05: an idle producer that kept retrying would add several requests
+      expect(broker.requests_for(22).size).to be == settled
+      healthy = true
+      expect(producer.produce_sync("t", "again", timeout: 3).offset).to be == 0
+    end
+  end
+end
+
+describe "Async::Kafka::Producer close called from a linger-triggered batch_sealed hook" do
+  it "delivers a batch the request-size limit left queued for the same broker" do
+    producer_ref = nil
+    calls = 0
+    partitioner = Object.new
+    partitioner.define_singleton_method(:call) {|partition: nil, **| partition || 0}
+    partitioner.define_singleton_method(:batch_sealed) do |_topic, _partition|
+      calls += 1
+      producer_ref.close(timeout: 1.5) if calls == 1
+    end
+    # Both batches expire together, but only one fits into a request: the other waits for the next drain.
+    pt_run(topics: {"t" => 2}, idempotent: false, partitioner: partitioner, max_request_bytes: 250, linger: 0.05,
+      delivery_timeout: 6, request_timeout: 1) do |producer, _broker|
+      producer_ref = producer
+      handles = [producer.produce("t", "a" * 200, partition: 0), producer.produce("t", "b" * 200, partition: 1)]
+      started = pt_now
+      outcomes = handles.map {|handle| pt_outcome {handle.wait(timeout: 4)}}
+      expect(outcomes.map(&:class)).to be == [PK::DeliveryReport, PK::DeliveryReport]
+      expect(pt_now - started).to be < 1 # a close stuck behind the blocked sender only gives up after its timeout
+      expect(pt_until {producer.closed?}).to be == true # the hook's close finishes its shutdown from the notifier fiber
+      sleep 0.05
+      expect(producer.instance_variable_get(:@callback_task).alive?).not.to be_truthy # the whole shutdown ran
+    end
+  end
+end

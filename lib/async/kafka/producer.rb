@@ -303,7 +303,7 @@ module Async
         ensure
           # Also when this fiber is cancelled (task stop, an outer timeout) while flushing: other closers wait
           # for the shutdown, so it must always happen once `@closing` is set.
-          shutdown(wait_callbacks: wait_callbacks)
+          run_shutdown(wait_callbacks: wait_callbacks)
         end
         self
       end
@@ -742,7 +742,7 @@ module Async
       def start_init_producer_id
         return unless @idempotence.needs_init? && @init_task.nil?
         return unless @accumulator.pending? && @accumulator.inflight_batches.zero?
-        @init_task = @root.async(annotation: "kafka init producer id") do
+        task = @root.async(annotation: "kafka init producer id") do
           init_producer_id
         rescue StandardError => e
           fatal!(e)
@@ -750,11 +750,15 @@ module Async
           @init_task = nil
           @wakeup.set
         end
+        @init_task = task if task.alive? # a child that finished eagerly has already cleared the slot
       end
 
       def init_producer_id
         attempt = 0
         loop do
+          # Every buffered record may have failed (delivery timeout) while this kept retrying: nobody needs an id
+          # then. Stop; the next produce starts initialization again (start_init_producer_id).
+          return unless @accumulator.pending?
           error = nil
           begin
             response = init_producer_id_request(attempt)
@@ -793,6 +797,26 @@ module Async
       end
 
       # ---- shutdown ----
+
+      # A closer that is one of the producer's own fibers (a batch_sealed hook runs on one) would cancel itself
+      # at `@root.stop` and leave the rest of the shutdown undone: a fiber outside the tree does it, and the
+      # closer just waits to be stopped (or to see it done).
+      def run_shutdown(wait_callbacks: true)
+        if (current = Async::Task.current?) && owned_task?(current)
+          @parent.async(annotation: "kafka producer shutdown") {shutdown(wait_callbacks: wait_callbacks)}
+          @close_signal.wait until @close_done
+        else
+          shutdown(wait_callbacks: wait_callbacks)
+        end
+      end
+
+      def owned_task?(task)
+        while task
+          return true if task.equal?(@root)
+          task = task.respond_to?(:parent) ? task.parent : nil
+        end
+        false
+      end
 
       # `wait_callbacks: false` (the owner is gone: nobody can be waiting for the callbacks) stops the callback
       # fiber instead of waiting for it, so a callback that never returns cannot keep the sockets open.
