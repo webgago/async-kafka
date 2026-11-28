@@ -121,6 +121,50 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
       end
     end
 
+    it "hands the processor to a handler with an optional second parameter, and only to those with two or more" do
+      handlers = {
+        lambda_optional: ->(m, processor = nil) {[m, processor]},
+        proc_optional: proc {|m, processor = nil| [m, processor]},
+        lambda_required: ->(m, processor) {[m, processor]},
+        proc_required: proc {|m, processor| [m, processor]},
+        lambda_rest: ->(m, processor, *rest) {[m, processor]},
+        method_object: method(:consume_handler_method)
+      }
+      handlers.each do |name, handler|
+        expect(Async::Kafka.send(:takes_processor?, handler)).to be == true
+      end
+      {
+        lambda_one: ->(m) {m},
+        proc_one: proc {|m| m},
+        proc_zero: proc {nil},
+        symbol: :upcase.to_proc,
+        lambda_rest_only: ->(*args) {args},
+        message_and_rest: ->(m, *rest) {m},
+        keyword: ->(m, processor: nil) {m}
+      }.each do |name, handler|
+        expect(Async::Kafka.send(:takes_processor?, handler)).to be == false
+      end
+    end
+
+    def consume_handler_method(message, processor = nil) = [message, processor]
+
+    it "calls a handler with an optional second parameter with the Processor" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events|
+        pt_fill(broker, {0 => 1})
+        got = []
+        handler = proc {|m, processor = nil| got << processor; processor&.stop}
+        task = Async::Task.current.async do
+          Async::Kafka.consume(["t"], bootstrap_servers: broker.address, **gt_options(client_id: "c"), &handler)
+        rescue StandardError => e
+          e
+        end
+        expect(ct_until(5) {got.size == 1}).to be == true
+        expect(got.first).to be_a(Async::Kafka::Processor)
+        task.stop # (only needed when the handler did not get a Processor to stop)
+        task.wait
+      end
+    end
+
     it "raises the handler's error after the graceful drain" do
       gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
         pt_fill(broker, {0 => 5})
