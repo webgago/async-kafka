@@ -73,6 +73,7 @@ class FakeLog
   # Retention: forget everything below `offset`.
   def delete_before(offset)
     @entries.reject! {|e| e.last_offset < offset}
+    @times.reject! {|record_offset, _| record_offset < offset}
     @start_offset = offset
   end
 

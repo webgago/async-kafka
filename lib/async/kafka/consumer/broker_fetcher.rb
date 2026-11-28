@@ -22,6 +22,7 @@ module Async
           @node_id = node_id
           @wakeup = Wakeup.new
           @rotation = 0
+          @throttled_until = nil
         end
 
         def start(parent)
@@ -36,6 +37,7 @@ module Async
 
         def run
           until @fetcher.closed?
+            wait_out_throttle
             now = @fetcher.clock
             states = @fetcher.fetchable(@node_id, now, @rotation)
             if states.empty?
@@ -63,7 +65,19 @@ module Async
             @fetcher.fetch_failed(entries, e, sent_at)
             return
           end
+          throttle = response.throttle_time_ms
+          @throttled_until = @fetcher.clock + throttle / 1000.0 if throttle.positive?
           @fetcher.fetch_completed(@node_id, entries, response, sent_at)
+        end
+
+        # The broker asked this client to back off: no further Fetch to it until the throttle time has passed
+        # (like the Java client, which treats a throttled node as not ready). Only this broker's fiber sleeps, and
+        # stopping the task (close) interrupts the sleep.
+        def wait_out_throttle
+          return unless @throttled_until
+          remaining = @throttled_until - @fetcher.clock
+          @throttled_until = nil
+          Async::Task.current.sleep(remaining) if remaining.positive?
         end
 
         # No fetch sessions (session_id 0 / epoch -1): every request lists its partitions in full.

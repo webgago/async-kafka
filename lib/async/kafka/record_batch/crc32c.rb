@@ -6,7 +6,7 @@ module Async
     #
     # `checksum` supports incremental use: feed the previous result back in as `crc`.
     #
-    #   CRC32C.checksum("1234") == CRC32C.checksum("56789", CRC32C.checksum("1234")) # => CRC32C.checksum("123456789")
+    #   CRC32C.checksum("56789", CRC32C.checksum("1234")) == CRC32C.checksum("123456789") # => true
     #
     # The default implementation is table-driven "slice-by-8" in pure Ruby. To use a native implementation
     # later, assign a callable taking (string, crc) to `CRC32C.implementation=`; it is never required here.
