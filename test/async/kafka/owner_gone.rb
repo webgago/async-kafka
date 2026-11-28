@@ -85,4 +85,30 @@ describe "Clients whose creating task is stopped without close" do
       expect(ct_until {kafka_tasks(root).empty?}).to be == true
     end
   end
+
+  it "closes the sockets of a producer whose owner stopped while a delivery callback is blocked" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker, root|
+      in_callback = false
+      owner = root.async do
+        producer = CK::Producer.new(bootstrap_servers: broker.address, owner_check_interval: 0.05, linger: 0.01,
+          idempotent: false, acks: 1, request_timeout_overhead: 2)
+        producer.produce("t", "x") do |_handle|
+          in_callback = true
+          sleep # waits for something that will never happen, like a stopped owner
+        end
+        sleep
+      end
+      expect(ct_until {in_callback}).to be == true
+      owner.stop
+      expect(ct_until(3) {broker.open_connections.zero? && kafka_tasks(root).empty?}).to be == true
+    end
+  end
+
+  it "starts no fibers when Producer.new fails because of an invalid owner_check_interval" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker, root|
+      outcome = ct_outcome {CK::Producer.new(bootstrap_servers: broker.address, owner_check_interval: 0)}
+      expect(outcome).to be_a(ArgumentError)
+      expect(kafka_tasks(root).map(&:annotation)).to be == []
+    end
+  end
 end

@@ -370,4 +370,70 @@ describe "Async::Kafka::Consumer groups: offsets" do
       end
     end
   end
+
+  describe "async commits and api_timeout" do
+    def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    it "settles the handle of an asynchronous commit that is retrying when the consumer is closed" do
+      gt_run do |broker, coordinator, _events, _task|
+        cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 1)
+        consumer = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "c1", api_timeout: 5, close_timeout: 0.3))
+        begin
+          consumer.assign([["t", 0]])
+          coordinator.fail(8, 15, times: 10_000) # COORDINATOR_NOT_AVAILABLE: retried with backoff
+          handle = consumer.commit({["t", 0] => 1}, sync: false)
+          expect(ct_until {coordinator.request_count(8) >= 1}).to be == true
+          consumer.close
+          expect(handle.done?).to be == true
+          expect(handle.error).to be_a(CK::ConsumerClosedError)
+        ensure
+          cluster.close
+        end
+      end
+    end
+
+    it "does not write offsets after the consumer was closed (asynchronous commit in retry backoff, external cluster)" do
+      gt_run do |broker, coordinator, _events, _task|
+        cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 1)
+        consumer = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "c1", api_timeout: 5, close_timeout: 0.3, retry_backoff: 0.02,
+          retry_backoff_max: 0.05))
+        begin
+          consumer.assign([["t", 0]])
+          coordinator.fail(8, 15, times: 10_000)
+          consumer.commit({["t", 0] => 1}, sync: false)
+          expect(ct_until {coordinator.request_count(8) >= 1}).to be == true
+          consumer.close
+          coordinator.clear_faults
+          expect(ct_until(0.6) {coordinator.group("g").offsets[["t", 0]] == 1}).to be == false
+        ensure
+          cluster.close
+        end
+      end
+    end
+
+    it "bounds commit by api_timeout when the coordinator never answers OffsetCommit" do
+      gt_run do |broker, coordinator, _events, _task|
+        consumer = gt_consumer(broker, "c1", api_timeout: 0.1, request_timeout: 0.5, request_timeout_overhead: 0.5)
+        consumer.assign([["t", 0]])
+        coordinator.delay(8, 5.0, times: 1)
+        started = now
+        error = ct_outcome {consumer.commit({["t", 0] => 1})}
+        expect(error).to be_a(CK::RequestTimeoutError)
+        expect(now - started).to be < 0.6
+        consumer.close
+      end
+    end
+
+    it "bounds committed by api_timeout when the coordinator never answers OffsetFetch" do
+      gt_run do |broker, coordinator, _events, _task|
+        consumer = gt_consumer(broker, "c1", api_timeout: 0.1, request_timeout: 0.5, request_timeout_overhead: 0.5)
+        coordinator.delay(9, 5.0, times: 1)
+        started = now
+        error = ct_outcome {consumer.committed([["t", 0]])}
+        expect(error).to be_a(CK::RequestTimeoutError)
+        expect(now - started).to be < 0.6
+        consumer.close
+      end
+    end
+  end
 end

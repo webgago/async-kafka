@@ -40,6 +40,7 @@ module Async
           SYNC = Protocol::Messages::SyncGroupRequest
           LEAVE = Protocol::Messages::LeaveGroupRequest
           PROTOCOL_TYPE = "consumer"
+          STATIC_MEMBERSHIP_JOIN_VERSION = 5
           COMMIT_STATES = %i[stable rebalancing].freeze
 
           # Unwinds the member fiber when `close` ran inside one of its callbacks.
@@ -341,6 +342,7 @@ module Async
               Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
               return
             end
+            report_topic_errors(topics)
             return if partition_counts(topics) == @snapshot
             Console.info(self, "group #{@group.group_id.inspect}: partition counts of #{topics.join(", ")} changed; rejoining")
             request_rejoin(:metadata)
@@ -455,6 +457,11 @@ module Async
             @snapshot = nil
             @coordinator.ensure!
             check_closing!
+            if @group.static? && @coordinator.version_for(JOIN) < STATIC_MEMBERSHIP_JOIN_VERSION
+              raise UnsupportedVersionError, "group #{@group.group_id.inspect}: static membership (group_instance_id) " \
+                "needs JoinGroup v#{STATIC_MEMBERSHIP_JOIN_VERSION} or newer, but the broker only supports up to " \
+                "v#{@coordinator.version_for(JOIN)}"
+            end
             message = JOIN.new(group_id: @group.group_id, session_timeout_ms: ms(@group.session_timeout),
               rebalance_timeout_ms: ms(@group.rebalance_timeout), member_id: @member_id,
               group_instance_id: @group.group_instance_id, protocol_type: PROTOCOL_TYPE, protocols: protocols)
@@ -525,6 +532,7 @@ module Async
             members = join.members.map {|m| member_from(m)}
             topics = members.flat_map(&:topics).uniq
             @cluster.refresh_metadata!(topics: topics, force: true)
+            report_topic_errors(topics)
             counts = partition_counts(topics)
             result = assignor.assign(members, counts)
             @snapshot_topics = topics
@@ -544,6 +552,23 @@ module Async
           rescue Protocol::Error => e
             raise Error, "group #{@group.group_id.inspect}: the subscription of member #{entry.member_id.inspect} " \
               "cannot be decoded: #{e.message}"
+          end
+
+          # Topic errors that will not go away by waiting: the subscription names a topic the consumer may not read
+          # (TOPIC_AUTHORIZATION_FAILED) or that cannot exist (INVALID_TOPIC_EXCEPTION). Like the Java client's poll,
+          # each detection raises the error from the next `poll`; the consumer keeps working on its other topics.
+          # UNKNOWN_TOPIC_OR_PARTITION stays "missing": the topic may be created later.
+          TOPIC_ERRORS = [Codes::TOPIC_AUTHORIZATION_FAILED, Codes::INVALID_TOPIC_EXCEPTION].freeze
+          private_constant :TOPIC_ERRORS
+
+          def report_topic_errors(topics)
+            snapshot = @cluster.cached_metadata or return
+            topics.each do |topic|
+              info = snapshot.topics[topic]
+              next unless info && TOPIC_ERRORS.include?(info.error_code)
+              @fetcher.report_error(Errors.exception_for(info.error_code,
+                "group #{@group.group_id.inspect}: subscribed topic #{topic.inspect}"))
+            end
           end
 
           # {topic => partition count} for the topics that exist in the cached metadata.
@@ -588,6 +613,7 @@ module Async
             rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
               Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
             end
+            report_topic_errors(@topics)
             @snapshot = partition_counts(@topics)
           end
 
@@ -638,10 +664,16 @@ module Async
             # when asked to on close; dynamic ones always, unless leave_on_close is off.
             return if closing ? !@group.leave_on_close : @group.static?
             @coordinator.ensure!(attempts: 2)
-            member = LEAVE::MemberIdentity.new(member_id: @member_id, group_instance_id: @group.group_instance_id,
-              reason: reason)
-            response = @coordinator.request(LEAVE.new(group_id: @group.group_id, member_id: @member_id, members: [member]),
-              timeout: @settings.request_timeout)
+            # v3+ lists the leaving members, older versions carry the single member id (the codec refuses the other).
+            version = @coordinator.version_for(LEAVE)
+            request = if version >= 3
+              member = LEAVE::MemberIdentity.new(member_id: @member_id, group_instance_id: @group.group_instance_id,
+                reason: reason)
+              LEAVE.new(group_id: @group.group_id, members: [member])
+            else
+              LEAVE.new(group_id: @group.group_id, member_id: @member_id)
+            end
+            response = @coordinator.request(request, version: version, timeout: @settings.request_timeout)
             code = response.error_code
             code = response.members.first&.error_code || 0 if code.zero? && !response.members.nil? && !response.members.empty?
             if !code.zero? && code != Codes::UNKNOWN_MEMBER_ID
@@ -677,11 +709,14 @@ module Async
 
           def run_callback_for_close(partitions)
             callback = @callbacks[:on_revoked] or return
+            @in_callback = true # the callback must not unsubscribe (that would run it again)
             Async::Task.current.with_timeout(@group.rebalance_timeout, CallbackTimeout) {callback.call(partitions.dup)}
           rescue CallbackTimeout
             Console.warn(self, "on_revoked callback took longer than rebalance_timeout during close")
           rescue StandardError => e
             Console.warn(self, "on_revoked callback raised #{e.class}: #{e.message}", e)
+          ensure
+            @in_callback = false
           end
 
           def commit_now

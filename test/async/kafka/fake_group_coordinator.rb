@@ -126,7 +126,8 @@ class FakeGroupCoordinator
     case key
     when 10
       coordinator = Messages::FindCoordinatorResponse::Coordinator.new(key: m.coordinator_keys.first || m.key, error_code: code)
-      Messages::FindCoordinatorResponse.new(error_code: code, coordinators: [coordinator])
+      return Messages::FindCoordinatorResponse.new(error_code: code) if v < 4
+      Messages::FindCoordinatorResponse.new(coordinators: [coordinator])
     when 11 then Messages::JoinGroupResponse.new(error_code: code, generation_id: -1, member_id: "", leader: "", protocol_name: v >= 7 ? nil : "")
     when 12 then Messages::HeartbeatResponse.new(error_code: code)
     when 13 then Messages::LeaveGroupResponse.new(error_code: code)
@@ -153,10 +154,13 @@ class FakeGroupCoordinator
   def find_coordinator(request)
     m = request.message
     key = request.version >= 4 ? m.coordinator_keys.first : m.key
+    if request.version < 4
+      return Messages::FindCoordinatorResponse.new(error_code: 0, node_id: @broker.node_id, host: "127.0.0.1",
+        port: @broker.port)
+    end
     coordinator = Messages::FindCoordinatorResponse::Coordinator.new(key: key, node_id: @broker.node_id,
       host: "127.0.0.1", port: @broker.port, error_code: 0)
-    Messages::FindCoordinatorResponse.new(error_code: 0, node_id: @broker.node_id, host: "127.0.0.1", port: @broker.port,
-      coordinators: [coordinator])
+    Messages::FindCoordinatorResponse.new(coordinators: [coordinator])
   end
 
   # ---- JoinGroup ----

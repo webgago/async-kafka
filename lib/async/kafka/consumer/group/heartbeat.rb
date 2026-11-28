@@ -22,6 +22,7 @@ module Async
         # its revoke callbacks, which can take long) until the Member stops it before sending JoinGroup.
         class Heartbeat
           HEARTBEAT = Protocol::Messages::HeartbeatRequest
+          MIN_BUDGET = 0.001
 
           attr_reader :beats, :last_success
 
@@ -77,6 +78,9 @@ module Async
                 return @handler.fatal!(Errors.exception_for(code, fence_context))
               when *Codes::COORDINATOR_TROUBLE, :transport
                 @coordinator.error_seen(code) unless code == :transport
+                # A request that timed out at the session deadline (see #beat) must report the loss now, not after
+                # a retry delay.
+                return @handler.lost!(:session_timeout) if @clock.call - @last_success >= @group.session_timeout
                 failures += 1
                 sleep(Retry.backoff(failures, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2,
                   @settings.random))
@@ -93,7 +97,10 @@ module Async
             message = HEARTBEAT.new(group_id: @group.group_id, generation_id: @identity.generation,
               member_id: @identity.member_id, group_instance_id: @identity.instance_id)
             timeout = [@settings.request_timeout, @group.session_timeout].min
-            response = @coordinator.request(message, timeout: timeout)
+            # The session is over session_timeout after the last answer, whatever the transport overhead: bound
+            # the request (overhead included) by what is left of it, like Java's heartbeat thread does.
+            left = @group.session_timeout - (@clock.call - @last_success)
+            response = @coordinator.request(message, timeout: timeout, budget: [left, MIN_BUDGET].max)
             @beats += 1
             response.error_code
           rescue ConnectionError, NoBrokerAvailableError => e
