@@ -113,10 +113,18 @@ module Async
             readable!(key_file, "key_file")
             certificates = File.read(cert_file).scan(PEM_CERTIFICATE).map {|pem| OpenSSL::X509::Certificate.new(pem)}
             raise ConfigError, "ssl: cert_file #{cert_file.inspect} holds no PEM certificate" if certificates.empty?
-            password = Secret.wrap(options[:key_password])
+            password = key_password(options[:key_password])
             context.cert = certificates.first
             context.extra_chain_cert = certificates.drop(1) unless certificates.one?
-            context.key = OpenSSL::PKey.read(File.read(key_file), password&.reveal.to_s)
+            context.key = OpenSSL::PKey.read(File.read(key_file), password)
+          end
+
+          # The key password (a String or a callable). A callable that fails is reported by class only and without a
+          # `cause`, like the SASL credential callables: its message might hold the password.
+          def key_password(value)
+            Secret.wrap(value)&.reveal.to_s
+          rescue StandardError => e
+            raise ConfigError.new("ssl: could not obtain key_password (#{e.class})"), cause: nil
           end
 
           def readable!(path, name)

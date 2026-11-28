@@ -1,0 +1,175 @@
+# frozen_string_literal: true
+
+require "stringio"
+require_relative "security_support"
+require_relative "consumer_support"
+
+# A password/token callable (or the TLS key_password callable) that raises an error holding the secret must not leak it
+# anywhere: Ruby sets the exception being handled as `cause` of the one raised from a rescue, and Exception#full_message,
+# #detailed_message, #inspect and loggers that print "Caused by ..." (Console does) all expose that cause.
+describe "Async::Kafka credential callable failures" do
+  # Every exception reachable through `cause`, outermost first (guards against cycles).
+  def cause_chain(error)
+    seen = []
+    while error && seen.none? {|e| e.equal?(error)}
+      seen << error
+      error = error.cause
+    end
+    seen
+  end
+
+  # [[index in the chain, class name, representation], ...] for everything that exposes `secret`.
+  def leaks_of(error, secret)
+    cause_chain(error).each_with_index.flat_map do |e, index|
+      views = {
+        message: e.message,
+        detailed_message: e.detailed_message(highlight: false),
+        full_message: e.full_message(highlight: false),
+        inspect: e.inspect,
+        backtrace: e.backtrace.to_a.join("\n"),
+        backtrace_locations: e.backtrace_locations.to_a.map(&:to_s).join("\n")
+      }
+      views.select {|_name, text| text.include?(secret)}.map {|name, _text| [index, e.class.name, name]}
+    end
+  end
+
+  # Runs the block with Console writing at debug level into a StringIO; returns what was logged.
+  def captured_console
+    io = StringIO.new
+    saved = Console.logger
+    Console.logger = Console::Logger.new(Console::Output::Text.new(io), level: Console::Logger::DEBUG)
+    begin
+      yield
+    ensure
+      Console.logger = saved
+    end
+    io.string
+  end
+
+  def unique_secret = "TOPSECRET-#{rand(10**8)}"
+
+  def failing_sasl(mechanism, secret)
+    if mechanism == :oauthbearer
+      {mechanism: :oauthbearer, token: -> {raise "token endpoint said access_token=#{secret}"}}
+    else
+      {mechanism: mechanism, username: "alice", password: -> {raise "vault said password=#{secret}"}}
+    end
+  end
+
+  def with_sasl_broker(**options, &block)
+    FakeBroker.run(topics: {"a" => 1}, sasl: FakeSasl.new(users: sec_users, tokens: ["t"], **options), &block)
+  end
+
+  %i[plain scram_sha_256 scram_sha_512 oauthbearer].each do |mechanism|
+    it "#{mechanism}: no exception in the chain, log line or backtrace exposes the secret" do
+      secret = unique_secret
+      with_sasl_broker do |broker|
+        error = nil
+        logged = captured_console do
+          security = AKS::Security.new(protocol: :sasl_plaintext, sasl: failing_sasl(mechanism, secret))
+          error = sec_outcome {sec_connection(broker, security: security).connect}
+          Console.warn(self, "connect failed", error) # what the library's own warn/debug sites do with an exception
+        end
+        expect(error).to be_a(AKS::AuthenticationError)
+        expect(error.message).to be(:include?, "could not obtain credentials (RuntimeError)")
+        expect(leaks_of(error, secret)).to be == []
+        expect(error.cause).to be == nil
+        expect(logged).to be(:include?, "connect failed")
+        expect(logged).not.to be(:include?, secret)
+      end
+    end
+  end
+
+  it "cuts a nested cause chain from the callable as well" do
+    secret = unique_secret
+    with_sasl_broker do |broker|
+      callable = lambda do
+        begin
+          raise KeyError, "inner password=#{secret}"
+        rescue KeyError
+          raise IOError, "outer: could not read the vault"
+        end
+      end
+      security = AKS::Security.new(protocol: :sasl_plaintext, sasl: {mechanism: :plain, username: "alice", password: callable})
+      error = sec_outcome {sec_connection(broker, security: security).connect}
+      expect(error).to be_a(AKS::AuthenticationError)
+      expect(cause_chain(error).size).to be == 1
+      expect(leaks_of(error, secret)).to be == []
+    end
+  end
+
+  it "does not keep a cause for a SCRAM protocol failure either" do
+    with_sasl_broker(scram_tamper: :server_signature) do |broker|
+      security = AKS::Security.new(protocol: :sasl_plaintext, sasl: sec_sasl(mechanism: :scram_sha_256))
+      error = sec_outcome {sec_connection(broker, security: security).connect}
+      expect(error).to be_a(AKS::AuthenticationError)
+      expect(error.cause).to be == nil
+    end
+  end
+
+  it "does not leak when the password callable fails during a re-authentication" do
+    secret = unique_secret
+    pinned = Class.new {def rand = 0.0}.new
+    with_sasl_broker(session_lifetime_ms: 300, enforce_expiry: true) do |broker|
+      calls = 0
+      password = -> {(calls += 1) > 1 ? raise("vault said password=#{secret}") : "alice-secret-pw"}
+      error = nil
+      logged = captured_console do
+        security = AKS::Security.new(protocol: :sasl_plaintext, sasl: sec_sasl(mechanism: :plain, password: password))
+        conn = sec_connection(broker, security: security, random: pinned).connect
+        expect(sec_until(3) {conn.closed?}).to be == true
+        error = sec_outcome {conn.request(sec_metadata_request("a"))}
+      end
+      expect(error).to be_a(AKS::ConnectionClosedError)
+      expect(leaks_of(error, secret)).to be == []
+      expect(logged).to be(:include?, "re-authentication failed")
+      expect(logged).not.to be(:include?, secret)
+    end
+  end
+
+  it "does not leak through a consumer that cannot authenticate" do
+    secret = unique_secret
+    with_sasl_broker do |broker|
+      chains = []
+      logged = captured_console do
+        consumer = AKS::Consumer.new(bootstrap_servers: broker.address, client_id: "leaks", security_protocol: :sasl_plaintext,
+          sasl: failing_sasl(:plain, secret), **ct_options(metadata_wait: 0.5))
+        begin
+          consumer.assign([["a", 0]])
+          consumer.poll(timeout: 0.5)
+        rescue StandardError => e
+          chains << e
+        ensure
+          consumer.close
+        end
+      end
+      chains.each {|error| expect(leaks_of(error, secret)).to be == []}
+      expect(logged).not.to be(:include?, secret)
+    end
+  end
+
+  it "does not leak a failing TLS key_password callable" do
+    secret = unique_secret
+    security_options = {
+      cert_file: TestPki.pem(:client),
+      key_file: TestPki.encrypted_key_pem(:client, "key-pass-secret"),
+      key_password: -> {raise "vault said key_password=#{secret}"}
+    }
+    error = sec_outcome {AKS::Security.new(protocol: :ssl, ssl: TestPki.client_options.merge(security_options))}
+    expect(error).to be_a(AKS::ConfigError)
+    expect(error.message).to be(:include?, "could not obtain key_password (RuntimeError)")
+    expect(error.cause).to be == nil
+    expect(leaks_of(error, secret)).to be == []
+  end
+
+  it "does not leak a wrong static key password either" do
+    options = {
+      cert_file: TestPki.pem(:client),
+      key_file: TestPki.encrypted_key_pem(:client, "key-pass-secret"),
+      key_password: "wrong-key-password-123"
+    }
+    error = sec_outcome {AKS::Security.new(protocol: :ssl, ssl: TestPki.client_options.merge(options))}
+    expect(error).to be_a(AKS::ConfigError)
+    expect(leaks_of(error, "wrong-key-password-123")).to be == []
+  end
+end

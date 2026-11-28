@@ -70,15 +70,17 @@ module Async
             end
             raise failure("the SASL exchange did not finish after #{MAX_ROUNDS} rounds")
           rescue Scram::Failure => e
-            raise failure(e.message)
+            raise failure(e.message), cause: nil
           end
 
           # The password/token callables run here; whatever they raise becomes an AuthenticationError (class name
-          # only: the message might hold what the application was fetching).
+          # only: the message might hold what the application was fetching). `cause: nil` matters: Ruby would set
+          # the callable's exception as the cause, and `full_message`, `cause.message` and loggers that print
+          # "Caused by ..." would expose what the sanitized message hides.
           def with_credentials
             yield
           rescue StandardError => e
-            raise failure("could not obtain credentials (#{e.class})")
+            raise failure("could not obtain credentials (#{e.class})"), cause: nil
           end
 
           def build_mechanism
