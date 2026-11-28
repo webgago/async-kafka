@@ -160,6 +160,7 @@ module Async
         positive!(:retry_backoff, retry_backoff)
         positive!(:retry_backoff_max, retry_backoff_max)
         positive!(:metadata_wait, metadata_wait, allow_zero: true)
+        positive!(:owner_check_interval, owner_check_interval)
         if fetch_max_wait >= request_timeout
           raise ConfigError, "fetch_max_wait (#{fetch_max_wait}) must be shorter than request_timeout (#{request_timeout})"
         end
@@ -187,7 +188,6 @@ module Async
         @group = group
         @settings = settings
         @fetcher = Fetcher.new(cluster: @cluster, settings: settings, parent: @parent)
-        positive!(:owner_check_interval, owner_check_interval)
         @watch = OwnerWatch.start(@parent, interval: owner_check_interval, annotation: "kafka consumer owner") do
           @member ? @member.orphaned! : abandon
         end
