@@ -462,6 +462,20 @@ describe "Async::Kafka::Producer delivery" do
       end
     end
 
+    it "backs off between age-triggered metadata refreshes that keep failing instead of redialling in a loop" do
+      pt_run(topics: {"t" => 1}, metadata_max_age: 0.1, connect_timeout: 0.2, retry_backoff: 0.2,
+        retry_backoff_max: 0.5) do |producer, broker, _task|
+        producer.produce_sync("t", "v", timeout: 3)
+        cluster = producer.instance_variable_get(:@cluster)
+        calls = 0
+        cluster.singleton_class.prepend(Module.new {define_method(:refresh_metadata!) {|*a, **k| calls += 1; super(*a, **k)}})
+        broker.stop
+        sleep 1.0
+        expect(calls).to be <= 8
+        expect(calls).to be >= 1
+      end
+    end
+
     it "renews metadata of a topic that was served from already cached (shared cluster) metadata" do
       FakeBroker.run(topics: {"t" => 1}) do |broker, _task|
         cluster = PK::Cluster.new(bootstrap_servers: broker.address, metadata_max_age: 0.2)

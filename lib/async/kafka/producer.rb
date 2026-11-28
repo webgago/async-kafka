@@ -168,6 +168,8 @@ module Async
         @refresh_started = {} # topic => when the latest refresh that covered it began
         @leaderless_attempts = 0
         @leaderless_refresh_at = 0
+        @refresh_failures = 0
+        @refresh_retry_at = 0
         @closing = false
         @closed = false
         @close_done = false
@@ -609,7 +611,13 @@ module Async
 
         age = @cluster.metadata_age
         if age && age >= @cluster.metadata_max_age
-          @known_topics.each {|topic| @refresh_topics << topic}
+          # A failed refresh leaves the metadata old, so without a gate the next pass would redial at once: wait
+          # for the (jittered) retry backoff before an age-triggered refresh is allowed again.
+          if now >= @refresh_retry_at
+            @known_topics.each {|topic| @refresh_topics << topic}
+          elsif !@known_topics.empty?
+            deadline = [deadline, @refresh_retry_at].compact.min
+          end
         elsif age && !@known_topics.empty?
           renew = now + (@cluster.metadata_max_age - age)
           deadline = [deadline, renew].compact.min
@@ -621,7 +629,11 @@ module Async
         topics.each {|topic| @refresh_started[topic] = now}
         @refresh_task = @root.async(annotation: "kafka metadata refresh") do
           @cluster.refresh_metadata!(topics: topics, force: true)
+          @refresh_failures = 0
+          @refresh_retry_at = 0
         rescue StandardError => e
+          @refresh_failures += 1
+          @refresh_retry_at = @clock.call + Retry.backoff(@refresh_failures, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
           Console.debug(self, "metadata refresh failed", e)
         ensure
           @refresh_task = nil
