@@ -358,4 +358,14 @@ describe "Async::Kafka::Consumer::FetchParser" do
       expect(parsed.records.map(&:value)).to be == %w[x]
     end
   end
+
+  describe "FakeLog retention" do
+    it "offset_for_time never returns an offset below start_offset after delete_before" do
+      log = FakeLog.new
+      log.append(%w[a b c d e])
+      log.delete_before(3)
+      offset, = log.offset_for_time(0)
+      expect(offset).to be == log.start_offset
+    end
+  end
 end

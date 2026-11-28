@@ -23,6 +23,13 @@ describe "Async::Kafka::CRC32C" do
     crc ^ 0xffff_ffff
   end
 
+  it "documents incremental use with an expression that is actually true" do
+    source = File.read(File.expand_path("../../../lib/async/kafka/record_batch/crc32c.rb", __dir__))
+    line = source[/^\s*#\s+(CRC32C\.checksum\(.*\)) # => true$/, 1]
+    expect(line).not.to be_nil
+    expect(Async::Kafka.module_eval(line)).to be == true
+  end
+
   VECTORS.each do |input, expected|
     it "checksums #{input.bytesize} bytes to #{format("%08X", expected)}" do
       expect(CRC.checksum(input)).to be == expected

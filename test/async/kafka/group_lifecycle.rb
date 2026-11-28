@@ -827,4 +827,122 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
       end
     end
   end
+
+  describe "review findings (round 3)" do
+    def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    it "bounds committed() by api_timeout when the coordinator's connection setup (ApiVersions) stalls" do
+      gt_run do |broker, coordinator, _events, task|
+        other = FakeBroker.new(node_id: 2, directory: broker.directory).start(task)
+        begin
+          coordinator.add_broker(other)
+          coordinator.move_to(other)
+          other.on(18) {FakeBroker::Delay.new(2.0, nil)} # the coordinator's broker never completes the handshake in time
+          consumer = gt_consumer(broker, "c1", api_timeout: 0.3, request_timeout_overhead: 1, request_timeout: 3)
+          consumer.assign([["t", 0]])
+          started = now
+          outcome = ct_outcome {consumer.committed([["t", 0]])}
+          expect(outcome).to be_a(CK::RequestTimeoutError)
+          expect(now - started).to be < 0.7 # api_timeout is 0.3s; the overhead cap alone would be 1s
+          consumer.close
+        ensure
+          other.stop
+        end
+      end
+    end
+
+    it "looks the coordinator up on a connection of the consumer's own, so closing mid-lookup spares shared sockets" do
+      gt_run do |broker, coordinator, _events, task|
+        cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 2)
+        consumer = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "a", close_timeout: 0.2))
+        begin
+          cluster.metadata # warm the shared connection
+          coordinator.delay(10, 0.6, times: 1)
+          consumer.subscribe(["t"])
+          sleep 0.15 # the member is waiting for FindCoordinator
+          unrelated = task.async do
+            cluster.request(broker.node_id, CK::Protocol::Messages::MetadataRequest.new(topics: nil, allow_auto_topic_creation: false))
+          rescue StandardError => e
+            e
+          end
+          sleep 0.05
+          consumer.close
+          expect(unrelated.wait).not.to be_a(StandardError)
+        ensure
+          consumer.close
+          cluster.close
+        end
+      end
+    end
+
+    describe "membership lost while the member fiber is busy" do
+      it "refuses commits and delivery right after lost!, before the fiber reacts" do
+        gt_run(topics: {"t" => 1}) do |broker, _coordinator, events, _task|
+          consumer = gt_consumer(broker, "c1", session_timeout: 0.3)
+          begin
+            gt_subscribe(consumer, "c1", events)
+            expect(gt_stable(consumer, count: 1)).to be == true
+            gt_append(broker, "t", 0, Array.new(10) {|i| "v#{i}"}) # appended after the polls of gt_stable
+            expect(ct_collect(consumer, 1, max_records: 1).size).to be == 1 # the other nine sit in the buffer
+            expect(ct_until {consumer.member.state == :stable}).to be == true
+            consumer.member.lost!(:test)
+            expect(ct_outcome {consumer.member.commit_identity}).to be_a(CK::CommitFailedError)
+            expect(consumer.poll(timeout: 0, max_records: 5)).to be == []
+            expect(ct_until(3) {consumer.poll(timeout: 0.01); count(events, :lost) == 1}).to be == true
+            expect(gt_stable(consumer, count: 1)).to be == true
+            expect(ct_outcome {consumer.member.commit_identity}).to be_a(CK::Consumer::Group::Identity) # the new membership commits
+          ensure
+            consumer.close
+          end
+        end
+      end
+
+      it "never installs or announces the assignment of a generation that was lost while the offsets were fetched" do
+        gt_run(topics: {"t" => 1}) do |broker, coordinator, events, _task|
+          consumer = gt_consumer(broker, "c1", session_timeout: 0.3)
+          begin
+            coordinator.delay(9, 0.4, times: 1) # OffsetFetch of the first generation
+            announced_in = []
+            gt_subscribe(consumer, "c1", events, on_assigned: ->(_parts) {announced_in << consumer.generation})
+            expect(ct_until(3) {consumer.poll(timeout: 0.01); coordinator.request_count(9) >= 1}).to be == true
+            consumer.member.lost!(:test)
+            expect(gt_stable(consumer, count: 1)).to be == true
+            expect(announced_in.first).to be >= 2 # generation 1 expired while its offsets were fetched: never announced
+            expect(count(events, :lost)).to be == 0 # nothing had been handed to the application, so nothing is lost
+          ensure
+            consumer.close
+          end
+        end
+      end
+    end
+
+    describe "a slow on_revoked callback and the outer close_timeout" do
+      it "close gives up at close_timeout instead of continuing into LeaveGroup" do
+        gt_run(topics: {"t" => 1}) do |broker, coordinator, events, _task|
+          consumer = gt_consumer(broker, "c1", close_timeout: 0.2, rebalance_timeout: 5)
+          gt_subscribe(consumer, "c1", events, on_revoked: ->(_parts) {sleep 0.8})
+          expect(gt_stable(consumer, count: 1)).to be == true
+          coordinator.delay(13, 0.5, times: 1)
+          started = now
+          consumer.close
+          expect(now - started).to be < 0.45
+          expect(coordinator.request_count(13)).to be == 0
+        end
+      end
+
+      it "unsubscribe gives up at close_timeout instead of continuing into LeaveGroup" do
+        gt_run(topics: {"t" => 1}) do |broker, coordinator, events, _task|
+          consumer = gt_consumer(broker, "c1", close_timeout: 0.2, rebalance_timeout: 5)
+          gt_subscribe(consumer, "c1", events, on_revoked: ->(_parts) {sleep 0.8})
+          expect(gt_stable(consumer, count: 1)).to be == true
+          coordinator.delay(13, 0.5, times: 1)
+          started = now
+          consumer.unsubscribe
+          expect(now - started).to be < 0.45
+          expect(coordinator.request_count(13)).to be == 0
+          consumer.close
+        end
+      end
+    end
+  end
 end
