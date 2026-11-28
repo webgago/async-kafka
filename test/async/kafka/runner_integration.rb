@@ -85,6 +85,52 @@ if RT_AVAILABLE
       end
     end
 
+    STATIC_DEFAULT_SCRIPT = <<~RUBY
+      kafka_defaults static: true
+      run do
+        consume "t", group: "g", **RT_OPTIONS[:consumer] do |message|
+          RT_HANDLER.call(message)
+        end
+      end
+    RUBY
+
+    OVERRIDE_STATIC_SCRIPT = <<~RUBY
+      kafka_defaults static: true
+      run do
+        consume "t", group: "g", static: false, **RT_OPTIONS[:consumer] do |message|
+          RT_HANDLER.call(message)
+        end
+      end
+    RUBY
+
+    it "takes static: true from kafka_defaults as the static instance id, without passing it on as an option" do
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+        pt_fill(broker, {0 => 1})
+        configure(broker, ->(_m) {})
+        job = job_for(STATIC_DEFAULT_SCRIPT, id: 4)
+        task = execute(job)
+        expect(ct_until {job.kafka_processor&.stats&.processed == 1}).to be == true
+        member = coordinator.group("g").members.values.first
+        expect([member.client_id, member.instance_id]).to be == ["g-4", "g-4"]
+        job.kafka_processor.stop
+        expect(task.wait).to be_a(Async::Kafka::ProcessorStats).or be_nil
+      end
+    end
+
+    it "lets a per-call static: false override static: true of kafka_defaults" do
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+        pt_fill(broker, {0 => 1})
+        configure(broker, ->(_m) {})
+        job = job_for(OVERRIDE_STATIC_SCRIPT, id: 4)
+        task = execute(job)
+        expect(ct_until {job.kafka_processor&.stats&.processed == 1}).to be == true
+        member = coordinator.group("g").members.values.first
+        expect([member.client_id, member.instance_id]).to be == ["g-4", nil]
+        job.kafka_processor.stop
+        expect(task.wait).to be_a(Async::Kafka::ProcessorStats).or be_nil
+      end
+    end
+
     it "uses a dynamic member (no instance id) unless static: true" do
       gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
         pt_fill(broker, {0 => 1})
