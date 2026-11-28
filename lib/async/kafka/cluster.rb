@@ -63,6 +63,7 @@ module Async
         @clock = clock
         @metadata = nil
         @full = false
+        @full_fetched_at = nil
         @flight = nil
         @pool = ConnectionPool.new do |host, port, node_id|
           Connection.new(host, port, node_id: node_id, client_id: client_id, socket_factory: socket_factory,
@@ -94,9 +95,10 @@ module Async
         connection(node_id, purpose: purpose).request(message, version: version, timeout: timeout)
       end
 
-      # Cached metadata; fetched on first use and again once older than `metadata_max_age`.
+      # Cached metadata; fetched on first use and again once the last full (all topics) refresh is older than
+      # `metadata_max_age`. A partial refresh updates its topics but does not reset that age for the others.
       def metadata
-        refresh_metadata!(force: true) if @metadata.nil? || age(@metadata) >= @metadata_max_age
+        refresh_metadata!(force: true) if @metadata.nil? || @clock.call - @full_fetched_at >= @metadata_max_age
         @metadata
       end
 
@@ -164,6 +166,7 @@ module Async
           if topics.nil? || @metadata.nil?
             @metadata = update
             @full = topics.nil?
+            @full_fetched_at = update.fetched_at
           else
             @metadata = @metadata.merge_topics(update)
           end

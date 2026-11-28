@@ -407,6 +407,23 @@ describe "Async::Kafka::Cluster" do
     end
   end
 
+  it "does a full refresh after metadata_max_age even while one topic is refreshed often" do
+    FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker|
+      clock = TestClock.new
+      cluster = cluster_for(broker, clock: clock, metadata_min_age: 5, metadata_max_age: 300)
+      cluster.refresh_metadata!(force: true) # full snapshot at t=100
+      clock.now += 200
+      cluster.refresh_metadata!(topics: ["a"], force: true) # partial refresh at t=300
+      clock.now += 90
+      cluster.metadata # topic b is 290 s old: nothing to do yet
+      expect(broker.requests_for(3).size).to be == 2
+      clock.now += 20 # t=410: topic b was last fetched 310 s ago, more than metadata_max_age
+      cluster.metadata
+      expect(broker.requests_for(3).count {|r| r.message.topics.nil?}).to be == 2
+      cluster.close
+    end
+  end
+
   it "leaves no open socket when the cluster is closed during a dial" do
     FakeBroker.run(topics: {"t" => 1}) do |broker, task|
       cluster = cluster_for(broker)
