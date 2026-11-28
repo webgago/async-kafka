@@ -153,6 +153,10 @@ module Async
         positive!(:fetch_max_wait, fetch_max_wait, allow_zero: true)
         positive!(:fetch_max_bytes, fetch_max_bytes)
         positive!(:max_partition_fetch_bytes, max_partition_fetch_bytes)
+        int32!(:fetch_min_bytes, fetch_min_bytes)
+        int32!(:fetch_max_bytes, fetch_max_bytes)
+        int32!(:max_partition_fetch_bytes, max_partition_fetch_bytes)
+        int32!(:fetch_max_wait, (fetch_max_wait * 1000).round, "fetch_max_wait (in milliseconds)")
         positive!(:max_buffered_bytes, max_buffered_bytes)
         positive!(:max_buffered_records, max_buffered_records)
         positive!(:request_timeout, request_timeout)
@@ -196,7 +200,8 @@ module Async
           @coordinator = Group::Coordinator.new(cluster: @cluster, group_id: group.group_id, settings: settings)
           @committer = Group::Committer.new(coordinator: @coordinator, settings: settings,
             identity: -> {@member ? @member.commit_identity : Group::ANONYMOUS},
-            on_membership_error: ->(code, identity) {@member&.membership_error(code, identity)})
+            on_membership_error: ->(code, identity) {@member&.membership_error(code, identity)},
+            closed: -> {@closed})
         end
       end
 
@@ -461,6 +466,9 @@ module Async
         ensure
           @closed = true
           @closing = false
+          # A close that was cut short (its task was cancelled while it settled the commits) must still stop
+          # the membership; after a graceful member close this does nothing.
+          @member&.abandon!
           settle_async_commits(wait: false)
           @fetcher.close
           @coordinator&.drop_connection!
@@ -588,6 +596,13 @@ module Async
       def positive!(name, value, allow_zero: false)
         ok = value.is_a?(Numeric) && (allow_zero ? value >= 0 : value.positive?)
         raise ConfigError, "#{name} must be #{allow_zero ? "zero or " : ""}a positive number (got #{value.inspect})" unless ok
+      end
+
+      # Options that travel as an int32 in Fetch must be representable there; otherwise the first Fetch
+      # would fail with an EncodeError and take the consumer down instead of failing fast here.
+      def int32!(name, value, label = name)
+        return if value.is_a?(Integer) && value.between?(0, 0x7fff_ffff)
+        raise ConfigError, "#{label} must be an Integer no larger than 2**31-1 (got #{value.inspect})"
       end
 
       def validate_offset(offset)

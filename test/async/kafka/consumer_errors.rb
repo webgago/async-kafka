@@ -332,3 +332,32 @@ describe "Async::Kafka::Consumer background metadata refresh" do
     end
   end
 end
+
+describe "Async::Kafka::Consumer offset lookups with a non-retriable metadata error" do
+  it "raises TopicAuthorizationFailed at once instead of retrying until api_timeout" do
+    FakeBroker.run(topics: {"t" => 1, "denied" => 1}) do |broker, _task|
+      metadata_requests = 0
+      broker.on(3) do |request|
+        metadata_requests += 1
+        response = broker.send(:metadata, request)
+        response.topics.each do |topic|
+          next unless topic.name == "denied"
+          topic.error_code = 29
+          topic.partitions = []
+        end
+        response
+      end
+      consumer = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options(api_timeout: 5))
+      begin
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        error = ct_outcome {consumer.beginning_offsets([["denied", 0]])}
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        expect(error).to be_a(CK::Errors::TopicAuthorizationFailed)
+        expect(elapsed).to be < 2.0 # api_timeout is 5: it must not be spent on an error that cannot go away
+        expect(metadata_requests).to be <= 2
+      ensure
+        consumer.close
+      end
+    end
+  end
+end

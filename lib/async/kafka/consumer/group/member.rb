@@ -258,6 +258,20 @@ module Async
             @state = :closed if @closing && @state != :failed
           end
 
+          # Stops the member's fibers at once, without callbacks, commit or LeaveGroup (the broker evicts it after
+          # session_timeout). The fallback of Consumer#close for when the graceful `close` did not run or did not
+          # finish, e.g. because the closing task was cancelled while it waited for asynchronous commits.
+          # Idempotent, and a no-op once `close` has started: it stops the fibers before anything that can block.
+          def abandon!
+            return if @closing
+            @closing = true
+            @state = :closed unless @state == :failed
+            @wakeup.set
+            stop_heartbeat
+            task = @task
+            task.stop if task && !task.equal?(Async::Task.current?)
+          end
+
           def describe_state
             case @state
             when :unjoined then "not in the group yet"
