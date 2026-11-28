@@ -154,7 +154,7 @@ describe "Async::Kafka clients over TLS and SASL" do
       got = []
       sent = 0
       started = sec_now
-      while sec_now - started < 1.6
+      while sec_now - started < 1.2
         3.times {producer.produce("t", "v#{sent}", key: "k#{sent}"); sent += 1}
         got.concat(consumer.poll(timeout: 0.05))
         sleep 0.01

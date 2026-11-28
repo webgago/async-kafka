@@ -215,6 +215,31 @@ describe "Async::Kafka SASL" do
     end
   end
 
+  it "falls back to SaslAuthenticate v1 and v0 for older brokers (v0 has no session lifetime)" do
+    full = AKS::Protocol::Messages::REGISTRY.to_h {|key, entry| [key, entry[:request]::VALID_VERSIONS]}
+    {2 => 400, 1 => 400, 0 => 0}.each do |max, lifetime|
+      sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: 400)
+      FakeBroker.run(topics: {"a" => 1}, sasl: sasl, ranges: full.merge(36 => (0..max))) do |broker|
+        conn = sec_connection(broker, security: plain_security).connect
+        expect(broker.requests_for(36).first.version).to be == max
+        expect(conn.session_lifetime_ms).to be == lifetime
+        conn.close
+      end
+    end
+  end
+
+  it "reports a broker that answers ILLEGAL_SASL_STATE with a hint about the listener" do
+    sasl = FakeSasl.new(users: sec_users)
+    sasl.fail_next(code: 34, message: "Unexpected Kafka request of type SASL_AUTHENTICATE during SASL handshake.")
+    sasl_broker(sasl: sasl) do |broker|
+      error = sec_outcome {sec_connection(broker, security: plain_security).connect}
+      expect(error).to be_a(AKS::AuthenticationError)
+      expect(error.code).to be == 34
+      expect(error.message).to be(:include?, "ILLEGAL_SASL_STATE")
+      expect(error.message).to be(:include?, "SASL listener")
+    end
+  end
+
   it "runs SASL over TLS (sasl_ssl)" do
     FakeBroker.run(topics: {"a" => 1}, tls: TestPki.server_context, sasl: FakeSasl.new(users: sec_users)) do |broker|
       security = sec_tls(protocol: :sasl_ssl, sasl: sec_sasl(mechanism: :scram_sha_256))

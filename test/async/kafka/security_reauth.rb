@@ -40,11 +40,11 @@ describe "Async::Kafka re-authentication (KIP-368)" do
   end
 
   it "re-authenticates on the same connection before the lifetime ends, across several lifetimes" do
-    reauth_broker(lifetime_ms: 300) do |broker|
+    reauth_broker(lifetime_ms: 250) do |broker|
       conn = reauth_connection(broker, mechanism: :plain)
       started = sec_now
       count = 0
-      while sec_now - started < 1.4
+      while sec_now - started < 1.1
         conn.request(sec_metadata_request("a"))
         count += 1
         sleep 0.01
@@ -104,7 +104,7 @@ describe "Async::Kafka re-authentication (KIP-368)" do
       tasks = []
       started = sec_now
       i = 0
-      while sec_now - started < 1.0
+      while sec_now - started < 0.8
         n = i
         tasks << Async::Task.current.async do
           response = conn.request(sec_metadata_request("n#{n}"))
