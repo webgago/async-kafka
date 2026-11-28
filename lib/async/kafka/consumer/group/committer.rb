@@ -19,8 +19,9 @@ module Async
 
         # OffsetCommit and OffsetFetch against the group coordinator, with retries.
         #
-        # `identity` is called for every attempt and returns the Identity to commit under (or raises
-        # CommitFailedError when the member is not in a state to commit). Offsets are "next offset to read".
+        # `identity` is called once when a commit starts, and again after every retry delay, and returns the Identity
+        # to commit under (or raises CommitFailedError when the member is not in a state to commit). A commit whose
+        # identity changed while it was retrying fails with CommitFailedError instead of committing under the new one. Offsets are "next offset to read".
         # The committer remembers what it committed (or fetched at assignment) per partition, so unchanged
         # offsets are never sent again.
         class Committer
@@ -58,17 +59,22 @@ module Async
           # The offsets in `offsets` that differ from what is already committed.
           def changed(offsets) = offsets.reject {|tp, offset| @committed[tp] == offset}
 
-          # Commits {tp => offset}; returns the offsets that were stored (empty when nothing changed). Retriable
+          # Commits {tp => offset}; returns the offsets that were stored (empty when nothing changed). An offset whose
+          # partition got another commit stored while this one was being retried is dropped, so a retry never
+          # overwrites a newer commit (nor the committed cache). Retriable
           # failures (coordinator moving, loading) are retried for up to `timeout` seconds; a membership error raises
           # CommitFailedError; anything else raises the broker's error.
           def commit(offsets, timeout: @settings.api_timeout)
             pending = changed(offsets)
             return {} if pending.empty?
+            issued_over = pending.keys.to_h {|tp| [tp, @committed[tp]]}
             started = @settings.clock.call
             attempt = 0
             stored = {}
+            # Every attempt of this commit is made under the identity it was issued with: a retry must never be
+            # accepted under a newer generation after a rebalance.
+            identity = @identity.call
             loop do
-              identity = @identity.call
               left = timeout - (@settings.clock.call - started)
               error = begin
                 @coordinator.ensure!(deadline: [left, 0].max)
@@ -90,6 +96,11 @@ module Async
                 raise error || Error.new("committing offsets of group #{group_id.inspect} did not complete in #{timeout}s")
               end
               sleep(delay)
+              current = @identity.call
+              raise identity_changed(identity, current) unless current == identity
+              # a later commit of the same partition was stored while this one was waiting: it wins, never overwrite it
+              pending.delete_if {|tp, _| @committed[tp] != issued_over[tp]}
+              return stored if pending.empty?
             end
           end
 
@@ -142,6 +153,16 @@ module Async
               end
             end
             [retriable, fatal]
+          end
+
+          def identity_changed(issued, current)
+            CommitFailedError.new(
+              "offset commit for group #{group_id.inspect} was issued by member #{issued.member_id.inspect} in " \
+              "generation #{issued.generation} and not completed before the group changed (now member " \
+              "#{current.member_id.inspect}, generation #{current.generation}): the group rebalanced, so the " \
+              "partitions may be processed again by another member.",
+              group_id: group_id, member_id: issued.member_id, generation: issued.generation, code: Codes::REBALANCE_IN_PROGRESS
+            )
           end
 
           def membership_failure(code, identity)

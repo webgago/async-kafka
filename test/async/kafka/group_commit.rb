@@ -267,4 +267,107 @@ describe "Async::Kafka::Consumer groups: offsets" do
       consumer.close
     end
   end
+
+  describe "retried commits" do
+    COORDINATOR_LOAD_IN_PROGRESS = 14 unless defined?(COORDINATOR_LOAD_IN_PROGRESS)
+
+    def commit_offset(request) = request.message.topics.first.partitions.first.committed_offset
+
+    it "does not resend a commit under a newer generation after a rebalance during the retry backoff" do
+      gt_run do |broker, coordinator, events|
+        # long backoff: the whole rebalance of the second member fits into the first retry delay
+        consumer = joined(broker, events, "c1", retry_backoff: 1.0, retry_backoff_max: 1.0, api_timeout: 10)
+        first_generation = consumer.generation
+        coordinator.fail(8, COORDINATOR_LOAD_IN_PROGRESS, times: 1)
+        handle = consumer.commit({["t", 0] => 5}, sync: false)
+        expect(ct_until {coordinator.request_count(8) >= 1}).to be == true # the first attempt got the retriable error
+
+        other = gt_consumer(broker, "c2", enable_auto_commit: false)
+        gt_subscribe(other, "c2", events)
+        expect(ct_until(5) {consumer.generation > first_generation && consumer.group_state == :stable}).to be == true
+
+        expect(ct_until(5) {handle.done?}).to be == true
+        expect(ct_outcome {handle.wait}).to be_a(CK::CommitFailedError)
+        generations = broker.requests_for(8).map {|r| r.message.generation_id_or_member_epoch}.uniq
+        # every attempt of this commit carries the generation it was issued under
+        expect(generations).to be == [first_generation]
+        expect(coordinator.group("g").offsets[["t", 0]]).to be_nil
+        other.close
+        consumer.close
+      end
+    end
+
+    it "does not let a retried older commit overwrite a newer one" do
+      gt_run do |broker, coordinator, events|
+        consumer = joined(broker, events, "c1", retry_backoff: 0.5, retry_backoff_max: 0.5, api_timeout: 10)
+        coordinator.fail(8, COORDINATOR_LOAD_IN_PROGRESS, times: 1, only: ->(r) {commit_offset(r) == 10})
+        older = consumer.commit({["t", 0] => 10}, sync: false)
+        expect(ct_until {coordinator.request_count(8) >= 1}).to be == true # the older commit is now in its backoff
+
+        expect(consumer.commit({["t", 0] => 20})).to be == {["t", 0] => 20}
+        expect(ct_until(5) {older.done?}).to be == true
+
+        expect(broker.requests_for(8).map {|r| commit_offset(r)}.last).to be == 20
+        expect(coordinator.group("g").offsets[["t", 0]]).to be == 20
+        expect(consumer.committer.committed_offsets[["t", 0]]).to be == 20
+        consumer.close
+      end
+    end
+
+    it "still lets a deliberate rewind commit a lower offset" do
+      gt_run do |broker, coordinator, events|
+        consumer = joined(broker, events)
+        consumer.commit({["t", 0] => 20})
+        expect(consumer.commit({["t", 0] => 5})).to be == {["t", 0] => 5}
+        expect(coordinator.group("g").offsets[["t", 0]]).to be == 5
+        consumer.close
+      end
+    end
+  end
+
+  describe "commit from on_revoked" do
+    def joined_with_revoke_commit(broker, events)
+      consumer = gt_consumer(broker, "c1", enable_auto_commit: false)
+      attempts = []
+      gt_subscribe(consumer, "c1", events, ["t"], on_revoked: lambda {|_parts|
+        attempts << ct_outcome {consumer.commit({["t", 0] => 7})}
+      })
+      raise "did not join" unless ct_until {consumer.group_state == :stable && !consumer.assignment.empty?}
+      [consumer, attempts]
+    end
+
+    it "commits from on_revoked during unsubscribe" do
+      gt_run do |broker, coordinator, events|
+        consumer, attempts = joined_with_revoke_commit(broker, events)
+        consumer.unsubscribe
+        expect(attempts).to be == [{["t", 0] => 7}]
+        expect(coordinator.group("g").offsets[["t", 0]]).to be == 7
+        consumer.close
+      end
+    end
+
+    it "commits from on_revoked during close" do
+      gt_run do |broker, coordinator, events|
+        consumer, attempts = joined_with_revoke_commit(broker, events)
+        consumer.close
+        expect(attempts).to be == [{["t", 0] => 7}]
+        expect(coordinator.group("g").offsets[["t", 0]]).to be == 7
+        expect(consumer.closed?).to be == true
+        expect(ct_outcome {consumer.commit({["t", 0] => 8})}).to be_a(CK::ConsumerClosedError)
+      end
+    end
+
+    it "refuses everything but commit while close is revoking" do
+      gt_run do |broker, _coordinator, events|
+        consumer = gt_consumer(broker, "c1", enable_auto_commit: false)
+        seen = []
+        gt_subscribe(consumer, "c1", events, ["t"], on_revoked: lambda {|_parts|
+          seen << consumer.closed? << ct_outcome {consumer.poll(timeout: 0)}.class << ct_outcome {consumer.seek("t", 0, 1)}.class
+        })
+        raise "did not join" unless ct_until {consumer.group_state == :stable && !consumer.assignment.empty?}
+        consumer.close
+        expect(seen).to be == [true, CK::ConsumerClosedError, CK::ConsumerClosedError]
+      end
+    end
+  end
 end

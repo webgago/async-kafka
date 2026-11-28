@@ -247,10 +247,13 @@ end
 * **Commits** store "the next offset to read". Automatic commits store the positions the application has been
   handed (polled records, or a seek), every `auto_commit_interval`, on every rebalance and on close, so a record
   returned by `poll` counts as consumed while it is still being processed; commit what is really done yourself
-  with `commit(offsets)` (also from `on_revoked`). Unchanged offsets are never sent again. A commit from a member
+  with `commit(offsets)` (also from `on_revoked`, including the one that `close` runs: `commit` is the only call
+  that still works while `close` is revoking). Unchanged offsets are never sent again. A commit from a member
   that is not in the current generation raises `CommitFailedError`: the partitions belong to someone else now, and
   records returned by earlier polls that were not committed are processed again there. Retriable coordinator
-  errors are retried for `api_timeout` seconds. `commit` and `committed` also work with `assign` (no membership,
+  errors are retried for `api_timeout` seconds, always under the member id and generation the commit was issued
+  with (a rebalance meanwhile fails it with `CommitFailedError`), and a retry never overwrites a newer commit of the
+  same partition. `commit` and `committed` also work with `assign` (no membership,
   generation -1, like Java), and `assign` and `subscribe` exclude each other (`StateError`).
 * **Static membership** (`group_instance_id`): a member that restarts with the same id within `session_timeout`
   gets its partitions back without a rebalance (unless it is the group leader: the broker then rebalances once).

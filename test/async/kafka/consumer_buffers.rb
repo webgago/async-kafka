@@ -62,6 +62,22 @@ describe "Async::Kafka::Consumer::PartitionBuffer" do
     expect(position).to be == 8
   end
 
+  it "does not keep consumed records of a partly drained chunk referenced" do
+    buffer = CBUF::PartitionBuffer.new
+    chunk = cb_chunk((0...1000).to_a, bytes: 100_000)
+    buffer.push(chunk)
+    records, position = buffer.take(999)
+    expect(records.size).to be == 999
+    expect(position).to be == 999
+    expect([buffer.record_count, buffer.bytes]).to be == [1, 100]
+    # only the one record still to be delivered may be referenced by the buffer's chunk
+    expect(chunk.records.count {|r| !r.nil?}).to be == 1
+    records, position = buffer.take(5)
+    expect(records.map(&:offset)).to be == [999]
+    expect(position).to be == 1000
+    expect(buffer).to be(:empty?)
+  end
+
   it "returns no position when it is empty, and clear releases the accounting" do
     changes = [0, 0]
     buffer = CBUF::PartitionBuffer.new(on_change: ->(b, r) {changes[0] += b; changes[1] += r})
