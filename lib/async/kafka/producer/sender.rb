@@ -53,6 +53,7 @@ module Async
             sleep(pause) if pause.positive?
             batches = next_batches
             if batches.empty?
+              @producer.accumulator.deliver_sealed
               @wakeup.wait
               next
             end
@@ -64,6 +65,8 @@ module Async
               @wakeup.set
               @producer.wake
             end
+            # Only now, with the batches handed over: a partitioner hook may suspend this fiber.
+            @producer.accumulator.deliver_sealed
           end
         rescue StandardError => e
           @producer.fatal!(e)

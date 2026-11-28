@@ -183,3 +183,65 @@ describe "Async::Kafka::Producer connection setup" do
     end
   end
 end
+
+describe "Async::Kafka::Producer batch_sealed hook that suspends" do
+  def hook_partitioner(state)
+    partitioner = Object.new
+    partitioner.define_singleton_method(:call) {|**| 0}
+    partitioner.define_singleton_method(:batch_sealed) do |_topic, _partition|
+      state[:calls] += 1
+      state[:gate].wait if state[:gated]
+    end
+    partitioner
+  end
+
+  def release_hook(state)
+    state[:gated] = false
+    state[:gate].signal
+  end
+
+  it "releases the reservation of a record only once when its producer is cancelled inside the hook" do
+    state = {calls: 0, gated: true, gate: Async::Condition.new}
+    pt_run(topics: {"t" => 1}, idempotent: false, partitioner: hook_partitioner(state), max_batch_bytes: 300,
+      linger: 10, delivery_timeout: 60) do |producer, _broker, task|
+      first = producer.produce("t", "a" * 150)
+      second = task.async {producer.produce("t", "b" * 150)} # seals batch 1 -> hook suspends after registration
+      expect(pt_until {state[:calls] >= 1}).to be == true
+      second.stop
+      release_hook(state)
+      producer.flush(timeout: 3)
+      expect(first.wait(timeout: 3)).to be_a(PK::DeliveryReport)
+      sleep 0.05
+      # both records were registered and delivered: the counters are back to exactly zero
+      expect(producer.buffered_records).to be == 0
+      expect(producer.buffered_bytes).to be == 0
+    end
+  end
+
+  it "lets a produce to a new partition run while flush's hook is suspended" do
+    state = {calls: 0, gated: true, gate: Async::Condition.new}
+    pt_run(topics: {"t" => 3}, idempotent: false, partitioner: hook_partitioner(state), linger: 10,
+      delivery_timeout: 60) do |producer, _broker, task|
+      producer.produce("t", "a", partition: 0)
+      flusher = task.async {pt_outcome {producer.flush(timeout: 3)}} # seal_all, then the hook suspends
+      expect(pt_until {state[:calls] >= 1}).to be == true
+      outcome = pt_outcome {producer.produce("t", "b", partition: 2)} # a new queue while the hook is suspended
+      release_hook(state)
+      expect(flusher.wait).not.to be_a(StandardError)
+      expect(outcome).not.to be_a(StandardError)
+    end
+  end
+
+  it "does not stop a sender from sending while the hook of a linger-sealed batch is suspended" do
+    state = {calls: 0, gated: true, gate: Async::Condition.new}
+    pt_run(topics: {"t" => 3}, idempotent: false, partitioner: hook_partitioner(state), linger: 0.02,
+      delivery_timeout: 60) do |producer, broker|
+      handle = producer.produce("t", "a", partition: 0)
+      expect(pt_until {state[:calls] >= 1}).to be == true # sealed by the linger inside the sender
+      expect(pt_outcome {producer.produce("t", "b", partition: 2)}).to be_a(PK::DeliveryHandle)
+      release_hook(state)
+      expect(handle.wait(timeout: 3)).to be_a(PK::DeliveryReport)
+      expect(pt_values(broker).size).to be >= 1
+    end
+  end
+end
