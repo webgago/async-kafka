@@ -61,6 +61,7 @@ module Async
         end
 
         def bool(v)
+          raise EncodeError, "bool must be true or false, got #{v.inspect}" unless v == true || v == false
           @buf << (v ? "\x01" : "\x00")
           self
         end

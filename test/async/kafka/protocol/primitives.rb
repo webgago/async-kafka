@@ -49,6 +49,12 @@ describe "Protocol primitives" do
     reads("bool true", "01", true, &:bool)
     reads("bool false", "00", false, &:bool)
 
+    it "accepts only true and false as bool" do
+      [nil, 0, 1, "false", "true", :true].each do |bad|
+        expect {wire {|e| e.bool(bad)}}.to raise_exception(Protocol::EncodeError)
+      end
+    end
+
     it "rejects out-of-range values" do
       expect {wire {|e| e.int8(128)}}.to raise_exception(Protocol::EncodeError)
       expect {wire {|e| e.int16(40_000)}}.to raise_exception(Protocol::EncodeError)
