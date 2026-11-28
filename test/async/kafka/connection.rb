@@ -219,6 +219,38 @@ describe "Async::Kafka::Connection" do
     end
   end
 
+  it "rejects a non-positive or non-Integer max_in_flight instead of hanging on connect" do
+    [0, -1, 2.5, nil].each do |bad|
+      expect {AKC::Connection.new("127.0.0.1", 1, max_in_flight: bad)}.to raise_exception(ArgumentError)
+    end
+  end
+
+  it "reports request_sent? false when the deadline expires waiting for the write mutex" do
+    FakeBroker.run do |broker, task|
+      conn = connection_to(broker, request_timeout_overhead: 0.05).connect
+      mutex = conn.instance_variable_get(:@write_mutex)
+      held = Thread::Queue.new
+      holder = task.async {mutex.synchronize {held << 1; sleep 3}}
+      held.pop
+      error = outcome {task.with_timeout(2) {conn.request(MetadataRequestFor.call, timeout: 0.05)}}
+      holder.stop
+      expect(error).to be_a(AKC::RequestTimeoutError)
+      expect(broker.requests.count {|r| r.api_key == 3}).to be == 0
+      expect(error.request_sent?).to be == false
+      expect(error.retriable?).to be == true
+    end
+  end
+
+  it "keeps request_sent? true when the request was written and the response never came" do
+    FakeBroker.run do |broker|
+      broker.on(3) {FakeBroker::Hang.new}
+      conn = connection_to(broker, request_timeout_overhead: 0.05).connect
+      error = outcome {conn.request(MetadataRequestFor.call, timeout: 0.05)}
+      expect(error).to be_a(AKC::RequestTimeoutError)
+      expect(error.request_sent?).to be == true
+    end
+  end
+
   it "fails requests waiting on a connection that is closed under them" do
     FakeBroker.run do |broker, task|
       broker.on(3) {FakeBroker::Hang.new}

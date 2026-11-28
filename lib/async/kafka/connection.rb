@@ -38,10 +38,16 @@ module Async
       class DeadlineExceeded < StandardError; end
       private_constant :DeadlineExceeded
 
-      Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot)
+      Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot, :write_started)
       private_constant :Pending
 
       attr_reader :host, :port, :node_id, :client_id, :versions
+
+      # A non-positive window would make every request wait forever for a semaphore slot.
+      def self.validate_max_in_flight!(value)
+        return value if value.is_a?(Integer) && value >= 1
+        raise ArgumentError, "max_in_flight must be an Integer >= 1, got #{value.inspect}"
+      end
 
       def initialize(host, port, node_id: nil, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
         request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: MAX_FRAME_SIZE, parent: nil)
@@ -54,6 +60,7 @@ module Async
         @request_timeout_overhead = request_timeout_overhead
         @max_frame_size = max_frame_size
         @parent = parent
+        self.class.validate_max_in_flight!(max_in_flight)
         @semaphore = Async::Semaphore.new(max_in_flight)
         @connect_mutex = Mutex.new
         @write_mutex = Mutex.new
@@ -195,7 +202,10 @@ module Async
       rescue DeadlineExceeded
         error = RequestTimeoutError.new(
           "#{ClientVersions.api_name(api_key)} v#{version} request to #{address} timed out after #{deadline}s; " \
-          "closing the connection", host: @host, port: @port
+          "closing the connection", host: @host, port: @port,
+          # A deadline that expired before the first byte was handed to the socket (e.g. while queued behind a
+          # stalled writer on the write mutex) means the broker cannot have seen the request: safe to retry.
+          request_sent: pending.write_started ? true : false
         )
         terminate(error)
         raise error
@@ -230,6 +240,7 @@ module Async
           frame = Protocol::Framing.frame(header.encode(header_version) + body)
           @in_flight[id] = pending if track
           begin
+            pending.write_started = true
             @io.write(frame)
           rescue IOError, SystemCallError => e
             error = ConnectionError.new("write to #{address} failed: #{e.message}", host: @host, port: @port)
