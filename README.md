@@ -381,8 +381,12 @@ do `rescue_from Interrupt` handlers see the signal. Works with `--forked`, `--th
 Switching the commit mode: the `commit:` option, or `ASYNC_KAFKA_COMMIT=batch|message` in the environment, which is
 honoured only when the script passes no `commit:` itself (`kafka_defaults commit:` counts as a default, the variable
 wins over it). A `--commit` flag on the runner command line would need a change in async-runner. Bootstrap servers:
-`bootstrap_servers:`, `kafka_defaults`, or `KAFKA_BOOTSTRAP_SERVERS`. See `examples/consume.rb` (runner) and
-`examples/consume_standalone.rb` (core API). The runner gem is an optional bundler group for the tests:
+`bootstrap_servers:`, `kafka_defaults`, or `KAFKA_BOOTSTRAP_SERVERS`. Run it with `bundle exec async-runner run --count 2 --jobs 10 -f examples/consume.rb` (or `./examples/consume.rb`, whose shebang
+does the same, but `--count` then defaults to the number of CPUs: one instance per core, so pass the flags when
+you want fewer). With `static: true` an instance that stops does not leave the group: its partitions wait for its
+return, or for `session_timeout` (45 s by default), so changing `--count` between runs shows up as idle partitions for
+that long. See `examples/consume.rb` (runner) and `examples/consume_standalone.rb` (core API; it turns SIGTERM
+into the Interrupt that triggers the graceful shutdown). The runner gem is an optional bundler group for the tests:
 `bundle config set --local with runner && bundle install` (`ASYNC_RUNNER_PATH=/path` uses a local checkout).
 
 ## Tests
