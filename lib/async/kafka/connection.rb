@@ -324,8 +324,13 @@ module Async
         @in_flight.clear
         pendings.each {|pending| pending.slot << [:error, error.dup]}
         reader = @reader
-        reader.stop if reader && !reader.equal?(Async::Task.current?)
-        close_quietly(@io)
+        begin
+          reader.stop if reader && !reader.equal?(Async::Task.current?)
+        ensure
+          # Also when this fiber is itself being stopped (a cancelled request terminates its connection): the
+          # socket must never stay open on a connection that is already marked closed.
+          close_quietly(@io)
+        end
         true
       end
 
