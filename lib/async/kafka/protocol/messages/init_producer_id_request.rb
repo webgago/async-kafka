@@ -41,6 +41,8 @@ module Async
 
           def write(enc, version)
             flexible = version >= 2
+            raise EncodeError, "InitProducerIdRequest.producer_id is not supported by version #{version}" if version < 3 && @producer_id != -1
+            raise EncodeError, "InitProducerIdRequest.producer_epoch is not supported by version #{version}" if version < 3 && @producer_epoch != -1
             flexible ? enc.compact_nullable_string(@transactional_id) : enc.nullable_string(@transactional_id)
             enc.int32(@transaction_timeout_ms)
             if version >= 3

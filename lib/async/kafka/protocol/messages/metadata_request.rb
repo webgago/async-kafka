@@ -81,6 +81,9 @@ module Async
 
           def write(enc, version)
             flexible = version >= 9
+            raise EncodeError, "MetadataRequest.allow_auto_topic_creation is not supported by version #{version}" if version < 4 && @allow_auto_topic_creation != true
+            raise EncodeError, "MetadataRequest.include_cluster_authorized_operations is not supported by version #{version}" if (version < 8 || version > 10) && @include_cluster_authorized_operations != false
+            raise EncodeError, "MetadataRequest.include_topic_authorized_operations is not supported by version #{version}" if version < 8 && @include_topic_authorized_operations != false
             list = @topics
             if enc.array_header(list, flexible, (version >= 1))
               list.each do |item|

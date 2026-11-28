@@ -82,6 +82,9 @@ module Async
 
             def write(enc, version)
               flexible = version >= 3
+              raise EncodeError, "SupportedFeatureKey.name is not supported by version #{version}" if version < 3 && @name != ""
+              raise EncodeError, "SupportedFeatureKey.min_version is not supported by version #{version}" if version < 3 && @min_version != 0
+              raise EncodeError, "SupportedFeatureKey.max_version is not supported by version #{version}" if version < 3 && @max_version != 0
               if version >= 3
                 flexible ? enc.compact_string(@name) : enc.string(@name)
               end
@@ -134,6 +137,9 @@ module Async
 
             def write(enc, version)
               flexible = version >= 3
+              raise EncodeError, "FinalizedFeatureKey.name is not supported by version #{version}" if version < 3 && @name != ""
+              raise EncodeError, "FinalizedFeatureKey.max_version_level is not supported by version #{version}" if version < 3 && @max_version_level != 0
+              raise EncodeError, "FinalizedFeatureKey.min_version_level is not supported by version #{version}" if version < 3 && @min_version_level != 0
               if version >= 3
                 flexible ? enc.compact_string(@name) : enc.string(@name)
               end

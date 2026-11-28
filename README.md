@@ -24,17 +24,23 @@ derived from Apache-2.0 licensed definitions; see `NOTICE`.
 
 `Async::Kafka::RecordBatch` encodes and decodes Kafka RecordBatch v2 (magic 2) with a pure-Ruby CRC-32C
 (`Async::Kafka::CRC32C`, slice-by-8) and pluggable compression (`Async::Kafka::Compression`). Gzip is built in;
-register snappy, lz4 or zstd yourself:
+register snappy, lz4 or zstd yourself, for example zstd with the `zstd-ruby` gem:
 
 ```ruby
-Async::Kafka::Compression.register(:snappy, id: 2) do |codec|
-  codec.compress {|data| Snappy.deflate(data)}
-  codec.decompress {|data| Snappy.inflate(data)}
+Async::Kafka::Compression.register(:zstd, id: 4) do |codec|
+  codec.compress {|data| Zstd.compress(data)}
+  codec.decompress {|data| Zstd.decompress(data)}
 end
 
 bytes = Async::Kafka::RecordBatch.build([Async::Kafka::Record.new(key: "k", value: "v")], compression: :gzip)
 Async::Kafka::RecordBatch.decode_all(fetch_records_bytes) # => {batches: [...], partial: false}
 ```
+
+Snappy needs care: Kafka's Java client frames snappy batches with the Xerial `SnappyOutputStream` format (a
+`0x82 "SNAPPY" 0x00` header with two version words, then blocks that each carry a 4-byte big-endian length),
+not with a bare snappy block. A snappy codec therefore has to write and strip that framing around the gem's
+raw `deflate`/`inflate`; plain `Snappy.inflate` cannot read batches produced by the Java client. This library
+ships no snappy helper and has not been verified against a real Xerial payload.
 
 `decode_all` skips a trailing truncated batch (`partial: true`), raises `Protocol::CorruptBatchError` on a CRC
 mismatch and enforces a decompressed-size limit (256 MiB by default).
@@ -106,7 +112,10 @@ end
   idempotence at most one request per partition is in flight; with it up to `max_in_flight` (5), and a retried
   batch is resent byte for byte (same producer id, epoch and sequence) before any later batch.
 * Retriable errors refresh the metadata (once for many concurrent failures) and retry with jittered backoff
-  until `delivery_timeout`, then the records fail with `DeliveryTimeoutError` (carrying `last_error`).
+  until `delivery_timeout`, then the records fail with `DeliveryTimeoutError` (carrying `last_error`). The limit
+  holds for a batch in flight too: its request is abandoned when the batch's budget is spent, which closes that
+  connection like a request timeout does and leaves the batch's outcome unknown (an idempotent producer then
+  renews its producer id).
   Non-retriable errors fail only the records of that batch, with the matching `Async::Kafka::Errors::*` class.
 * A request whose outcome is unknown (the connection broke after it was sent): with idempotence it is resent
   and the broker's duplicate detection keeps exactly-once per partition; without it `retry_ambiguous: true`
@@ -124,7 +133,8 @@ end
   settles. The producer's fibers are transient children of the task that created it.
 
 Topics are not auto-created: producing to an unknown topic waits up to `metadata_wait` seconds (default 60) for
-it to appear, then raises `Errors::UnknownTopicOrPartition`.
+it to appear (the metadata request itself counts against that time; the first attempt always runs), then raises
+`Errors::UnknownTopicOrPartition`, or `RequestTimeoutError` if the brokers did not answer in time.
 
 ## Consumer
 

@@ -39,6 +39,9 @@ module Async
 
           def write(enc, version)
             flexible = version >= 3
+            raise EncodeError, "FindCoordinatorRequest.key is not supported by version #{version}" if version > 3 && @key != ""
+            raise EncodeError, "FindCoordinatorRequest.key_type is not supported by version #{version}" if version < 1 && @key_type != 0
+            raise EncodeError, "FindCoordinatorRequest.coordinator_keys is not supported by version #{version}" if version < 4 && !@coordinator_keys.to_a.empty?
             if version <= 3
               flexible ? enc.compact_string(@key) : enc.string(@key)
             end

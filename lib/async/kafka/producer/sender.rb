@@ -81,11 +81,13 @@ module Async
           version = connection.version_for(PRODUCE)
           request = build_request(batches)
           if @producer.acks.zero?
-            connection.request(request, version: version, response: false)
+            within_delivery_budget(batches) {connection.request(request, version: version, response: false)}
             acknowledge_unconfirmed(batches)
           else
-            handle_response(batches, connection.request(request, version: version))
+            handle_response(batches, within_delivery_budget(batches) {connection.request(request, version: version)})
           end
+        rescue DeliveryBudgetExceeded
+          budget_exhausted(batches)
         rescue ConnectionError => e
           connection_failed(batches, e)
         rescue UnsupportedVersionError => e
@@ -94,6 +96,29 @@ module Async
           batches.each {|batch| retry_or_fail(batch, e, refresh: true)}
         rescue StandardError => e
           @producer.fatal!(e)
+        end
+
+        class DeliveryBudgetExceeded < StandardError; end
+        private_constant :DeliveryBudgetExceeded
+
+        # delivery_timeout also covers the time in flight: a request is abandoned (which closes the connection,
+        # exactly like a request timeout) once the batch that is closest to its deadline has used up its budget.
+        def within_delivery_budget(batches)
+          budget = batches.map {|batch| batch.created_at + @producer.delivery_timeout}.min - clock
+          raise DeliveryBudgetExceeded if budget <= 0
+          Async::Task.current.with_timeout(budget, DeliveryBudgetExceeded) {yield}
+        end
+
+        # The request was abandoned, so its outcome is unknown. Batches past their delivery_timeout fail with it
+        # (and, as for any batch that may have reached the broker, a sequenced one resets the producer id); the
+        # rest are handled like the failure of a request whose connection broke.
+        def budget_exhausted(batches)
+          now = clock
+          expired, alive = batches.partition {|batch| now - batch.created_at >= @producer.delivery_timeout}
+          expired.each {|batch| fail_batch(batch, @producer.delivery_timeout_error(batch), applied: :unknown)}
+          return if alive.empty?
+          connection_failed(alive, ConnectionClosedError.new("a Produce request to broker #{@node_id} was abandoned " \
+            "because a batch in it ran out of delivery_timeout"))
         end
 
         def build_request(batches)

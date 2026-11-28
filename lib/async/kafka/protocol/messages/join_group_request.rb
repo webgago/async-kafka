@@ -85,6 +85,7 @@ module Async
 
           def write(enc, version)
             flexible = version >= 6
+            raise EncodeError, "JoinGroupRequest.group_instance_id is not supported by version #{version}" if version < 5 && !@group_instance_id.nil?
             flexible ? enc.compact_string(@group_id) : enc.string(@group_id)
             enc.int32(@session_timeout_ms)
             enc.int32(@rebalance_timeout_ms)

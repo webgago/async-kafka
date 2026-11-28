@@ -42,6 +42,8 @@ module Async
 
             def write(enc, version)
               flexible = version >= 4
+              raise EncodeError, "MemberIdentity.member_id is not supported by version #{version}" if version < 3 && @member_id != ""
+              raise EncodeError, "MemberIdentity.group_instance_id is not supported by version #{version}" if version < 3 && !@group_instance_id.nil?
               if version >= 3
                 flexible ? enc.compact_string(@member_id) : enc.string(@member_id)
               end
@@ -91,6 +93,8 @@ module Async
 
           def write(enc, version)
             flexible = version >= 4
+            raise EncodeError, "LeaveGroupRequest.member_id is not supported by version #{version}" if version > 2 && @member_id != ""
+            raise EncodeError, "LeaveGroupRequest.members is not supported by version #{version}" if version < 3 && !@members.to_a.empty?
             flexible ? enc.compact_string(@group_id) : enc.string(@group_id)
             if version <= 2
               flexible ? enc.compact_string(@member_id) : enc.string(@member_id)
