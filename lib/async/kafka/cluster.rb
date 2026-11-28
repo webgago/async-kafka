@@ -76,6 +76,7 @@ module Async
         @full = false
         @full_fetched_at = nil
         @flight = nil
+        @parent = parent
         @pool = ConnectionPool.new do |host, port, node_id|
           Connection.new(host, port, node_id: node_id, client_id: client_id, socket_factory: socket_factory,
             connect_timeout: connect_timeout, request_timeout_overhead: request_timeout_overhead,
@@ -184,8 +185,18 @@ module Async
         covered && age(@metadata) < @metadata_min_age
       end
 
+      # The fetch runs in a task of its own, not in the caller's fiber: a refresh holds the shared :normal
+      # connection, and cancelling a caller mid-request (a closing consumer group member, a producer's wait)
+      # would terminate that connection and fail every unrelated request in flight on it. The caller only waits
+      # for the flight, so cancelling it merely stops the waiting; the refresh finishes and caches its answer.
       def run_refresh(topics)
         flight = @flight = Flight.new(topics)
+        owner = @parent&.alive? ? @parent : Async::Task.current
+        owner.async(annotation: "kafka metadata refresh") {fly(flight, topics)}
+        flight.wait
+      end
+
+      def fly(flight, topics)
         completed = false
         begin
           update = ClusterMetadata.from_response(fetch_metadata(topics), fetched_at: @clock.call)
@@ -200,11 +211,9 @@ module Async
           drop_moved_brokers(previous, @metadata)
           completed = true
           flight.finish(value: @metadata)
-          @metadata
         rescue StandardError => e
           completed = true
-          flight.finish(error: e)
-          raise
+          flight.finish(error: e) # the waiters re-raise it; nobody may be waiting any more
         ensure
           flight.finish(error: Error.new("metadata refresh was interrupted")) unless completed
           # A woken waiter may already have started the next flight; only clear our own.

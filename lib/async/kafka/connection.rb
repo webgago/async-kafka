@@ -46,7 +46,7 @@ module Async
       class DeadlineExceeded < StandardError; end
       private_constant :DeadlineExceeded
 
-      Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot, :write_started)
+      Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot, :write_started, :on_write)
       private_constant :Pending
 
       # A request parked during re-authentication: `go` releases it (:go or :closed), `written` tells the replay
@@ -150,13 +150,17 @@ module Async
       #
       # With `response: false` the request is written and nothing is read back (for the few requests the broker
       # never answers, such as Produce with acks=0); returns nil once the frame is on the socket.
-      def request(message, version: nil, timeout: nil, response: true, budget: nil)
+      #
+      # `on_write`, when given, is called (without arguments) right before the first byte of the frame is handed
+      # to the socket: callers that abandon the request from the outside (a delivery budget) use it to tell
+      # whether the broker may have seen it.
+      def request(message, version: nil, timeout: nil, response: true, budget: nil, on_write: nil)
         limit = budget && Deadline::CLOCK.call + budget
         what = "#{ClientVersions.api_name(message.class::API_KEY)} request to #{address}"
         Deadline.within(left(limit), "#{what} exceeded its #{budget}s budget while connecting") {connect}
         version ||= version_for(message.class)
-        return perform(message, version, timeout, limit, budget) if response
-        send_without_response(message, version, timeout, limit, budget)
+        return perform(message, version, timeout, limit, budget, on_write) if response
+        send_without_response(message, version, timeout, limit, budget, on_write)
       end
 
       # Highest version of `request_class` both sides support, optionally capped.
@@ -240,7 +244,7 @@ module Async
       # `gated: false` is for the SASL exchange itself, which must run while ordinary requests are held back.
       # `limit` is the absolute end of the caller's budget (nil: none): it bounds the wait parked behind a
       # re-authentication, the wait for an in-flight slot and the wire time together.
-      def perform(message, version, timeout, limit, budget = nil, gated: true)
+      def perform(message, version, timeout, limit, budget = nil, on_write = nil, gated: true)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
@@ -252,7 +256,7 @@ module Async
           begin
             raise_closed! if @closed
             pending = Pending.new(nil, api_key, version, Protocol::Messages::REGISTRY.fetch(api_key)[:response],
-              Protocol::ResponseHeader.version_for(api_key, version), Thread::Queue.new)
+              Protocol::ResponseHeader.version_for(api_key, version), Thread::Queue.new, false, on_write)
             deadline = deadline_for(message, timeout, limit, "#{what} exceeded its #{budget}s budget before it was sent")
             exchange(pending, api_key, version, body, deadline, ticket)
           ensure
@@ -261,12 +265,12 @@ module Async
         end
       end
 
-      def send_without_response(message, version, timeout, limit, budget = nil)
+      def send_without_response(message, version, timeout, limit, budget = nil, on_write = nil)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
         what = "write of #{ClientVersions.api_name(api_key)} to #{address}"
-        pending = Pending.new(nil, api_key, version, nil, nil, nil)
+        pending = Pending.new(nil, api_key, version, nil, nil, nil, false, on_write)
         deadline = nil
         admitted(true, limit, "#{what} exceeded its #{budget}s budget parked behind a re-authentication") do |ticket|
           deadline = deadline_for(message, timeout, limit, "#{what} exceeded its #{budget}s budget before it was sent")
@@ -278,7 +282,9 @@ module Async
       rescue DeadlineExceeded
         error = RequestTimeoutError.new(
           "#{ClientVersions.api_name(api_key)} v#{version} write to #{address} timed out after #{deadline}s; " \
-          "closing the connection", host: @host, port: @port
+          "closing the connection", host: @host, port: @port,
+          # Nothing handed to the socket yet (still queued behind the write mutex): the broker cannot have seen it.
+          request_sent: pending.write_started ? true : false
         )
         terminate(error)
         raise error
@@ -344,6 +350,7 @@ module Async
           @in_flight[id] = pending if track
           begin
             pending.write_started = true
+            pending.on_write&.call
             @io.write(frame)
           rescue IOError, SystemCallError => e
             error = ConnectionError.new("write to #{address} failed: #{e.message}", host: @host, port: @port)
@@ -480,7 +487,12 @@ module Async
         @close_error = error
         pendings = @in_flight.values
         @in_flight.clear
-        pendings.each {|pending| pending.slot << [:error, error.dup]}
+        # Each request's copy states whether *that* request may have reached the broker, not the originator's flag
+        # (e.g. an unsent request timing out must not make an already-written one look safe to retry).
+        pendings.each do |pending|
+          copy = error.is_a?(ConnectionError) ? error.with_request_sent(pending.write_started) : error.dup
+          pending.slot << [:error, copy]
+        end
         parked, @parked = @parked, []
         parked.each {|ticket| ticket.go << :closed}
         current = Async::Task.current?

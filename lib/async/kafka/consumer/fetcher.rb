@@ -115,9 +115,10 @@ module Async
         end
 
         # seek_to_beginning / seek_to_end: lazy, resolved by the next fetch (strategy :earliest / :latest).
+        # Every partition is resolved before any is changed: a call that raises for an unassigned one touches none.
         def reset(tps, strategy)
-          tps.each do |tp|
-            state = state_for(tp)
+          states = tps.map {|tp| state_for(tp)}
+          states.each do |state|
             state.reset_to(strategy)
             state.committable = true
           end

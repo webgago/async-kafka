@@ -167,7 +167,7 @@ module Async
           max_records: max_buffered_records, max_bytes: max_buffered_bytes, delivery_timeout: delivery_timeout,
           compression: compression, clock: clock, wake: -> {@wakeup.set}, leader_lookup: method(:leader_of),
           on_batch_sealed: @partitioner.respond_to?(:batch_sealed) ? @partitioner.method(:batch_sealed) : nil,
-          on_settled: method(:entry_settled))
+          on_settled: method(:entry_settled), logger: @logger)
         @senders = {}
         @known_topics = Set.new
         @refresh_topics = Set.new
@@ -762,10 +762,15 @@ module Async
         unless @callback_task.equal?(Async::Task.current?)
           wait_callbacks ? @callback_task.wait : @callback_task.stop
         end
-        @cluster.close if @owns_cluster
       ensure
-        @close_done = true
-        @close_signal.signal
+        # The owned connections are released even when the closer was cancelled while the callback fiber was
+        # still draining (otherwise the sockets would leak: later close calls return as soon as @close_done is set).
+        begin
+          @cluster.close if @owns_cluster
+        ensure
+          @close_done = true
+          @close_signal.signal
+        end
       end
     end
   end

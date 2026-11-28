@@ -83,14 +83,20 @@ module Async
           connection, version = connect_for(batches)
           return unless connection
           request = build_request(batches)
+          written = false # set once the connection starts writing the frame: from then on the broker may have it
+          on_write = -> {written = true}
           if @producer.acks.zero?
-            within_delivery_budget(batches) {connection.request(request, version: version, response: false)}
+            within_delivery_budget(batches) do
+              connection.request(request, version: version, response: false, on_write: on_write)
+            end
             acknowledge_unconfirmed(batches)
           else
-            handle_response(batches, within_delivery_budget(batches) {connection.request(request, version: version)})
+            handle_response(batches, within_delivery_budget(batches) do
+              connection.request(request, version: version, on_write: on_write)
+            end)
           end
         rescue DeliveryBudgetExceeded
-          budget_exhausted(batches)
+          budget_exhausted(batches, sent: written)
         rescue ConnectionError => e
           connection_failed(batches, e)
         rescue UnsupportedVersionError => e
@@ -135,7 +141,9 @@ module Async
         # The request was abandoned, so its outcome is unknown. Batches past their delivery_timeout fail with it
         # (and, as for any batch that may have reached the broker, a sequenced one resets the producer id); the
         # rest are handled like the failure of a request whose connection broke.
-        # `sent: false` is the budget running out before the request was written (while connecting).
+        # `sent: false` is the budget running out before the request was written (while connecting, or while it
+        # was still queued for an in-flight slot or the connection's write lock): the broker cannot have seen it,
+        # so expired batches fail as plain delivery timeouts (not ambiguous) and the others are simply retried.
         def budget_exhausted(batches, sent: true)
           now = clock
           expired, alive = batches.partition {|batch| now - batch.created_at >= @producer.delivery_timeout}
