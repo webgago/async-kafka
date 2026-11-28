@@ -279,6 +279,23 @@ describe "Async::Kafka::RecordBatch" do
     end
   end
 
+  describe "explicit record offsets" do
+    it "rejects offsets that do not increase" do
+      mixed = [{key: "a", value: "1", offset: 14, timestamp: 1}, {key: "b", value: "2", timestamp: 1}]
+      expect {RB.build(mixed, base_offset: 10)}.to raise_exception(Proto::EncodeError, message: be =~ /monotonically/)
+      duplicate = [{value: "1", offset: 12, timestamp: 1}, {value: "2", offset: 12, timestamp: 1}]
+      expect {RB.build(duplicate, base_offset: 10)}.to raise_exception(Proto::EncodeError)
+      below_base = [{value: "1", offset: 9, timestamp: 1}]
+      expect {RB.build(below_base, base_offset: 10)}.to raise_exception(Proto::EncodeError)
+    end
+
+    it "still allows gaps, as after compaction" do
+      gaps = [{value: "1", offset: 10, timestamp: 1}, {value: "2", offset: 15, timestamp: 1}]
+      batch = RB.decode(RB.build(gaps, base_offset: 10))
+      expect(batch.records.map(&:offset)).to be == [10, 15]
+    end
+  end
+
   describe "corruption" do
     it "raises CorruptBatchError when any single CRC-covered byte is flipped" do
       bytes = RB.build(sample(3, headers: [%w[h v]]))
