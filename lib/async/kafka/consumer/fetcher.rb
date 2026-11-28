@@ -67,6 +67,7 @@ module Async
           @unavailable_refresh_at = 0
           @closed = false
           @fatal = nil
+          @reported = []
           @root = parent.async(transient: true, annotation: "kafka consumer") {run}
         end
 
@@ -182,7 +183,7 @@ module Async
           loop do
             check_open!
             seen = @events.version
-            error = @positions.pop_error
+            error = @reported.shift || @positions.pop_error
             raise error if error
             records = take(max_records)
             return records unless records.empty?
@@ -199,6 +200,14 @@ module Async
         def check_open!
           raise ConsumerClosedError, "the consumer is closed" if @closed
           raise surface_fatal if @fatal
+        end
+
+        # Makes the next `poll` raise `error` once (a problem that belongs to no partition, e.g. a subscribed topic
+        # the consumer may not read); the consumer stays usable. The same error is not queued twice.
+        def report_error(error)
+          return if @reported.any? {|e| e.class == error.class && e.message == error.message}
+          @reported << error
+          @events.notify
         end
 
         # The fatal error (if any) and whether it was ever raised to the application.
