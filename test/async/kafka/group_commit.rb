@@ -455,6 +455,20 @@ describe "Async::Kafka::Consumer groups: offsets" do
       end
     end
 
+    it "keeps the metadata refresh between coordinator lookup attempts inside the lookup's deadline" do
+      # No broker is reachable and the refresh between two attempts stalls far longer than the deadline.
+      cluster = Object.new
+      def cluster.brokers = raise(CK::NoBrokerAvailableError.new([["h:1", CK::ConnectionError.new("down")]]))
+      def cluster.refresh_metadata!(**) = sleep(2.0)
+      def cluster.close_owner_connections(*) = nil
+      settings = Struct.new(:retry_backoff, :retry_backoff_max, :clock, :random)
+        .new(0.01, 0.01, CK::Retry::MONOTONIC_CLOCK, Random.new(1))
+      coordinator = CK::Consumer::Group::Coordinator.new(cluster: cluster, group_id: "g", settings: settings)
+      started = now
+      Sync {expect(ct_outcome {coordinator.ensure!(deadline: 0.2)}).to be_a(StandardError)}
+      expect(now - started).to be < 0.6
+    end
+
     it "gives commit only what is left of api_timeout after a slow, successful coordinator lookup" do
       gt_run do |broker, coordinator, _events, _task|
         consumer = gt_consumer(broker, "c1", api_timeout: 0.5, request_timeout_overhead: 1)

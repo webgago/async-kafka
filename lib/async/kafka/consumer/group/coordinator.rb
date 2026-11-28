@@ -168,7 +168,7 @@ module Async
               node = Retry.run(retries: attempts ? attempts - 1 : Float::INFINITY, deadline: deadline,
                 initial_backoff: @settings.retry_backoff, max_backoff: @settings.retry_backoff_max, jitter: 0.2,
                 idempotent: true, clock: @settings.clock, random: @settings.random,
-                on_retry: method(:lookup_retry)) {find_once(limit)}
+                on_retry: ->(error, attempt, delay) {lookup_retry(error, attempt, delay, limit)}) {find_once(limit)}
               @node_id = node
               @lookups += 1
               done = true
@@ -184,13 +184,16 @@ module Async
             end
           end
 
-          def lookup_retry(error, _attempt, _delay)
+          # The refresh between two attempts counts against the lookup's deadline (`limit`) like the attempts do.
+          def lookup_retry(error, _attempt, _delay, limit = nil)
             Console.debug(self, "coordinator lookup for group #{@group_id.inspect} failed: #{error.class}: #{error.message}")
             return unless error.is_a?(NoBrokerAvailableError)
             begin
-              @cluster.refresh_metadata!(force: true)
+              Deadline.within(left(limit), "refreshing the metadata for the coordinator lookup of group #{@group_id.inspect}") do
+                @cluster.refresh_metadata!(force: true)
+              end
             rescue ConnectionError, NoBrokerAvailableError
-              nil
+              nil # includes Deadline::Exceeded: Retry.run sees the spent deadline and stops
             end
           end
 
