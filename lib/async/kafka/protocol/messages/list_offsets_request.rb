@@ -127,6 +127,7 @@ module Async
 
           def write(enc, version)
             flexible = version >= 6
+            raise EncodeError, "ListOffsetsRequest.isolation_level is not supported by version #{version}" if version < 2 && @isolation_level != 0
             enc.int32(@replica_id)
             if version >= 2
               enc.int8(@isolation_level)

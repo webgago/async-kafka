@@ -104,6 +104,7 @@ module Async
         def compact_string(v)
           raise EncodeError, "nil given for non-nullable compact string" if v.nil?
           s = text(v)
+          raise EncodeError, "string of #{s.bytesize} bytes exceeds 32767" if s.bytesize > 0x7fff
           uvarint(s.bytesize + 1)
           raw(s)
         end

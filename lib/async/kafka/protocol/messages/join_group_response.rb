@@ -95,6 +95,7 @@ module Async
 
           def write(enc, version)
             flexible = version >= 6
+            raise EncodeError, "JoinGroupResponse.skip_assignment is not supported by version #{version}" if version < 9 && @skip_assignment != false
             enc.int32(@throttle_time_ms)
             enc.int16(@error_code)
             enc.int32(@generation_id)

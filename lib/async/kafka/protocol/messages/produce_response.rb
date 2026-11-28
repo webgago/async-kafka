@@ -40,6 +40,8 @@ module Async
 
             def write(enc, version)
               flexible = version >= 9
+              raise EncodeError, "BatchIndexAndErrorMessage.batch_index is not supported by version #{version}" if version < 8 && @batch_index != 0
+              raise EncodeError, "BatchIndexAndErrorMessage.batch_index_error_message is not supported by version #{version}" if version < 8 && !@batch_index_error_message.nil?
               if version >= 8
                 enc.int32(@batch_index)
               end
@@ -84,6 +86,8 @@ module Async
 
             def write(enc, version)
               flexible = version >= 9
+              raise EncodeError, "LeaderIdAndEpoch.leader_id is not supported by version #{version}" if version < 10 && @leader_id != -1
+              raise EncodeError, "LeaderIdAndEpoch.leader_epoch is not supported by version #{version}" if version < 10 && @leader_epoch != -1
               if version >= 10
                 enc.int32(@leader_id)
               end
@@ -140,6 +144,7 @@ module Async
 
             def write(enc, version)
               flexible = version >= 9
+              raise EncodeError, "PartitionProduceResponse.current_leader is not supported by version #{version}" if version < 10 && @current_leader != LeaderIdAndEpoch.new
               enc.int32(@index)
               enc.int16(@error_code)
               enc.int64(@base_offset)
@@ -264,6 +269,10 @@ module Async
 
             def write(enc, version)
               flexible = version >= 9
+              raise EncodeError, "NodeEndpoint.node_id is not supported by version #{version}" if version < 10 && @node_id != 0
+              raise EncodeError, "NodeEndpoint.host is not supported by version #{version}" if version < 10 && @host != ""
+              raise EncodeError, "NodeEndpoint.port is not supported by version #{version}" if version < 10 && @port != 0
+              raise EncodeError, "NodeEndpoint.rack is not supported by version #{version}" if version < 10 && !@rack.nil?
               if version >= 10
                 enc.int32(@node_id)
               end
@@ -319,6 +328,7 @@ module Async
 
           def write(enc, version)
             flexible = version >= 9
+            raise EncodeError, "ProduceResponse.node_endpoints is not supported by version #{version}" if version < 10 && !@node_endpoints.to_a.empty?
             list = @responses
             if enc.array_header(list, flexible, false)
               list.each do |item|

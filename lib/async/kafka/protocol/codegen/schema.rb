@@ -57,12 +57,22 @@ module Async
           first <= last ? first..last : nil
         end
 
+        # `range` without the versions in `cut`; nil when nothing is left. A cut from the middle would leave
+        # two ranges, which no schema needs, so it is rejected.
+        def self.subtract(range, cut)
+          return range if range.nil? || cut.nil?
+          before = cut.begin > range.begin ? range.begin..(cut.begin - 1) : nil
+          after = cut.end && (range.end.nil? || cut.end < range.end) ? (cut.end + 1)..range.end : nil
+          raise SchemaError, "versions #{range} minus #{cut} is not a single range" if before && after
+          before || after
+        end
+
         def self.snake_case(name)
           name.gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
         end
 
         Field = Struct.new(:name, :ruby_name, :type, :array, :versions, :nullable_versions, :flexible_versions,
-          :tag, :tagged_versions, :default, :struct, keyword_init: true) do
+          :tag, :tagged_versions, :default, :struct, :ignorable, :ordinary_versions, keyword_init: true) do
           def tagged? = !tag.nil?
           def primitive? = struct.nil?
         end
@@ -140,11 +150,27 @@ module Async
             tag = json["tag"]
             fail!("field #{name}: tag without taggedVersions") if tag && !json.key?("taggedVersions")
             fail!("field #{name}: no versions") unless json.key?("versions")
+            versions = Codegen.parse_versions(json["versions"])
+            tagged_versions = Codegen.parse_versions(json["taggedVersions"])
+            ordinary = versions
+            if tag
+              unless tagged_versions && versions && tagged_versions.begin >= versions.begin &&
+                  (versions.end.nil? || (tagged_versions.end && tagged_versions.end <= versions.end))
+                fail!("field #{name}: taggedVersions must be a subset of versions")
+              end
+              # Before taggedVersions begin the field is an ordinary field (FieldSpec: versions minus taggedVersions).
+              ordinary = begin
+                Codegen.subtract(versions, tagged_versions)
+              rescue SchemaError => e
+                fail!("field #{name}: #{e.message}")
+              end
+            end
             Field.new(
-              name: name, ruby_name: Codegen.snake_case(name), type: base, array: array, versions: Codegen.parse_versions(json["versions"]),
+              name: name, ruby_name: Codegen.snake_case(name), type: base, array: array, versions: versions,
+              ignorable: json["ignorable"] == true, ordinary_versions: ordinary,
               nullable_versions: Codegen.parse_versions(json["nullableVersions"]),
               flexible_versions: json.key?("flexibleVersions") ? [Codegen.parse_versions(json["flexibleVersions"])] : nil,
-              tag: tag, tagged_versions: Codegen.parse_versions(json["taggedVersions"]),
+              tag: tag, tagged_versions: tagged_versions,
               default: json["default"], struct: struct
             )
           end

@@ -186,3 +186,47 @@ describe "Async::Kafka::Producer::Accumulator" do
     expect(acc_drain(accumulator, 2, 1.0).map(&:partition)).to be == [1]
   end
 end
+
+describe "Async::Kafka::Producer::Accumulator request size with expanding compression" do
+  # Incompressible values: the gzip encoding of each batch is larger than its size estimate.
+  def expanding_setup
+    random = Random.new(7)
+    values = [random.bytes(400).freeze, random.bytes(400).freeze]
+    accumulator, = acc_build(compression: :gzip, max_batch_bytes: 100_000)
+    values.each_with_index {|value, partition| acc_add(accumulator, "t", partition, value)}
+    accumulator.seal_all
+    estimate = Async::Kafka::Producer::Batch::OVERHEAD + ACC.record_size(nil, values[0], [])
+    encoded = values.map do |value|
+      Async::Kafka::RecordBatch.build([Async::Kafka::Record.new(key: nil, value: value, headers: [], timestamp: 1)],
+        compression: :gzip).bytesize
+    end
+    expect(encoded.min).to be > estimate # the precondition of the scenario
+    [accumulator, encoded, estimate]
+  end
+
+  it "does not send a second batch whose encoded size would exceed max_bytes although its estimate fits" do
+    accumulator, encoded, estimate = expanding_setup
+    limit = encoded[0] + estimate # the estimate-based admission of the second batch would pass
+    batches = accumulator.drain(1, now: 1.0, max_bytes: limit, partition_limit: 1)
+    expect(batches.map(&:partition)).to be == [0]
+    expect(batches.sum {|b| b.encoded.bytesize}).to be <= limit
+    accumulator.inflight_done(batches.first)
+    expect(accumulator.drain(1, now: 1.0, max_bytes: limit, partition_limit: 1).map(&:partition)).to be == [1] # deferred, not lost
+  end
+
+  it "gives back the sequence of a deferred batch" do
+    accumulator, encoded, estimate = expanding_setup
+    identity = Async::Kafka::Producer::Idempotence.new(true).tap {|i| i.install(7, 0)}
+    first = accumulator.drain(1, now: 1.0, max_bytes: encoded[0] + estimate, partition_limit: 5, identity: identity)
+    expect(first.map(&:partition)).to be == [0]
+    expect(accumulator.queue_of(first.first).next_sequence).to be == 1
+    second = accumulator.drain(1, now: 1.0, max_bytes: 1_000_000, partition_limit: 5, identity: identity)
+    expect(second.map(&:partition)).to be == [1]
+    expect([second.first.base_sequence, accumulator.queue_of(second.first).next_sequence]).to be == [0, 1]
+  end
+
+  it "still sends a first batch that alone exceeds max_bytes" do
+    accumulator, = expanding_setup
+    expect(accumulator.drain(1, now: 1.0, max_bytes: 10, partition_limit: 1).size).to be == 1
+  end
+end
