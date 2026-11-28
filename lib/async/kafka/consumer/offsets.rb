@@ -4,6 +4,7 @@ require "async"
 
 require_relative "../errors"
 require_relative "../retry"
+require_relative "../deadline"
 
 module Async
   module Kafka
@@ -35,9 +36,13 @@ module Async
 
         # One ListOffsets request to `node_id`. `targets` is {[topic, partition] => [timestamp, leader_epoch]}.
         # Returns {[topic, partition] => Result}. Raises ConnectionError and friends. `budget` (seconds) caps the
-        # whole request, transport overhead included (see Connection#request).
+        # whole call: connection checkout (dial, handshake) and the request, transport overhead included (see
+        # Connection#request).
         def request(node_id, targets, budget: nil)
-          connection = @cluster.connection(node_id, purpose: :normal)
+          limit = budget && @clock.call + budget
+          connection = Deadline.within(budget, "ListOffsets to node #{node_id} exceeded its #{budget}s budget connecting") do
+            @cluster.connection(node_id, purpose: :normal)
+          end
           topics = targets.group_by {|(topic, _), _| topic}.map do |name, entries|
             partitions = entries.map do |(_, partition), (timestamp, epoch)|
               LIST::ListOffsetsPartition.new(partition_index: partition, current_leader_epoch: epoch || -1,
@@ -47,7 +52,7 @@ module Async
           end
           message = LIST.new(replica_id: -1, isolation_level: @isolation_level, topics: topics, timeout_ms: 0)
           response = connection.request(message, version: connection.version_for(LIST), timeout: @request_timeout,
-            budget: budget)
+            budget: limit && limit - @clock.call)
           results = {}
           response.topics.each do |topic|
             topic.partitions.each do |p|
@@ -59,18 +64,19 @@ module Async
         end
 
         # Looks up {[topic, partition] => timestamp} on the partition leaders, retrying retriable failures with
-        # backoff (and a metadata refresh) for up to `api_timeout` seconds. Returns {tp => Result}; raises the
-        # broker's error for a non-retriable code, or the last retriable error once time is up.
+        # backoff (and a metadata refresh) for up to `api_timeout` seconds, one absolute deadline that also covers
+        # leader discovery (metadata), the connection checkout and every request. Returns {tp => Result}; raises
+        # the broker's error for a non-retriable code, or the last retriable error once time is up.
         def lookup(timestamps)
           pending = timestamps.dup
           results = {}
           deadline = @clock.call + @api_timeout
           attempt = 0
+          last_error = nil # kept across attempts: running out of time must not hide the broker's real answer
           until pending.empty?
-            last_error = nil
-            group_by_leader(pending) do |node_id, targets, error|
+            group_by_leader(pending, deadline) do |node_id, targets, error|
               if error
-                last_error = error
+                last_error = error unless error.is_a?(Deadline::Exceeded) && last_error
                 next
               end
               # One absolute deadline: a request never outlives what is left of api_timeout.
@@ -82,7 +88,7 @@ module Async
               begin
                 answers = request(node_id, targets.to_h {|tp| [tp, [pending.fetch(tp), nil]]}, budget: remaining)
               rescue ConnectionError, NoBrokerAvailableError => e
-                last_error = e
+                last_error = e unless e.is_a?(Deadline::Exceeded) && last_error
                 next
               end
               targets.each do |tp|
@@ -105,7 +111,7 @@ module Async
             if @clock.call + delay > deadline
               raise last_error || Error.new("ListOffsets did not complete within #{@api_timeout}s")
             end
-            refresh(pending.keys.map(&:first).uniq)
+            refresh(pending.keys.map(&:first).uniq, deadline - @clock.call - delay)
             sleep(delay)
           end
           results
@@ -114,18 +120,24 @@ module Async
         private
 
         # Yields (node_id, [tp, ...], nil) per leader, or (nil, nil, error) for partitions without a known leader.
-        def group_by_leader(pending)
+        def group_by_leader(pending, deadline)
           by_node = Hash.new {|h, k| h[k] = []}
           pending.each_key do |tp|
-            by_node[@cluster.leader_for(*tp).node_id] << tp
+            leader = Deadline.within(deadline - @clock.call, "ListOffsets leader lookup exceeded #{@api_timeout}s") do
+              @cluster.leader_for(*tp)
+            end
+            by_node[leader.node_id] << tp
           rescue Error => e
             yield nil, nil, e
           end
           by_node.each {|node_id, tps| yield node_id, tps, nil}
         end
 
-        def refresh(topics)
-          @cluster.refresh_metadata!(topics: topics, force: true)
+        # `remaining` caps the refresh so that it, the backoff sleep and the next attempt fit the deadline.
+        def refresh(topics, remaining)
+          Deadline.within(remaining, "metadata refresh exceeded the ListOffsets deadline") do
+            @cluster.refresh_metadata!(topics: topics, force: true)
+          end
         rescue ConnectionError, NoBrokerAvailableError
           nil
         end

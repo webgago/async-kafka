@@ -155,6 +155,52 @@ describe "Async::Kafka::Connection" do
     end
   end
 
+  describe "a budget" do
+    it "applies to the wait for an in-flight slot and leaves the connection alone" do
+      FakeBroker.run do |broker, task|
+        broker.on(3) {FakeBroker::Hang.new}
+        conn = connection_to(broker, max_in_flight: 1, request_timeout_overhead: 30).connect
+        blocker = task.async {outcome {conn.request(MetadataRequestFor.call, timeout: 30)}}
+        task.yield until conn.in_flight == 1
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        error = task.with_timeout(3) {outcome {conn.request(MetadataRequestFor.call, timeout: 30, budget: 0.1)}}
+        expect(error).to be_a(AKC::RequestTimeoutError)
+        expect(error.request_sent?).to be == false
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+        expect(conn.closed?).to be == false
+        conn.close
+        blocker.wait
+      end
+    end
+
+    it "applies to the connection setup, the ApiVersions handshake included" do
+      FakeBroker.run do |broker, task|
+        broker.on(18) {FakeBroker::Hang.new}
+        conn = connection_to(broker, request_timeout_overhead: 1.0)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        error = task.with_timeout(5) {outcome {conn.request(MetadataRequestFor.call, timeout: 0, budget: 0.1)}}
+        expect(error).to be_a(AKC::RequestTimeoutError)
+        expect(error.request_sent?).to be == false
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.7
+        conn.close
+      end
+    end
+
+    it "is one deadline from the start of the call, not a fresh allowance for each step" do
+      FakeBroker.run do |broker, task|
+        broker.on(3) {FakeBroker::Hang.new}
+        conn = connection_to(broker, max_in_flight: 1, request_timeout_overhead: 30).connect
+        blocker = task.async {outcome {conn.request(MetadataRequestFor.call, timeout: 30, budget: 0.2)}}
+        task.yield until conn.in_flight == 1
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        waiter = task.async {outcome {conn.request(MetadataRequestFor.call, timeout: 30, budget: 0.3)}}
+        expect(blocker.wait).to be_a(AKC::RequestTimeoutError) # closes the connection at 0.2s
+        expect(waiter.wait).to be_a(AKC::ConnectionError)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.45
+      end
+    end
+  end
+
   it "derives the deadline base from the request's own wait field" do
     FakeBroker.run do |broker|
       broker.on(3) {FakeBroker::Hang.new}
