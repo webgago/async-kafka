@@ -291,7 +291,7 @@ module Async
         ensure
           # Also when this fiber is cancelled (task stop, an outer timeout) while flushing: other closers wait
           # for the shutdown, so it must always happen once `@closing` is set.
-          shutdown
+          run_shutdown
         end
         self
       end
@@ -665,7 +665,7 @@ module Async
         previous = topics.to_h {|topic| [topic, @refresh_started[topic]]}
         topics.each {|topic| @refresh_started[topic] = now}
         @refresh_inflight.replace(topics)
-        @refresh_task = @root.async(annotation: "kafka metadata refresh") do
+        task = @root.async(annotation: "kafka metadata refresh") do
           @cluster.refresh_metadata!(topics: topics, force: true)
           @refresh_failures = 0
           @refresh_retry_at = 0
@@ -683,6 +683,9 @@ module Async
           @refresh_task = nil
           @wakeup.set
         end
+        # Async runs a child eagerly up to its first suspension: one that already finished (and cleared the slot
+        # in its ensure) must not be stored, or a dead task would suppress every later refresh.
+        @refresh_task = task if task.alive?
         deadline
       end
 
@@ -701,7 +704,7 @@ module Async
       def start_init_producer_id
         return unless @idempotence.needs_init? && @init_task.nil?
         return unless @accumulator.pending? && @accumulator.inflight_batches.zero?
-        @init_task = @root.async(annotation: "kafka init producer id") do
+        task = @root.async(annotation: "kafka init producer id") do
           init_producer_id
         rescue StandardError => e
           fatal!(e)
@@ -709,11 +712,15 @@ module Async
           @init_task = nil
           @wakeup.set
         end
+        @init_task = task if task.alive? # a child that finished eagerly has already cleared the slot
       end
 
       def init_producer_id
         attempt = 0
         loop do
+          # Every buffered record may have failed (delivery timeout) while this kept retrying: nobody needs an id
+          # then. Stop; the next produce starts initialization again (start_init_producer_id).
+          return unless @accumulator.pending?
           error = nil
           begin
             response = init_producer_id_request(attempt)
@@ -752,6 +759,26 @@ module Async
       end
 
       # ---- shutdown ----
+
+      # A closer that is one of the producer's own fibers (a batch_sealed hook runs on one) would cancel itself
+      # at `@root.stop` and leave the rest of the shutdown undone: a fiber outside the tree does it, and the
+      # closer just waits to be stopped (or to see it done).
+      def run_shutdown
+        if (current = Async::Task.current?) && owned_task?(current)
+          @parent.async(annotation: "kafka producer shutdown") {shutdown}
+          @close_signal.wait until @close_done
+        else
+          shutdown
+        end
+      end
+
+      def owned_task?(task)
+        while task
+          return true if task.equal?(@root)
+          task = task.respond_to?(:parent) ? task.parent : nil
+        end
+        false
+      end
 
       def shutdown
         @closed = true
