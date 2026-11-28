@@ -150,8 +150,12 @@ Authorization failures (`TOPIC_/GROUP_/CLUSTER_/TRANSACTIONAL_ID_AUTHORIZATION_F
 
 **Mismatches.** A TLS client against a plaintext listener, or a plaintext client against a TLS listener, fails fast
 with `Async::Kafka::SecurityProtocolMismatchError` (a `ConnectionError`, because a restarting broker looks the same)
-whose message names the likely misconfiguration. A TLS 1.3 broker that rejects the client certificate reports it the
-same way ("mutual TLS").
+whose message names the likely misconfiguration. A TLS 1.3 broker that rejects the client certificate does so after
+the handshake, with a certificate alert (`certificate required`, `bad certificate`, ...): while the connection is
+being set up that is raised as a non-retriable `Async::Kafka::TlsError` naming the client certificate, for every caller
+of that connection attempt and for later ones. Only an early EOF or reset right after the handshake (the listener may
+simply not be TLS, or it dropped the connection without an alert) keeps the retriable
+`SecurityProtocolMismatchError` hint that mentions mutual TLS.
 
 **Re-authentication (KIP-368).** When the broker announces a session lifetime (`connections.max.reauth.ms`) the
 connection re-authenticates in place at 85-95% of it: requests in flight finish first, new requests wait in arrival
