@@ -130,4 +130,14 @@ describe "Async::Kafka::Security configuration" do
     expect(security.inspect).to be(:include?, "alice")
     expect {Marshal.dump(AKS::Security::Secret.new("x"))}.to raise_exception(TypeError)
   end
+
+  describe "the integration setup script" do
+    let(:script) {File.read(File.expand_path("../../integration/security/up.sh", __dir__))}
+
+    it "publishes the broker ports on loopback unless BIND_ADDRESS says otherwise" do
+      expect(script[/^BIND=(.+)$/, 1]).to be == "${BIND_ADDRESS:-127.0.0.1}"
+      publish = script[/docker create.*?\s-p\s+"?([^"\s]+)"?/, 1]
+      expect(publish).to be(:start_with?, "$BIND:") # never a bare host-less port mapping (all interfaces)
+    end
+  end
 end

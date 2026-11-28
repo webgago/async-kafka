@@ -499,7 +499,7 @@ bundle exec sus                    # unit tests: no network, no Docker (an in-pr
 
 TLS and SASL are tested against the same fake broker (a TLS listener with certificates generated at test time, a
 SASL server with its own RFC-formula SCRAM implementation) and live: `test/integration/security/up.sh DIR` starts one
-container `asynckafka-m8` (apache/kafka 4.0.0) with PLAINTEXT 9092, SSL 9093, SASL_PLAINTEXT 9094, SASL_SSL 9095, a
+container `asynckafka-m8` (apache/kafka 4.0.0, ports published on 127.0.0.1 only: its anonymous PLAINTEXT listener is a superuser endpoint; `BIND_ADDRESS` overrides) with PLAINTEXT 9092, SSL 9093, SASL_PLAINTEXT 9094, SASL_SSL 9095, a
 mutual-TLS listener 9096 and an SSL listener with a wrong-host certificate 9097 (`connections.max.reauth.ms=5000` on
 the SASL listeners; keystores are made inside the container with `keytool`; the CA and client certificate are copied
 into `DIR`), then `KAFKA_SECURITY_DIR=DIR bundle exec rake test:integration:security`; `down.sh` removes the container.

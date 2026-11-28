@@ -12,7 +12,11 @@ DIR=${1:?usage: up.sh DIR}
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$DIR"
 
-docker create --name "$NAME" -u appuser -p 9092-9097:9092-9097 --entrypoint sh apache/kafka:4.0.0 \
+# The anonymous PLAINTEXT listener is a superuser endpoint (see container_start.sh): publish the ports on loopback
+# only. BIND_ADDRESS=0.0.0.0 opens them to other hosts on purpose (the advertised listeners say localhost anyway).
+BIND=${BIND_ADDRESS:-127.0.0.1}
+
+docker create --name "$NAME" -u appuser -p "$BIND:9092-9097:9092-9097" --entrypoint sh apache/kafka:4.0.0 \
   /tmp/container_start.sh > /dev/null
 docker cp "$HERE/container_start.sh" "$NAME:/tmp/container_start.sh"
 docker start "$NAME" > /dev/null
