@@ -729,3 +729,46 @@ describe "Async::Kafka::Producer#close when its caller is cancelled" do
     end
   end
 end
+
+describe "Async::Kafka::Producer refresh requests" do
+  class RefreshClock
+    attr_accessor :now
+
+    def initialize(now) = @now = now
+    def call = @now
+  end
+
+  def metadata_topics(broker) = broker.requests_for(3).map {|r| r.message.topics&.map(&:name)}
+
+  it "does not let a refresh of one topic swallow an older failure of another topic" do
+    clock = RefreshClock.new(100.0)
+    pt_run(topics: {"a" => 1, "b" => 1}, clock: clock) do |producer, broker|
+      producer.produce("a", "x")
+      producer.produce("b", "y")
+      sent_at = clock.now
+      clock.now = 101.0
+      before = broker.requests_for(3).size # produce fetched the metadata of a and b itself
+      producer.request_refresh(["a"])
+      expect(pt_until {broker.requests_for(3).size == before + 1}).to be == true
+      expect(metadata_topics(broker).last).to be == ["a"]
+      producer.request_refresh(["b"], sent_at: sent_at) # b's request was sent before a's refresh began
+      expect(pt_until {broker.requests_for(3).size == before + 2}).to be == true
+      expect(metadata_topics(broker).last).to be == ["b"]
+    end
+  end
+
+  it "still treats a failure older than a refresh of the same topic as covered by it" do
+    clock = RefreshClock.new(100.0)
+    pt_run(topics: {"a" => 1}, clock: clock) do |producer, broker|
+      producer.produce("a", "x")
+      sent_at = clock.now
+      clock.now = 101.0
+      before = broker.requests_for(3).size
+      producer.request_refresh(["a"])
+      expect(pt_until {broker.requests_for(3).size == before + 1}).to be == true
+      producer.request_refresh(["a"], sent_at: sent_at)
+      sleep 0.1
+      expect(broker.requests_for(3).size).to be == before + 1
+    end
+  end
+end

@@ -161,7 +161,7 @@ module Async
         @snapshot = nil
         @refresh_task = nil
         @init_task = nil
-        @last_refresh_started = nil
+        @refresh_started = {} # topic => when the latest refresh that covered it began
         @leaderless_attempts = 0
         @leaderless_refresh_at = 0
         @closing = false
@@ -267,10 +267,12 @@ module Async
       def wake = @wakeup.set
 
       # @api private -- the metadata of `topics` should be fetched again soon. A failure of a request sent
-      # before the refresh that is already under way started is covered by that refresh.
+      # before a refresh that covered the topic started is covered by that refresh (per topic: a refresh of
+      # another topic does not count).
       def request_refresh(topics, sent_at: nil)
-        return if sent_at && @last_refresh_started && sent_at < @last_refresh_started
-        topics.each {|topic| @refresh_topics << topic}
+        stale = sent_at ? topics.reject {|topic| (started = @refresh_started[topic]) && sent_at < started} : topics
+        return if stale.empty?
+        stale.each {|topic| @refresh_topics << topic}
         @wakeup.set
       end
 
@@ -550,7 +552,7 @@ module Async
         return deadline if @refresh_task || @refresh_topics.empty?
         topics = @refresh_topics.to_a
         @refresh_topics.clear
-        @last_refresh_started = now
+        topics.each {|topic| @refresh_started[topic] = now}
         @refresh_task = @root.async(annotation: "kafka metadata refresh") do
           @cluster.refresh_metadata!(topics: topics, force: true)
         rescue StandardError => e
