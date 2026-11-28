@@ -137,7 +137,9 @@ module Async
               left = timeout - (@settings.clock.call - started)
               raise last_error if left <= 0 && last_error # the backoff sleep overran the deadline
               begin
+                check_open!("the consumer was closed before the read of the committed offsets finished")
                 @coordinator.ensure!(deadline: [left, 0].max)
+                check_open!("the consumer was closed before the read of the committed offsets finished")
                 left = timeout - (@settings.clock.call - started) # the lookup used part of it
                 return attempt_fetch(tps, left)
               rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
@@ -147,14 +149,19 @@ module Async
                 delay = Retry.backoff(attempt, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2, @settings.random)
                 raise e if @settings.clock.call - started + delay > timeout
                 sleep(delay)
+                check_open!("the consumer was closed before the read of the committed offsets finished")
               end
             end
           end
 
           private
 
-          def check_open!
-            raise ConsumerClosedError, "the consumer was closed before the commit finished" if @closed.call
+          def check_open!(message = "the consumer was closed before the commit finished")
+            return unless @closed.call
+            # a lookup that was running while the consumer closed may have dialed again: nothing of a closed consumer
+            # keeps a socket
+            @coordinator.drop_connection!
+            raise ConsumerClosedError, message
           end
 
           # Removes from `pending` the partitions whose committed state was written by anything else since this commit

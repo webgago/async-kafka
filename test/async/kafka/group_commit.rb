@@ -615,3 +615,55 @@ describe "Async::Kafka::Consumer groups: synchronous commit that outlives close"
     end
   end
 end
+
+describe "Async::Kafka::Consumer groups: committed() that outlives close" do
+  it "does not look the coordinator up, send OffsetFetch or reconnect when close happened during the retry backoff" do
+    gt_run do |broker, coordinator, _events, task|
+      cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 1)
+      consumer = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "c1", api_timeout: 5, close_timeout: 0.3,
+        retry_backoff: 0.3, retry_backoff_max: 0.3))
+      begin
+        consumer.assign([["t", 0]])
+        coordinator.fail(9, 15, times: 1) # COORDINATOR_NOT_AVAILABLE once, then the real answer
+        outcome = nil
+        reader = task.async {outcome = ct_outcome {consumer.committed([["t", 0]])}}
+        expect(ct_until {coordinator.request_count(9) >= 1}).to be == true
+        consumer.close # committed() now sleeps in its retry backoff
+        sent = coordinator.request_count(9)
+        finds = broker.requests_for(10).size
+        reader.wait
+        expect(outcome).to be_a(CK::ConsumerClosedError)
+        expect(coordinator.request_count(9)).to be == sent
+        expect(broker.requests_for(10).size).to be == finds
+        owned = cluster.instance_variable_get(:@pool).instance_variable_get(:@connections).keys.select {|key| key.size == 3}
+        expect(owned).to be == []
+      ensure
+        consumer.close
+        cluster.close
+      end
+    end
+  end
+
+  it "does not look the coordinator up again when the consumer closes while committed() waits for the lookup" do
+    gt_run do |broker, coordinator, _events, task|
+      cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 1)
+      consumer = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "c1", api_timeout: 5, close_timeout: 0.3))
+      begin
+        consumer.assign([["t", 0]])
+        coordinator.delay(10, 0.3, times: 1)
+        outcome = nil
+        reader = task.async {outcome = ct_outcome {consumer.committed([["t", 0]])}}
+        sleep 0.05
+        consumer.close
+        reader.wait
+        expect(outcome).to be_a(StandardError)
+        expect(coordinator.request_count(9)).to be == 0
+        owned = cluster.instance_variable_get(:@pool).instance_variable_get(:@connections).keys.select {|key| key.size == 3}
+        expect(owned).to be == []
+      ensure
+        consumer.close
+        cluster.close
+      end
+    end
+  end
+end
