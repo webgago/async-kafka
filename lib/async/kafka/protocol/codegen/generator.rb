@@ -46,8 +46,11 @@ module Async
 
         # Turns the cached JSON definitions into Ruby source files under `output_dir`.
         class Generator
-          def initialize(tag:, schema_dir:, output_dir:, apis: APIS, out: $stdout)
+          # `data:` are the API-less messages (see DATA_MESSAGES); they are generated with the default API list only.
+          def initialize(tag:, schema_dir:, output_dir:, apis: APIS, data: apis.equal?(APIS) ? DATA_MESSAGES : [],
+            out: $stdout)
             @tag = tag
+            @data = data
             @schema_dir = schema_dir
             @output_dir = output_dir
             @apis = apis
@@ -87,6 +90,15 @@ module Async
               end
             end
             files = parsed.to_h {|msg, file| ["#{Codegen.snake_case(msg.name)}.rb", render_message(msg, file)]}
+            @data.each do |name|
+              file = "#{name}.json"
+              path = File.join(@schema_dir, file)
+              raise SchemaError, "#{path} not found; run `rake kafka:schemas:fetch` first" unless File.file?(path)
+              msg = Schema.parse(File.read(path), source: file)
+              raise SchemaError, "#{file}: expected a data message named #{name}" unless
+                msg.kind == :data && msg.name == name
+              files["#{Codegen.snake_case(name)}.rb"] = render_message(msg, file)
+            end
             files["registry.rb"] = render_registry(parsed.map(&:first))
             files
           end
@@ -152,7 +164,7 @@ module Async
               e.line("include Message")
               e.line
               if top
-                e.line("API_KEY = #{@msg.api_key}")
+                e.line("API_KEY = #{@msg.api_key}") if @msg.api_key
                 e.line("VALID_VERSIONS = (#{@msg.valid_versions.begin}..#{@msg.valid_versions.end})")
                 e.line("FLEXIBLE_FROM = #{@msg.flexible_from.inspect}")
                 e.line("KIND = #{@msg.kind.inspect}")
@@ -172,7 +184,7 @@ module Async
               render_write(e, fields)
               e.line
               render_read(e, fields)
-              render_headers(e) if top
+              render_headers(e) if top && @msg.api_key
             end
           end
 
