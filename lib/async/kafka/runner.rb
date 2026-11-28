@@ -62,12 +62,12 @@ module Async
         # Returns when stopped; see Processor for all options (`commit:`, `ordering:`, `commit_interval:`, ...).
         #
         # group::             required
-        # static::            use "<group>-<job_id>" as the static group instance id (default false)
+        # static::            use "<group>-<job_id>" as the static group instance id (else kafka_defaults, else false)
         # bootstrap_servers:: else kafka_defaults, else ENV["KAFKA_BOOTSTRAP_SERVERS"]
         # commit::            :batch or :message; else ENV["ASYNC_KAFKA_COMMIT"] ("batch"/"message"), else
         #                     kafka_defaults, else :batch
         # on_error::          else kafka_defaults, else the job's rescue_from handlers
-        def consume(topics, group:, static: false, bootstrap_servers: nil, commit: nil, ordering: nil, on_error: nil,
+        def consume(topics, group:, static: nil, bootstrap_servers: nil, commit: nil, ordering: nil, on_error: nil,
           **options, &handler)
           raise ArgumentError, "consume needs a block taking the message" unless handler
           defaults = @kafka_defaults || {}
@@ -77,9 +77,10 @@ module Async
           end
           commit ||= commit_from_env || defaults[:commit] || :batch
           ordering ||= defaults[:ordering] || :partition
+          static = defaults.fetch(:static, false) if static.nil? # a per-call false overrides a default true
           id = "#{group}-#{job_id}"
           on_error ||= defaults[:on_error] || ->(error, _message) {handle_exception(error)}
-          merged = defaults.except(:bootstrap_servers, :commit, :ordering, :on_error).merge(options)
+          merged = defaults.except(:bootstrap_servers, :commit, :ordering, :on_error, :static).merge(options)
           merged[:client_id] ||= id
           merged[:group_instance_id] ||= id if static
           merged[:concurrency] ||= self.options[:jobs]
