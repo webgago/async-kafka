@@ -214,4 +214,83 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
       end
     end
   end
+
+  it "counts a message once when the spawn hook schedules the task and returns before it starts" do
+    gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events, root|
+      pt_fill(broker, {0 => 8})
+      scheduled = Thread::Queue.new
+      root.async(transient: true) {loop {root.async(&scheduled.pop)}}
+      hook = ->(&block) {scheduled << block}
+      processor = pt_processor(broker, spawn: hook, commit: :batch, commit_interval: 0.2, shutdown_timeout: 1)
+      probe = PtProbe.new(delay: 0.01, seed: 4)
+      task = pt_start(processor, &probe)
+      expect(ct_until(5) {probe.count == 8}).to be == true
+      expect(ct_until(2) {processor.stats.queued.zero?}).to be == true
+      in_flight = processor.stats.in_flight
+      overlap = probe.max_per_partition
+      processor.stop
+      task.wait
+      expect(in_flight).to be == 0
+      expect(overlap).to be == 1
+    end
+  end
+
+  it "gives the claim back when the spawn hook raises before it took the block" do
+    gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events|
+      pt_fill(broker, {0 => 3})
+      calls = 0
+      hook = lambda do |&block|
+        calls += 1
+        raise "no capacity" if calls == 1
+        Async::Task.current.async {block.call}
+      end
+      processor = pt_processor(broker, spawn: hook, commit: :batch, commit_interval: 0.2, shutdown_timeout: 1)
+      task = pt_start(processor) {|_message| nil}
+      outcome = task.wait
+      expect(outcome).to be_a(RuntimeError)
+      expect(processor.stats.in_flight).to be == 0
+    end
+  end
+
+  it "cancels the handlers of all lost partitions together, without waiting for the grace period per partition" do
+    gt_run(topics: {"t" => 3}) do |broker, _coordinator, _events|
+      pt_fill(broker, {0 => 1, 1 => 1, 2 => 1})
+      lost = []
+      processor = pt_processor(broker, "p1", commit: :message, shutdown_timeout: 0.5, on_lost: ->(parts) {lost << parts})
+      started = []
+      task = pt_start(processor) do |message|
+        started << message.partition
+        sleep 30
+      end
+      expect(ct_until(5) {started.size == 3}).to be == true
+      began = PT_NOW.call
+      processor.send(:on_lost, [["t", 0], ["t", 1], ["t", 2]])
+      elapsed = PT_NOW.call - began
+      expect(elapsed).to be < CK::Processor::CANCEL_GRACE / 2.0
+      expect(processor.stats.in_flight).to be == 0
+      expect(lost).to be == [[["t", 0], ["t", 1], ["t", 2]]]
+      processor.stop
+      task.wait
+    end
+  end
+
+  it "does not wait for the handlers of healthy partitions when one partition is lost" do
+    gt_run(topics: {"t" => 3}) do |broker, _coordinator, _events|
+      pt_fill(broker, {0 => 1, 1 => 1, 2 => 1})
+      processor = pt_processor(broker, "p1", commit: :message, shutdown_timeout: 0.5)
+      started = []
+      task = pt_start(processor) do |message|
+        started << message.partition
+        sleep 30
+      end
+      expect(ct_until(5) {started.size == 3}).to be == true
+      began = PT_NOW.call
+      processor.send(:on_lost, [["t", 0]])
+      elapsed = PT_NOW.call - began
+      expect(elapsed).to be < CK::Processor::CANCEL_GRACE / 2.0
+      expect(processor.stats.in_flight).to be == 2 # the healthy partitions keep running
+      processor.stop
+      task.wait
+    end
+  end
 end
