@@ -41,7 +41,7 @@ module Async
             def write(enc, version)
               flexible = version >= 6
               raise EncodeError, "OffsetFetchRequestTopic.name is not supported by version #{version}" if version > 7 && @name != ""
-              raise EncodeError, "OffsetFetchRequestTopic.partition_indexes is not supported by version #{version}" if version > 7 && !@partition_indexes.to_a.empty?
+              raise EncodeError, "OffsetFetchRequestTopic.partition_indexes is not supported by version #{version}" if version > 7 && @partition_indexes != []
               if version <= 7
                 flexible ? enc.compact_string(@name) : enc.string(@name)
               end
@@ -93,7 +93,7 @@ module Async
             def write(enc, version)
               flexible = version >= 6
               raise EncodeError, "OffsetFetchRequestTopics.name is not supported by version #{version}" if version < 8 && @name != ""
-              raise EncodeError, "OffsetFetchRequestTopics.partition_indexes is not supported by version #{version}" if version < 8 && !@partition_indexes.to_a.empty?
+              raise EncodeError, "OffsetFetchRequestTopics.partition_indexes is not supported by version #{version}" if version < 8 && @partition_indexes != []
               if version >= 8
                 flexible ? enc.compact_string(@name) : enc.string(@name)
               end
@@ -149,7 +149,7 @@ module Async
             def write(enc, version)
               flexible = version >= 6
               raise EncodeError, "OffsetFetchRequestGroup.group_id is not supported by version #{version}" if version < 8 && @group_id != ""
-              raise EncodeError, "OffsetFetchRequestGroup.topics is not supported by version #{version}" if version < 8 && !@topics.to_a.empty?
+              raise EncodeError, "OffsetFetchRequestGroup.topics is not supported by version #{version}" if version < 8 && @topics != []
               if version >= 8
                 flexible ? enc.compact_string(@group_id) : enc.string(@group_id)
               end
@@ -214,8 +214,8 @@ module Async
           def write(enc, version)
             flexible = version >= 6
             raise EncodeError, "OffsetFetchRequest.group_id is not supported by version #{version}" if version > 7 && @group_id != ""
-            raise EncodeError, "OffsetFetchRequest.topics is not supported by version #{version}" if version > 7 && !@topics.to_a.empty?
-            raise EncodeError, "OffsetFetchRequest.groups is not supported by version #{version}" if version < 8 && !@groups.to_a.empty?
+            raise EncodeError, "OffsetFetchRequest.topics is not supported by version #{version}" if version > 7 && @topics != []
+            raise EncodeError, "OffsetFetchRequest.groups is not supported by version #{version}" if version < 8 && @groups != []
             raise EncodeError, "OffsetFetchRequest.require_stable is not supported by version #{version}" if version < 7 && @require_stable != false
             if version <= 7
               flexible ? enc.compact_string(@group_id) : enc.string(@group_id)
