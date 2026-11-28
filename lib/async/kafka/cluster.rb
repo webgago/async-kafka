@@ -86,11 +86,20 @@ module Async
         parsed
       end
 
-      # A connected Connection to a broker (by node id) for the given purpose.
-      def connection(node_id, purpose: :normal)
+      # A connected Connection to a broker (by node id) for the given purpose. With `owner:` the connection is
+      # private to that object (see #close_owner_connections): requests that may block for long, like a group's
+      # JoinGroup, then never share a connection with another client of the same cluster, and cancelling one of
+      # them (which closes its connection) cannot fail the requests of the others.
+      def connection(node_id, purpose: :normal, owner: nil)
         raise ArgumentError, "unknown purpose #{purpose.inspect}" unless ConnectionPool::PURPOSES.include?(purpose)
         broker = broker(node_id)
-        @pool.checkout([node_id, purpose], broker.host, broker.port, node_id: node_id)
+        key = owner ? [node_id, purpose, owner] : [node_id, purpose]
+        @pool.checkout(key, broker.host, broker.port, node_id: node_id)
+      end
+
+      # Closes and forgets the connections that were opened with `owner: owner`.
+      def close_owner_connections(owner)
+        @pool.close_where {|key| key.size == 3 && key[2].equal?(owner)}
       end
 
       def request(node_id, message, purpose: :normal, version: nil, timeout: nil)

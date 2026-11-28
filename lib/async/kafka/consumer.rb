@@ -432,6 +432,7 @@ module Async
           @closed = true
           @closing = false
           @fetcher.close
+          @coordinator&.drop_connection!
           @cluster.close if @owns_cluster
         end
         failure = @fetcher.fatal
@@ -447,6 +448,7 @@ module Async
         @closed = true
         @watch&.stop unless @watch&.equal?(Async::Task.current?)
         @fetcher.close
+        @coordinator&.drop_connection!
         @cluster.close if @owns_cluster
       end
 
