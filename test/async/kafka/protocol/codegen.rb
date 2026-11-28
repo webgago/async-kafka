@@ -227,6 +227,36 @@ describe Codegen do
       end
     end
 
+    it "writes a null of a tagged nullable struct with a non-null default as an unsigned varint 0" do
+      field = {"name" => "Config", "type" => "Setting", "versions" => "0+", "nullableVersions" => "0+",
+               "tag" => 0, "taggedVersions" => "0+", "fields" => [{"name" => "Level", "type" => "int8", "versions" => "0+"}]}
+      with_request([field]) do |klass|
+        # Kafka writes tag 0, size 1, unsigned varint 0 when a non-null default is overridden by null
+        wire = klass.new(config: nil).encode(1)
+        expect(wire).to be == hex("01 00 01 00")
+        expect(klass.decode(wire, 1).config).to be == nil
+        # the default (a fresh Setting) is not written; a different value carries marker 01
+        expect(klass.new.encode(1)).to be == hex("00")
+        present = klass.new(config: klass::Setting.new(level: 5))
+        expect(klass.decode(present.encode(1), 1)).to be == present
+      end
+    end
+
+    it "treats a null array as a non-default value the version cannot carry" do
+      field = {"name" => "Topics", "type" => "[]int32", "versions" => "1+", "nullableVersions" => "1+"}
+      with_request([field]) do |klass|
+        expect {klass.new(topics: nil).encode(0)}.to raise_exception(Async::Kafka::Protocol::EncodeError, message: be =~ /topics/)
+        expect {klass.new(topics: [1]).encode(0)}.to raise_exception(Async::Kafka::Protocol::EncodeError, message: be =~ /topics/)
+        expect(klass.new.encode(0)).to be == "".b
+      end
+    end
+
+    it "is enforced in the generated messages (a null OffsetFetchRequest topics at v8)" do
+      request = Async::Kafka::Protocol::Messages::OffsetFetchRequest
+      expect {request.new(topics: nil).encode(8)}.to raise_exception(Async::Kafka::Protocol::EncodeError, message: be =~ /topics/)
+      expect(request.new(topics: nil).encode(2)).to be =~ /\xFF\xFF\xFF\xFF/n
+    end
+
     it "refuses to drop a non-default value of a non-ignorable field the version cannot carry" do
       field = {"name" => "Late", "type" => "string", "versions" => "1+", "default" => "x"}
       ignorable = {"name" => "Quiet", "type" => "int32", "versions" => "1+", "ignorable" => true}
