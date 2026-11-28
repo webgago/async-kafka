@@ -19,10 +19,31 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
           expect(consumer.poll(max_records: 5).size).to be == 5
           sleep 0.1
           expect(broker.fetch_calls.size).to be == calls
-          expect(consumer.poll(max_records: 30).size).to be == 30
+          # the bytes of the single chunk stay charged until it is drained completely, so drain all of it
+          expect(consumer.poll(max_records: 35).size).to be == 35
+          ct_log(broker).append(%w[v-a v-b v-c v-d v-e])
           expect(ct_until {broker.fetch_calls.size > calls}).to be == true
           expect(ct_values(ct_collect(consumer, 5)).size).to be == 5
         end
+      end
+    end
+
+    it "keeps fetching paused while a chunk with a large last record is only partly drained, and resumes once it is drained" do
+      ct_run(max_buffered_bytes: 3000) do |consumer, broker|
+        log = ct_log(broker)
+        log.append(Array.new(10) {|i| "small-#{i}"} + ["x" * 8000]) # one batch: ten small records, then a large one
+        consumer.assign([["t", 0]])
+        expect(ct_until {consumer.fetcher.positions.buffered_records == 11}).to be == true
+        calls = broker.fetch_calls.size
+        log.append(%w[more])
+        expect(consumer.poll(max_records: 10).size).to be == 10
+        sleep 0.3
+        # the large record is still buffered, so the bytes are still over the limit: no new Fetch
+        expect(consumer.fetcher.positions.buffered_bytes).to be > 3000
+        expect(broker.fetch_calls.size).to be == calls
+        expect(consumer.poll(max_records: 1).map {|r| r.value.bytesize}).to be == [8000]
+        expect(ct_until {broker.fetch_calls.size > calls}).to be == true
+        expect(ct_values(ct_collect(consumer, 1))).to be == %w[more]
       end
     end
 
