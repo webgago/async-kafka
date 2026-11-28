@@ -346,6 +346,74 @@ describe "Async::Kafka::Consumer groups: offsets" do
       end
     end
 
+    # A coordinator whose first OffsetCommit answers NOT_COORDINATOR and whose lookup blocks until the test opens the
+    # gate, so a commit can be suspended in the lookup while another one completes.
+    class StaleCommitCoordinator
+      Part = Struct.new(:partition_index, :error_code)
+      Topic = Struct.new(:name, :partitions)
+      Response = Struct.new(:topics)
+
+      attr_reader :sent, :waiting
+
+      def initialize
+        @node = 1
+        @sent = []
+        @waiting = 0
+        @gate = Async::Condition.new
+        @open = false
+        @flight = nil
+        @failed = false
+      end
+
+      def group_id = "g"
+      def open_gate = (@open = true; @gate.signal)
+      def error_seen(code) = (@node = nil if code == 16)
+
+      def ensure!(deadline: nil)
+        return @node if @node
+        if @flight
+          @waiting += 1
+          @flight.wait
+        else
+          @flight = Async::Condition.new
+          @gate.wait until @open
+          @node = 1
+          @flight.signal
+          @flight = nil
+        end
+        @node
+      end
+
+      def request(message, **)
+        offset = message.topics.first.partitions.first.committed_offset
+        @sent << offset
+        unless @failed
+          @failed = true
+          return Response.new([Topic.new("t", [Part.new(0, 16)])])
+        end
+        Response.new([Topic.new("t", [Part.new(0, 0)])])
+      end
+    end
+
+    it "never sends an older offset after a newer commit completed while it was suspended in the coordinator lookup" do
+      settings = Struct.new(:clock, :random, :api_timeout, :request_timeout, :retry_backoff, :retry_backoff_max)
+        .new(-> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}, Random.new(1), 5, 1, 0.02, 0.02)
+      coordinator = StaleCommitCoordinator.new
+      identity = CK::Consumer::Group::ANONYMOUS
+      committer = CK::Consumer::Group::Committer.new(coordinator: coordinator, settings: settings, identity: -> {identity})
+      Sync do |task|
+        older = task.async {committer.commit({["t", 0] => 5})}
+        sleep(0.001) until coordinator.sent.size == 1 # the older commit failed with NOT_COORDINATOR, now in its backoff
+        newer = task.async {committer.commit({["t", 0] => 10})} # runs the (gated) lookup
+        sleep(0.001) until coordinator.waiting == 1 # the older one woke up and joined that lookup
+        coordinator.open_gate
+        expect(newer.wait).to be == {["t", 0] => 10}
+        expect(older.wait).to be == {}
+      end
+      expect(coordinator.sent).to be == [5, 10]
+      expect(committer.committed_offsets[["t", 0]]).to be == 10
+    end
+
     it "still lets a deliberate rewind commit a lower offset" do
       gt_run do |broker, coordinator, events|
         consumer = joined(broker, events)

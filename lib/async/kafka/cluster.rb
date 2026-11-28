@@ -75,6 +75,7 @@ module Async
         @metadata = nil
         @full = false
         @full_fetched_at = nil
+        @topic_fetched_at = {}
         @flight = nil
         @parent = parent
         @pool = ConnectionPool.new do |host, port, node_id|
@@ -126,6 +127,13 @@ module Async
       # The last snapshot without any network I/O (nil before the first refresh), and its age in seconds.
       def cached_metadata = @metadata
       def metadata_age = @metadata ? age(@metadata) : nil
+
+      # Seconds since `name` was last fetched (by a full or a partial refresh), nil when it never was. A partial
+      # refresh of other topics does not make it younger.
+      def topic_age(name)
+        fetched = @topic_fetched_at[name]
+        fetched && @clock.call - fetched
+      end
 
       # Fetches fresh metadata for `topics` (nil = all topics). Returns the cached snapshot instead when the
       # last refresh is younger than `metadata_min_age` and already covers the topics, unless `force`.
@@ -205,9 +213,11 @@ module Async
             @metadata = update
             @full = topics.nil?
             @full_fetched_at = update.fetched_at
+            @topic_fetched_at = update.topics.keys.to_h {|name| [name, update.fetched_at]} if topics.nil?
           else
             @metadata = @metadata.merge_topics(update)
           end
+          update.topics.each_key {|name| @topic_fetched_at[name] = update.fetched_at}
           drop_moved_brokers(previous, @metadata)
           completed = true
           flight.finish(value: @metadata)

@@ -675,6 +675,9 @@ module Async
         partitions.each do |tp|
           stale = @partitions.delete(tp)
           discard(stale) if stale
+          # what this processor committed in an earlier assignment says nothing about the group's offset now: another
+          # owner may have lowered it meanwhile, and reaching the same watermark again must be committed
+          @committed.delete(tp)
         end
         @callbacks[:on_assigned]&.call(partitions)
       end
@@ -728,8 +731,15 @@ module Async
     def self.consume(topics, **options, &handler)
       raise ArgumentError, "consume needs a block taking the message" unless handler
       processor = Processor.new(topics, **options)
-      arity = handler.arity
-      processor.run(&(arity == 2 || arity < -2 ? ->(message) {handler.call(message, processor)} : handler))
+      processor.run(&(takes_processor?(handler) ? ->(message) {handler.call(message, processor)} : handler))
     end
+
+    # Whether the handler declares a second positional parameter (required or optional) for the Processor. Decided
+    # from the parameters, not the arity: `proc {|m, processor = nil|}` has arity 1 and `->(m, processor = nil)` -2.
+    # A lone rest (`&:sym`, `|*args|`) or `|m, *rest|` is not a request for the processor.
+    def self.takes_processor?(handler)
+      handler.parameters.count {|type, _| type == :req || type == :opt} >= 2
+    end
+    private_class_method :takes_processor?
   end
 end

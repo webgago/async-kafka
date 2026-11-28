@@ -260,7 +260,7 @@ Sync do
   consumer.seek("orders", 0, 100)
   consumer.seek_to_beginning(["orders", 0])    # lazy, like seek_to_end: resolved by the next fetch / position
   consumer.position("orders", 0)               # offset of the next record poll will return
-  consumer.pause(["orders", 1]); consumer.resume(["orders", 1])
+  consumer.pause(["orders", 0]); consumer.resume(["orders", 0])
   consumer.beginning_offsets([["orders", 0]])  # => {["orders", 0] => 0}
   consumer.end_offsets([["orders", 0]])
   consumer.offsets_for_times({["orders", 0] => 1_700_000_000_000})  # => {tp => OffsetAndTimestamp or nil}

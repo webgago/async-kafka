@@ -244,6 +244,9 @@ module Async
           @accumulator.release(size)
           raise
         end
+        # Outside the rescue above: the record is registered by now, so a cancellation while a custom partitioner's
+        # batch_sealed hook is suspended must not release its reservation again (settlement does).
+        @accumulator.deliver_sealed
         handle
       end
 
@@ -256,8 +259,12 @@ module Async
       # records do not raise here: look at their handles). Raises WaitTimeoutError after `timeout` seconds;
       # the records stay in flight.
       def flush(timeout: nil)
+        # The records to wait for are those appended now: the hook delivery below may suspend this fiber while
+        # newer records (which nothing seals) arrive.
+        target = @accumulator.last_serial
         @accumulator.seal_all
-        @accumulator.wait_settled(timeout: timeout)
+        @accumulator.deliver_sealed
+        @accumulator.wait_settled(timeout: timeout, upto: target)
         nil
       end
 
@@ -626,7 +633,7 @@ module Async
         end
         deadline = @leaderless_refresh_at unless leaderless.empty?
 
-        age = @cluster.metadata_age
+        age = @known_topics.filter_map {|topic| @cluster.topic_age(topic)}.max # the oldest known topic
         if age && age >= @cluster.metadata_max_age
           # A failed refresh leaves the metadata old, so without a gate the next pass would redial at once: wait
           # for the (jittered) retry backoff before an age-triggered refresh is allowed again.

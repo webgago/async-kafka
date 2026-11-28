@@ -13,6 +13,12 @@ module Async
         MODULUS = 2**31
 
         def self.add(sequence, count) = (sequence + count) % MODULUS
+
+        # Whether `sequence` is ahead of `other` (within half the sequence space, as sequences wrap around).
+        def self.later?(sequence, other)
+          distance = (sequence - other) % MODULUS
+          distance.positive? && distance < MODULUS / 2
+        end
       end
 
       # Records for one partition that travel in one RecordBatch.
