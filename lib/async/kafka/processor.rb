@@ -251,6 +251,7 @@ module Async
         @partitions = {}
         @ready = []
         @running = {}
+        @cancelled = {}.compare_by_identity # handler tasks stopped by us: whatever they report afterwards is void
         @committed = {}
         @queued = 0
         @in_flight = 0
@@ -396,7 +397,11 @@ module Async
       # Stops `tasks` and waits (at most CANCEL_GRACE) until they are gone: those of `parts` (PartitionStates), or
       # all running handlers when no partitions are given. The handlers of other partitions are not waited for.
       def cancel_tasks(tasks, parts = nil)
-        tasks.each {|task| task.stop unless task.equal?(Async::Task.current?)}
+        tasks.each do |task|
+          next if task.equal?(Async::Task.current?)
+          @cancelled[task] = true # before the stop: a failing `ensure` must not look like an ordinary handler error
+          task.stop
+        end
         wait_until(CANCEL_GRACE) {parts ? parts.all? {|part| part.running.zero?} : @in_flight.zero?}
       end
 
@@ -538,10 +543,12 @@ module Async
         rescue StandardError => e
           # A failure after the partition was lost (a cleanup that raises while the handler is cancelled, a handler
           # that could not be cancelled) is part of the discarded result: no on_error, no stop.
-          return if part.lost
-          resolved = handler_failed(e, record)
+          return if part.lost || @cancelled.key?(task)
+          resolved = handler_failed(e, record, part)
         end
-        return if part.lost # the result of a lost partition is discarded, whatever it was
+        # the result of a lost partition, or of a handler we cancelled, is discarded whatever it was: the offset stays
+        # uncommitted
+        return if part.lost || @cancelled.key?(task)
         @processed += 1 if handled
         if resolved
           part.tracker.done(record.offset)
@@ -553,6 +560,7 @@ module Async
         end
       ensure
         @running.delete(task) if task
+        @cancelled.delete(task) if task
         release(lane)
       end
 
@@ -578,7 +586,9 @@ module Async
       # ---- handler errors ----
 
       # True when the message counts as finished.
-      def handler_failed(error, record)
+      # `part` is looked at again after a callable on_error ran: it may have been lost meanwhile, and then nothing is
+      # recorded (no counter, no stop of the healthy partitions).
+      def handler_failed(error, record, part)
         case @on_error
         when :skip
           log_error("handler failed for #{describe(record)}; skipping the message (on_error: :skip)", error)
@@ -589,9 +599,11 @@ module Async
         else
           begin
             @on_error.call(error, record)
+            return false if part.lost
             @skipped += 1
             true
           rescue StandardError => e
+            return false if part.lost
             log_error("on_error raised #{e.class} for #{describe(record)}", e) unless e.equal?(error)
             unhandled(error, record)
           end
@@ -686,16 +698,24 @@ module Async
         parts = partitions.filter_map {|tp| @partitions[tp]}
         return if parts.empty?
         parts.each {|part| discard(part)}
-        unless wait_until(@revoke_timeout) {parts.all? {|part| part.running.zero?}}
-          @logger.warn(self, "handlers of revoked partitions did not finish within #{@revoke_timeout}s; cancelling them")
-          cancel_tasks(@running.select {|_, owner| parts.include?(owner)}.keys, parts)
-        end
         begin
-          commit_offsets(parts.map(&:tp))
-        rescue StandardError => e
-          log_error("commit before the rebalance failed (messages may be processed again)", e)
+          unless wait_until(@revoke_timeout) {parts.all? {|part| part.running.zero?}}
+            @logger.warn(self, "handlers of revoked partitions did not finish within #{@revoke_timeout}s; cancelling them")
+            cancel_tasks(@running.select {|_, owner| parts.include?(owner)}.keys, parts)
+          end
+          begin
+            commit_offsets(parts.map(&:tp))
+          rescue StandardError => e
+            log_error("commit before the rebalance failed (messages may be processed again)", e)
+          end
+        ensure
+          # also when the member abandons the revoke (its rebalance timer fired): the partitions are gone either
+          # way, so their state must not stay eligible for commits, and late results are void
+          parts.each do |part|
+            part.lost = true
+            @partitions.delete(part.tp) if @partitions[part.tp].equal?(part)
+          end
         end
-        parts.each {|part| @partitions.delete(part.tp)}
       end
     end
 
