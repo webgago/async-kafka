@@ -8,12 +8,17 @@ module Async
     # Compression codecs keyed by the RecordBatch attribute id (bits 0-2).
     #
     # `none` and `gzip` are built in (gzip via stdlib zlib). Snappy, LZ4 and ZSTD need a native gem, so the
-    # application registers them:
+    # application registers them, for example zstd with the zstd-ruby gem:
     #
-    #   Compression.register(:snappy, id: 2) do |codec|
-    #     codec.compress {|data| Snappy.deflate(data)}
-    #     codec.decompress {|data| Snappy.inflate(data)}
+    #   Compression.register(:zstd, id: 4) do |codec|
+    #     codec.compress {|data| Zstd.compress(data)}
+    #     codec.decompress {|data| Zstd.decompress(data)}
     #   end
+    #
+    # Snappy needs extra care: Kafka's Java client writes it with the Xerial SnappyOutputStream framing (a
+    # "\x82SNAPPY\x00" header, two int32 version fields, then blocks each prefixed by a 4-byte big-endian length),
+    # so a snappy codec must add and strip that framing around the gem's raw deflate/inflate. Unverified here
+    # against a real Xerial payload.
     #
     # or with any object that responds to `compress(String)` and `decompress(String)`:
     #
