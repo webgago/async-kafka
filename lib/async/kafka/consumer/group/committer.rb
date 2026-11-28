@@ -41,6 +41,7 @@ module Async
             @identity = identity
             @on_membership_error = on_membership_error
             @committed = {}
+            @revisions = Hash.new(0) # bumped on every write of @committed for a partition, see #commit
             @commits = 0
           end
 
@@ -52,24 +53,25 @@ module Async
           # Replaces what is known about `tps`: `known` ({tp => offset}) are the broker's committed offsets, the other
           # partitions have none.
           def seed(tps, known)
-            tps.each {|tp| @committed.delete(tp)}
-            @committed.merge!(known)
+            tps.each {|tp| store(tp, nil)}
+            known.each {|tp, offset| store(tp, offset)}
           end
 
-          def forget(tps) = tps.each {|tp| @committed.delete(tp)}
+          def forget(tps) = tps.each {|tp| store(tp, nil)}
 
           # The offsets in `offsets` that differ from what is already committed.
           def changed(offsets) = offsets.reject {|tp, offset| @committed[tp] == offset}
 
-          # Commits {tp => offset}; returns the offsets that were stored (empty when nothing changed). An offset whose
-          # partition got another commit stored while this one was being retried is dropped, so a retry never
-          # overwrites a newer commit (nor the committed cache). Retriable
+          # Commits {tp => offset}; returns the offsets that were stored (empty when nothing changed). A partition whose
+          # committed state was written by anything else while this one was being retried (another commit, even
+          # one that put the same offset back, a rebalance) is dropped, so a retry never overwrites a newer commit
+          # (nor the committed cache): that is tracked with a revision per partition, not by comparing offsets. Retriable
           # failures (coordinator moving, loading) are retried for up to `timeout` seconds; a membership error raises
           # CommitFailedError; anything else raises the broker's error.
           def commit(offsets, timeout: @settings.api_timeout)
             pending = changed(offsets)
             return {} if pending.empty?
-            issued_over = pending.keys.to_h {|tp| [tp, @committed[tp]]}
+            issued_over = pending.keys.to_h {|tp| [tp, @revisions[tp]]}
             started = @settings.clock.call
             attempt = 0
             stored = {}
@@ -101,7 +103,7 @@ module Async
               current = @identity.call
               raise identity_changed(identity, current) unless current == identity
               # a later commit of the same partition was stored while this one was waiting: it wins, never overwrite it
-              pending.delete_if {|tp, _| @committed[tp] != issued_over[tp]}
+              pending.delete_if {|tp, _| @revisions[tp] != issued_over[tp]}
               return stored if pending.empty?
             end
           end
@@ -129,6 +131,13 @@ module Async
 
           private
 
+          # The only writer of @committed (nil forgets the partition).
+          def store(tp, offset)
+            @revisions[tp] += 1
+            offset.nil? ? @committed.delete(tp) : @committed[tp] = offset
+            offset
+          end
+
           # One OffsetCommit. Moves committed partitions out of `pending` into `stored`. Returns
           # [retriable error that is left or nil, error to raise or nil].
           # `left` is what remains of the caller's api_timeout: the request (transport overhead included) never
@@ -145,7 +154,7 @@ module Async
                 next unless pending.key?(tp)
                 code = part.error_code
                 if code.zero?
-                  stored[tp] = @committed[tp] = pending.delete(tp)
+                  stored[tp] = store(tp, pending.delete(tp))
                 elsif Codes::MEMBERSHIP.include?(code)
                   fatal ||= membership_failure(code, identity)
                 elsif RETRIABLE_COMMIT.include?(code)
