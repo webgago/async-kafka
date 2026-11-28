@@ -686,3 +686,16 @@ describe "Async::Kafka::Producer" do
     end
   end
 end
+
+describe "Async::Kafka::Producer caller-owned input" do
+  it "is not affected by a topic String the caller mutates after produce returns" do
+    pt_run(topics: {"orders" => 1}, linger: 3600, delivery_timeout: 7200) do |producer, broker|
+      topic = +"orders"
+      handle = producer.produce(topic, "v")
+      topic.replace("ordexs")
+      producer.flush(timeout: 5)
+      expect(handle.wait(timeout: 5).topic).to be == "orders"
+      expect(pt_values(broker, "orders")).to be == ["v"]
+    end
+  end
+end

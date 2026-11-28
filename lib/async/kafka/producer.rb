@@ -192,6 +192,7 @@ module Async
         raise ReactorRequiredError, "Producer#produce must be called inside an Async reactor" unless Async::Task.current?
         check_open!
         validate_topic!(topic)
+        topic = topic.dup.freeze unless topic.frozen? # the caller may mutate its String after produce returns
         key = bytes_arg(:key, key)
         value = bytes_arg(:value, value)
         pairs = normalize_headers(headers)
