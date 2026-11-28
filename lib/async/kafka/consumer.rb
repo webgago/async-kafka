@@ -200,7 +200,8 @@ module Async
           @coordinator = Group::Coordinator.new(cluster: @cluster, group_id: group.group_id, settings: settings)
           @committer = Group::Committer.new(coordinator: @coordinator, settings: settings,
             identity: -> {@member ? @member.commit_identity : Group::ANONYMOUS},
-            on_membership_error: ->(code, identity) {@member&.membership_error(code, identity)})
+            on_membership_error: ->(code, identity) {@member&.membership_error(code, identity)},
+            closed: -> {@closed})
         end
       end
 

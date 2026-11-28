@@ -36,7 +36,11 @@ module Async
           attr_reader :commits
 
           # `on_membership_error` is called as (code, identity) when the broker says the identity is no longer valid.
-          def initialize(coordinator:, settings:, identity:, on_membership_error: nil)
+          # `closed` answers whether the consumer is finished (not merely closing: the commit of the revoke step
+          # still has to go through): a commit that was waiting out a backoff or a coordinator lookup then raises
+          # ConsumerClosedError instead of writing offsets of a closed consumer.
+          def initialize(coordinator:, settings:, identity:, on_membership_error: nil, closed: -> {false})
+            @closed = closed
             @coordinator = coordinator
             @settings = settings
             @identity = identity
@@ -85,7 +89,9 @@ module Async
               # the backoff sleep overran the deadline: report what the last attempt said, do not start another
               raise last_error if left <= 0 && last_error
               error = begin
+                check_open!
                 @coordinator.ensure!(deadline: [left, 0].max)
+                check_open!
                 # The lookup (or joining another fiber's lookup) can suspend this fiber for a long time, long enough
                 # for a newer commit of the same partition to complete: check again right before every send,
                 # the first one included, with nothing that suspends in between.
@@ -111,6 +117,7 @@ module Async
                 raise error || Error.new("committing offsets of group #{group_id.inspect} did not complete in #{timeout}s")
               end
               sleep(delay)
+              check_open!
               current = @identity.call
               raise identity_changed(identity, current) unless current == identity
               # a later commit of the same partition was stored while this one was waiting: it wins, never overwrite it
@@ -145,6 +152,10 @@ module Async
           end
 
           private
+
+          def check_open!
+            raise ConsumerClosedError, "the consumer was closed before the commit finished" if @closed.call
+          end
 
           # Removes from `pending` the partitions whose committed state was written by anything else since this commit
           # was issued (`issued_over`: their revisions then): that write wins, an older offset is never sent.

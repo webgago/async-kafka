@@ -589,3 +589,29 @@ describe "Async::Kafka::Consumer groups: offsets" do
     end
   end
 end
+
+describe "Async::Kafka::Consumer groups: synchronous commit that outlives close" do
+  it "does not write offsets (nor reconnect) when close happened during the retry backoff" do
+    gt_run do |broker, coordinator, _events, task|
+      cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 1)
+      consumer = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "c1", api_timeout: 5, close_timeout: 0.3,
+        retry_backoff: 0.3, retry_backoff_max: 0.3))
+      begin
+        consumer.assign([["t", 0]]) # no membership: the identity stays anonymous
+        coordinator.fail(8, 15, times: 1) # COORDINATOR_NOT_AVAILABLE once, then the real answer
+        outcome = nil
+        committer = task.async {outcome = ct_outcome {consumer.commit({["t", 0] => 1})}}
+        expect(ct_until {coordinator.request_count(8) >= 1}).to be == true
+        consumer.close # the commit now sleeps in its retry backoff
+        sent = coordinator.request_count(8)
+        committer.wait
+        expect(outcome).to be_a(CK::ConsumerClosedError)
+        expect(coordinator.request_count(8)).to be == sent
+        expect(coordinator.group("g").offsets[["t", 0]]).to be == nil
+      ensure
+        consumer.close
+        cluster.close
+      end
+    end
+  end
+end
