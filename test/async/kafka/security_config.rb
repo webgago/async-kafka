@@ -93,6 +93,14 @@ describe "Async::Kafka::Security configuration" do
     expect(sec_outcome {AKS::Security.resolve(security: security, security_protocol: false)}).to be_a(AKS::ConfigError)
   end
 
+  it "treats only nil as an omitted security: false and other non-Security values raise ConfigError" do
+    expect(AKS::Security.resolve(security: nil).plaintext?).to be == true
+    [false, 0, "", :ssl, {}].each do |bad|
+      expect(sec_outcome {AKS::Security.resolve(security: bad)}).to be_a(AKS::ConfigError)
+    end
+    expect(sec_outcome {AKS::Cluster.new(bootstrap_servers: ["127.0.0.1:1"], security: false)}).to be_a(AKS::ConfigError)
+  end
+
   it "resolves a ready Security object, and refuses to mix it with inline options" do
     security = build(protocol: :sasl_plaintext, sasl: sec_sasl(mechanism: :plain))
     expect(AKS::Security.resolve(security: security)).to be(:equal?, security)

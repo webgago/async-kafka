@@ -41,7 +41,7 @@ module Async
       # as it is (and must not be combined with the inline options); otherwise the inline options are validated
       # and built. With no options at all the result is plaintext.
       def self.resolve(security: nil, security_protocol: nil, ssl: nil, sasl: nil, logger: Console)
-        if security
+        unless security.nil? # only nil means "not given": false, 0, "", :ssl, {} are mistakes
           unless security.is_a?(Security)
             raise ConfigError, "security: must be an Async::Kafka::Security (got #{security.class})"
           end
