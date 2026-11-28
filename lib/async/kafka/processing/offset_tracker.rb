@@ -50,6 +50,10 @@ module Async
         # Delivered and not finished yet (running, queued or failed).
         def pending = @pending
 
+        # Delivered offsets the watermark has not passed yet: the pending ones plus the finished ones stuck behind
+        # a pending (or failed) offset. This is what the tracker keeps in memory.
+        def outstanding = @offsets.size - @head
+
         def failed? = @failed.positive?
         def empty? = @last.nil?
 
