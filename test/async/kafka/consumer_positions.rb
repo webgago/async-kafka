@@ -43,6 +43,43 @@ describe "Async::Kafka::Consumer positions" do
       end
     end
 
+    it "keeps the position position() resolved when a background reset, started meanwhile, answers later" do
+      ct_run(topics: {"t" => 1}, auto_offset_reset: :latest) do |consumer, broker, task|
+        ct_log(broker).append(%w[a b c])
+        arrived = Async::Queue.new
+        release = Async::Queue.new
+        calls = 0
+        broker.on(2) do |request|
+          calls += 1
+          # The first ListOffsets (the lookup of `position`) is answered with the end offset at that time but held
+          # back; the second (the background reset) is queued behind it and computed after the log grew.
+          answer = broker.send(:default_response, request)
+          if calls == 1
+            arrived.push(true)
+            release.pop
+          end
+          answer
+        end
+        tp = ["t", 0]
+        consumer.assign([tp])
+        consumer.fetcher.hold([tp]) # no background reset while held (as during on_assigned of a group member)
+        resolved = nil
+        lookup = task.async {resolved = consumer.position("t", 0)}
+        arrived.pop # the lookup reached the broker
+        ct_log(broker).append(%w[d e]) # the end offset moves from 3 to 5 while the lookup is outstanding
+        consumer.fetcher.release([tp]) # the manager starts the background reset for the same partition
+        state = consumer.fetcher.positions[tp]
+        expect(ct_until {state.reset_inflight}).to be == true
+        release.push(true)
+        lookup.wait
+
+        expect(resolved).to be == 3
+        expect(ct_until {!state.reset_inflight}).to be == true
+        expect(consumer.position("t", 0)).to be == 3 # the late reset did not move the partition
+        expect(state.fetch_offset).to be == 3
+      end
+    end
+
     it "raises NoOffsetError from poll and position with auto_offset_reset: :none, until a seek" do
       ct_run(auto_offset_reset: :none) do |consumer, broker|
         ct_log(broker).append(%w[a b c])

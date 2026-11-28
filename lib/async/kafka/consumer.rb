@@ -181,6 +181,7 @@ module Async
         @owns_cluster = cluster.nil?
         @cluster = cluster || Cluster.new(bootstrap_servers: bootstrap_servers, client_id: client_id, **cluster_options)
         @closed = false
+        @closing = false # close is running its revoke callback and final commit: only `commit` still works
         @parent = Async::Task.current
         @mode = nil
         @group = group
@@ -198,7 +199,8 @@ module Async
         end
       end
 
-      def closed? = @closed
+      # True from the moment `close` starts.
+      def closed? = @closed || @closing
 
       # Replaces the assignment with `partitions` ([["topic", 0], ...]). Partitions that stay keep their position
       # and buffered records; new ones start at their entry in `offsets:` ({["topic", 0] => 42}) or where
@@ -275,7 +277,7 @@ module Async
       # CommitHandle at once and never raises; use `handle.wait`. Works with `subscribe` and with `assign` (then
       # without a membership, like Java).
       def commit(offsets = nil, sync: true)
-        check_open!
+        check_open!(closing_ok: true)
         require_group!("commit")
         offsets = offsets.nil? ? @fetcher.committable_positions : normalize_offsets(offsets)
         return @committer.commit(offsets) if sync
@@ -371,11 +373,11 @@ module Async
       # Yields each non-empty poll result (an Array of records) until the consumer is closed.
       def each_batch(timeout: 1.0, max_records: 500)
         return enum_for(:each_batch, timeout: timeout, max_records: max_records) unless block_given?
-        until @closed
+        until closed?
           records = begin
             poll(timeout: timeout, max_records: max_records)
           rescue ConsumerClosedError
-            break if @closed
+            break if closed?
             raise
           end
           yield records unless records.empty?
@@ -387,7 +389,7 @@ module Async
         return enum_for(:each_record, **options) unless block_given?
         each_batch(**options) do |records|
           records.each do |record|
-            break if @closed
+            break if closed?
             yield record
           end
         end
@@ -418,14 +420,17 @@ module Async
       # runs on_revoked, commits (`commit: true`; nil, the default, commits when enable_auto_commit is on) and
       # leaves the group (see leave_on_close), all within close_timeout; then every consumer fiber stops, `poll`
       # callers wake with ConsumerClosedError and the connections it opened are closed. Raises the
-      # ConsumerFatalError of a group failure (a fenced instance id, ...) that `poll` never reported.
+      # ConsumerFatalError of a group failure (a fenced instance id, ...) that `poll` never reported. `closed?` is
+      # true as soon as close starts; only `commit` (from on_revoked) still works until the revoke step is over.
       def close(commit: nil)
-        return self if @closed
-        @closed = true
+        return self if closed?
+        @closing = true
         @watch&.stop
         begin
           @member&.close(commit: commit)
         ensure
+          @closed = true
+          @closing = false
           @fetcher.close
           @cluster.close if @owns_cluster
         end
@@ -438,7 +443,7 @@ module Async
 
       # The task that owns the consumer ended without close (see Group::Member#orphaned!): no group traffic any more.
       def abandon
-        return if @closed
+        return if closed?
         @closed = true
         @watch&.stop unless @watch&.equal?(Async::Task.current?)
         @fetcher.close
@@ -502,8 +507,9 @@ module Async
           metadata_check_interval: [metadata_check_interval, 0.01].max)
       end
 
-      def check_open!
-        raise ConsumerClosedError, "the consumer is closed" if @closed
+      # `closing_ok`: `commit` is still allowed while `close` runs on_revoked and the final commit.
+      def check_open!(closing_ok: false)
+        raise ConsumerClosedError, "the consumer is closed" if @closed || (@closing && !closing_ok)
         @fetcher.check_open!
       end
 

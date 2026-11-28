@@ -324,4 +324,50 @@ describe "Async::Kafka::Consumer groups: offsets" do
       end
     end
   end
+
+  describe "commit from on_revoked" do
+    def joined_with_revoke_commit(broker, events)
+      consumer = gt_consumer(broker, "c1", enable_auto_commit: false)
+      attempts = []
+      gt_subscribe(consumer, "c1", events, ["t"], on_revoked: lambda {|_parts|
+        attempts << ct_outcome {consumer.commit({["t", 0] => 7})}
+      })
+      raise "did not join" unless ct_until {consumer.group_state == :stable && !consumer.assignment.empty?}
+      [consumer, attempts]
+    end
+
+    it "commits from on_revoked during unsubscribe" do
+      gt_run do |broker, coordinator, events|
+        consumer, attempts = joined_with_revoke_commit(broker, events)
+        consumer.unsubscribe
+        expect(attempts).to be == [{["t", 0] => 7}]
+        expect(coordinator.group("g").offsets[["t", 0]]).to be == 7
+        consumer.close
+      end
+    end
+
+    it "commits from on_revoked during close" do
+      gt_run do |broker, coordinator, events|
+        consumer, attempts = joined_with_revoke_commit(broker, events)
+        consumer.close
+        expect(attempts).to be == [{["t", 0] => 7}]
+        expect(coordinator.group("g").offsets[["t", 0]]).to be == 7
+        expect(consumer.closed?).to be == true
+        expect(ct_outcome {consumer.commit({["t", 0] => 8})}).to be_a(CK::ConsumerClosedError)
+      end
+    end
+
+    it "refuses everything but commit while close is revoking" do
+      gt_run do |broker, _coordinator, events|
+        consumer = gt_consumer(broker, "c1", enable_auto_commit: false)
+        seen = []
+        gt_subscribe(consumer, "c1", events, ["t"], on_revoked: lambda {|_parts|
+          seen << consumer.closed? << ct_outcome {consumer.poll(timeout: 0)}.class << ct_outcome {consumer.seek("t", 0, 1)}.class
+        })
+        raise "did not join" unless ct_until {consumer.group_state == :stable && !consumer.assignment.empty?}
+        consumer.close
+        expect(seen).to be == [true, CK::ConsumerClosedError, CK::ConsumerClosedError]
+      end
+    end
+  end
 end
