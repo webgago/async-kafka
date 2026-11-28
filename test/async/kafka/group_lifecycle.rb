@@ -620,4 +620,176 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
       end
     end
   end
+
+  describe "review findings" do
+    def kafka_tasks(root) = root.traverse.filter_map {|node, _| node if node.annotation.to_s.start_with?("kafka")}
+
+    def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    it "does not fail another consumer's in-flight commit when a joining consumer is closed (shared cluster)" do
+      gt_run do |broker, coordinator, _events, _task|
+        cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 2)
+        other = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "other", group_id: "gb", api_timeout: 5))
+        joiner = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "joiner", group_id: "ga"))
+        begin
+          other.assign([["t", 0]])
+          coordinator.delay(8, 0.6, only: ->(request) {request.message.group_id == "gb"})
+          coordinator.delay(11, 1.5, only: ->(request) {request.message.group_id == "ga"})
+          joiner.subscribe(["t"])
+          expect(ct_until {joiner.group_state == :joining && broker.requests_for(11).size >= 1}).to be == true
+          handle = other.commit({["t", 0] => 1}, sync: false)
+          # The commit is answered on a connection of its own: it reaches the broker while the JoinGroup is pending.
+          expect(ct_until(0.3) {broker.requests_for(8).size >= 1}).to be == true
+          joiner.close
+          expect(handle.wait(5)).to be == {["t", 0] => 1}
+          expect(broker.requests_for(8).size).to be == 1 # not failed by the other consumer's close, so not retried
+        ensure
+          other.close
+          cluster.close
+        end
+      end
+    end
+
+    it "closes the group connection of a consumer that is closed, and leaves the other consumers' alone" do
+      gt_run do |broker, _coordinator, _events, _task|
+        cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 2)
+        a = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "a", group_id: "ga"))
+        b = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "b", group_id: "gb"))
+        begin
+          [a, b].each {|c| c.subscribe(["t"])}
+          expect(ct_until {[a, b].each {|c| c.poll(timeout: 0.01)}; [a, b].all? {|c| c.group_state == :stable}}).to be == true
+          keys = -> {cluster.instance_variable_get(:@pool).instance_variable_get(:@connections).keys}
+          expect(keys.call.count {|key| key.size == 3}).to be == 2 # one private group connection per consumer
+          a.close
+          owners = keys.call.filter_map {|key| key[2] if key.size == 3}
+          expect(owners).to be == [b.coordinator]
+          expect(ct_until(0.3) {b.poll(timeout: 0.01); b.group_state != :stable}).to be == false
+        ensure
+          b.close
+          cluster.close
+        end
+      end
+    end
+
+    it "reports the membership lost about session_timeout after the last heartbeat answer when heartbeats are never answered" do
+      gt_run do |broker, coordinator, events, _task|
+        consumer = gt_consumer(broker, "c1", session_timeout: 0.3, request_timeout_overhead: 1)
+        gt_subscribe(consumer, "c1", events)
+        expect(gt_stable(consumer)).to be == true
+        coordinator.delay(12, 5.0, times: 1)
+        started = now
+        expect(ct_until(5) {consumer.poll(timeout: 0.01); count(events, :lost) == 1}).to be == true
+        expect(now - started).to be < 0.9 # session_timeout, not session_timeout + the transport overhead
+        consumer.close
+      end
+    end
+
+    it "refuses static membership when JoinGroup v5 is not available instead of joining as a dynamic member" do
+      ranges = Async::Kafka::Protocol::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+      ranges[11] = (2..4)
+      FakeBroker.run(topics: {"t" => 2}, ranges: ranges) do |broker, task|
+        events = []
+        coordinator = FakeGroupCoordinator.new([broker], parent: task, log: events, initial_delay: 0.05)
+        consumer = gt_consumer(broker, "c1", group_instance_id: "inst-1")
+        gt_subscribe(consumer, "c1", events)
+        outcome = nil
+        ct_until(3) do
+          outcome = ct_outcome {consumer.poll(timeout: 0.01)}
+          outcome.is_a?(StandardError)
+        end
+        expect(outcome).to be_a(CK::ConsumerFatalError)
+        expect(outcome.message).to be(:include?, "static membership")
+        expect((coordinator.group("g")&.members || {})).to be(:empty?)
+        consumer.close
+        coordinator.stop
+      end
+    end
+
+    it "surfaces TOPIC_AUTHORIZATION_FAILED from poll when the only subscribed topic is denied" do
+      FakeBroker.run(topics: {"t" => 2, "denied" => 1}) do |broker, task|
+        events = []
+        coordinator = FakeGroupCoordinator.new([broker], parent: task, log: events, initial_delay: 0.05)
+        broker.on(3) do |request|
+          response = broker.send(:metadata, request)
+          response.topics.each do |topic|
+            next unless topic.name == "denied"
+            topic.error_code = 29
+            topic.partitions = []
+          end
+          response
+        end
+        consumer = gt_consumer(broker, "c1")
+        gt_subscribe(consumer, "c1", events, ["denied"])
+        outcome = nil
+        ct_until(3) do
+          outcome = ct_outcome {consumer.poll(timeout: 0.01)}
+          outcome.is_a?(StandardError)
+        end
+        expect(outcome).to be_a(CK::Errors::TopicAuthorizationFailed)
+        expect(outcome.message).to be(:include?, "denied")
+        consumer.close
+        coordinator.stop
+      end
+    end
+
+    it "reports a denied topic once per detection and keeps delivering the allowed topic" do
+      FakeBroker.run(topics: {"t" => 1, "denied" => 1}) do |broker, task|
+        events = []
+        coordinator = FakeGroupCoordinator.new([broker], parent: task, log: events, initial_delay: 0.05)
+        gt_append(broker, "t", 0, %w[a b])
+        broker.on(3) do |request|
+          response = broker.send(:metadata, request)
+          response.topics.each do |topic|
+            next unless topic.name == "denied"
+            topic.error_code = 29
+            topic.partitions = []
+          end
+          response
+        end
+        consumer = gt_consumer(broker, "c1")
+        gt_subscribe(consumer, "c1", events, %w[t denied])
+        errors = []
+        records = []
+        ct_until(5) do
+          begin
+            records.concat(consumer.poll(timeout: 0.01))
+          rescue CK::Error => e
+            errors << e
+          end
+          records.size >= 2 && !errors.empty?
+        end
+        expect(ct_values(records)).to be == %w[a b]
+        expect(errors.first).to be_a(CK::Errors::TopicAuthorizationFailed)
+        expect(consumer.group_state).to be == :stable
+        consumer.close
+        coordinator.stop
+      end
+    end
+
+    it "rejects unsubscribe from the on_revoked callback that an unsubscribe is running (no recursion)" do
+      gt_run do |broker, _coordinator, events, _task|
+        consumer = gt_consumer(broker, "c1")
+        calls = 0
+        inner = []
+        gt_subscribe(consumer, "c1", events, ["t"], on_revoked: ->(_parts) {
+          calls += 1
+          inner << ct_outcome {consumer.unsubscribe} if calls < 4
+        })
+        expect(gt_stable(consumer)).to be == true
+        calls = 0
+        consumer.unsubscribe
+        expect(inner.first).to be_a(CK::StateError)
+        expect(calls).to be == 1
+        consumer.close
+      end
+    end
+
+    it "starts no fibers when Consumer.new fails because of an invalid owner_check_interval" do
+      FakeBroker.run(topics: {"t" => 1}) do |broker, root|
+        outcome = ct_outcome {CK::Consumer.new(bootstrap_servers: broker.address, **ct_options(owner_check_interval: 0))}
+        expect(outcome).to be_a(CK::ConfigError)
+        expect(kafka_tasks(root).map(&:annotation)).to be == []
+      end
+    end
+  end
 end
