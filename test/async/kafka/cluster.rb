@@ -77,6 +77,31 @@ describe "Async::Kafka::Cluster" do
     end
   end
 
+  it "refuses to fetch metadata from a broker that only speaks Metadata v0-v3 (it could auto-create topics)" do
+    ranges = AKCL::Protocol::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+    ranges[3] = (0..3)
+    FakeBroker.run(topics: {"a" => 1}, ranges: ranges) do |broker|
+      cluster = cluster_for(broker)
+      error = outcome_of {cluster.refresh_metadata!(topics: ["a"])}
+      expect(error).to be_a(AKCL::UnsupportedVersionError)
+      expect(error.message).to be =~ /Metadata only up to v3/
+      expect(broker.requests_for(3)).to be(:empty?) # nothing that could create a topic was sent
+      cluster.close
+    end
+  end
+
+  it "uses Metadata v4 when that is the broker's maximum" do
+    ranges = AKCL::Protocol::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+    ranges[3] = (0..4)
+    FakeBroker.run(topics: {"a" => 1}, ranges: ranges) do |broker|
+      cluster = cluster_for(broker)
+      cluster.refresh_metadata!(topics: ["a"])
+      expect(broker.requests_for(3).map(&:version)).to be == [4]
+      expect(broker.requests_for(3).last.message.allow_auto_topic_creation).to be == false
+      cluster.close
+    end
+  end
+
   it "finds partition leaders and raises retriable errors for unknown or leaderless partitions" do
     FakeBroker.run(topics: {"orders" => 2}) do |broker|
       cluster = cluster_for(broker)

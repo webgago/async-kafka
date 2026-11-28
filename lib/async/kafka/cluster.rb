@@ -19,6 +19,8 @@ module Async
     class Cluster
       DEFAULT_PORT = 9092
       MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
+      # First Metadata version with allow_auto_topic_creation; older ones cannot ask the broker not to create topics.
+      MIN_METADATA_VERSION = 4
 
       # One refresh in progress for `topics` (nil = all topics); waiters block in #wait and get its result (or error).
       class Flight
@@ -199,7 +201,12 @@ module Async
         failures = []
         candidates.each do |key, host, port, node_id|
           connection = @pool.checkout(key, host, port, node_id: node_id)
-          response = connection.request(metadata_request(topics))
+          version = connection.version_for(Protocol::Messages::MetadataRequest)
+          if version < MIN_METADATA_VERSION # as the Java client: refuse rather than let a Metadata request create topics
+            raise UnsupportedVersionError, "#{host}:#{port} supports Metadata only up to v#{version}; " \
+              "v#{MIN_METADATA_VERSION} is needed to disable automatic topic creation"
+          end
+          response = connection.request(metadata_request(topics), version: version)
           Errors.raise_for(response.error_code, "Metadata request to #{host}:#{port}")
           @pool.close_where {|k| k == key} if key.first == :bootstrap
           return response
