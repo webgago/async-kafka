@@ -62,7 +62,7 @@ module Async
 
           attr_reader :state, :generation, :member_id, :protocol_name, :settings, :mode
 
-          def initialize(fetcher:, cluster:, coordinator:, committer:, settings:, group:, parent:)
+          def initialize(fetcher:, cluster:, coordinator:, committer:, settings:, group:, parent:, on_abandon: nil)
             @fetcher = fetcher
             @cluster = cluster
             @coordinator = coordinator
@@ -70,6 +70,7 @@ module Async
             @settings = settings
             @group = group
             @parent = parent
+            @on_abandon = on_abandon
             @clock = settings.clock
             @mode = :none
             @state = :unjoined
@@ -174,6 +175,19 @@ module Async
 
           def fatal!(error) = fail!(error)
 
+          # The task that created the consumer is gone (see Heartbeat): drop everything without LeaveGroup or a
+          # commit, so the broker's session timeout evicts the member like any dead process.
+          def orphaned!
+            return if @closing
+            Console.warn(self, "group #{@group.group_id.inspect}: the task that created the consumer ended without " \
+              "closing it; abandoning the membership (the broker evicts it after session_timeout)")
+            @closing = true
+            @state = :closed
+            stop_heartbeat
+            @on_abandon&.call
+            @task.stop if @task && !@task.equal?(Async::Task.current?)
+          end
+
           # Stops the member: callbacks, commit and LeaveGroup (bounded by close_timeout), then its fibers.
           # Idempotent; callable from any fiber, including from inside a callback.
           def close(commit:)
@@ -206,7 +220,7 @@ module Async
           # ---- the member fiber ----
 
           def run
-            until @closing
+            until @closing || @state == :failed
               case @mode
               when :subscribed
                 @idle ? @wakeup.wait : tick
@@ -223,6 +237,7 @@ module Async
           end
 
           def tick
+            return orphaned! unless Async::Task.current.parent.equal?(@parent)
             if @state != :stable || @rejoin_reason
               rebalance
             else
@@ -244,6 +259,7 @@ module Async
           end
 
           def manual_tick
+            return orphaned! unless Async::Task.current.parent.equal?(@parent)
             now = @clock.call
             @next_commit_at ||= now + @group.auto_commit_interval
             auto_commit(now)
@@ -599,7 +615,8 @@ module Async
               if @mode == :subscribed
                 joined = COMMIT_STATES.include?(@state) && @generation >= 0
                 partitions = @fetcher.positions.assignment
-                if joined && !partitions.empty? && !@in_callback
+                # (a rebalance in progress already ran on_revoked)
+                if joined && !partitions.empty? && !@in_callback && @state != :rebalancing
                   @fetcher.hold(partitions)
                   run_callback_for_close(partitions)
                 end
@@ -643,10 +660,7 @@ module Async
             @wakeup.set
           end
 
-          def fence_context
-            "group #{@group.group_id.inspect}: the group instance id #{@group.group_instance_id.inspect} is used by " \
-              "another consumer, so this one was fenced and cannot continue"
-          end
+          def fence_context = Codes.fence_message(@group.group_id, @group.group_instance_id)
 
           def ms(seconds) = (seconds * 1000).round
         end

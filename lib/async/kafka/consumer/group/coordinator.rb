@@ -24,6 +24,11 @@ module Async
           FENCED_INSTANCE_ID = 82
           MEMBER_ID_REQUIRED = 79
 
+          def self.fence_message(group_id, instance_id)
+            "group #{group_id.inspect}: the group instance id #{instance_id.inspect} is used by another consumer, " \
+              "so this one was fenced and cannot continue"
+          end
+
           # The coordinator moved or is not ready: look it up again, then retry.
           COORDINATOR_TROUBLE = [COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR, COORDINATOR_LOAD_IN_PROGRESS].freeze
           # The member's place in the group is gone (or the group is moving on without it).

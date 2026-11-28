@@ -61,6 +61,8 @@ class FakeGroupCoordinator
   def delay(api_key, seconds, times: 1, only: nil) = @faults << Fault.new(api_key, :delay, seconds, times, only)
   def disconnect(api_key, times: 1, only: nil) = @faults << Fault.new(api_key, :disconnect, nil, times, only)
 
+  def clear_faults = @faults.clear
+
   # Expires members whose session ran out, like the broker's heartbeat purgatory.
   def sweep
     @groups.each_value do |g|
@@ -302,9 +304,9 @@ class FakeGroupCoordinator
     m = request.message
     g = @groups[m.group_id]
     @log << [:sync, request.client_id]
+    return sync_error(82) if fenced?(g, m.group_instance_id, m.member_id)
     member = g.members[m.member_id]
     return sync_error(25) unless member
-    return sync_error(82) if m.group_instance_id && member.instance_id != m.group_instance_id
     return sync_error(22) if m.generation_id != g.generation
     return sync_error(27) if g.state == :preparing
     member.last_seen = @clock.call
@@ -328,6 +330,14 @@ class FakeGroupCoordinator
     end
   end
 
+  # A request that carries a group instance id whose current member id is another one comes from a replaced
+  # (fenced) static member, whatever else is wrong with it.
+  def fenced?(g, instance, member_id)
+    return false unless instance
+    current = g.members.values.find {|x| x.instance_id == instance}
+    current && current.member_id != member_id
+  end
+
   def sync_error(code) = Messages::SyncGroupResponse.new(error_code: code)
 
   # ---- Heartbeat ----
@@ -335,9 +345,9 @@ class FakeGroupCoordinator
   def heartbeat(request)
     m = request.message
     g = @groups[m.group_id]
+    return Messages::HeartbeatResponse.new(error_code: 82) if fenced?(g, m.group_instance_id, m.member_id)
     member = g.members[m.member_id]
     return Messages::HeartbeatResponse.new(error_code: 25) unless member
-    return Messages::HeartbeatResponse.new(error_code: 82) if m.group_instance_id && member.instance_id != m.group_instance_id
     return Messages::HeartbeatResponse.new(error_code: 22) if m.generation_id != g.generation && g.state != :preparing
     member.last_seen = @clock.call
     Messages::HeartbeatResponse.new(error_code: g.state == :preparing ? 27 : 0)
@@ -381,9 +391,9 @@ class FakeGroupCoordinator
   def commit_check(g, m)
     generation = m.generation_id_or_member_epoch
     if generation >= 0 || !m.member_id.empty? || m.group_instance_id
+      return 82 if fenced?(g, m.group_instance_id, m.member_id)
       member = g.members[m.member_id]
       return 25 unless member
-      return 82 if m.group_instance_id && member.instance_id != m.group_instance_id
       return 27 if g.state == :awaiting_sync
       return 22 if generation != g.generation
       member.last_seen = @clock.call

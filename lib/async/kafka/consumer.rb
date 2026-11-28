@@ -70,7 +70,7 @@ module Async
       DEFAULT_ASSIGNORS = %i[range roundrobin].freeze
 
       # @api private -- for the group coordinator of milestone 6b (assign/revoke hooks, committable offsets).
-      attr_reader :fetcher, :cluster, :committer, :member
+      attr_reader :fetcher, :cluster, :coordinator, :committer, :member
 
       def self.open(**options)
         consumer = new(**options)
@@ -413,13 +413,21 @@ module Async
 
       private
 
+      # The task that owns the consumer ended without close (see Group::Member#orphaned!): no group traffic any more.
+      def abandon
+        return if @closed
+        @closed = true
+        @fetcher.close
+        @cluster.close if @owns_cluster
+      end
+
       def require_group!(what)
         raise ConfigError, "#{what} needs a group_id (Consumer.new(group_id: ...))" unless @group
       end
 
       def group_member
         @member ||= Group::Member.new(fetcher: @fetcher, cluster: @cluster, coordinator: @coordinator,
-          committer: @committer, settings: @settings, group: @group, parent: @parent)
+          committer: @committer, settings: @settings, group: @group, parent: @parent, on_abandon: method(:abandon))
       end
 
       def normalize_offsets(offsets)
