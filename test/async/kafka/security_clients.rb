@@ -50,6 +50,24 @@ describe "Async::Kafka clients over TLS and SASL" do
     end
   end
 
+  it "retries a record whose TLS connection fails on write with an SSLError instead of failing the producer" do
+    secured_run do |broker|
+      producer = AKS::Producer.new(bootstrap_servers: broker.address, request_timeout_overhead: 2, linger: 0.01,
+        **secured_options)
+      expect(producer.produce("t", "warm").wait(timeout: 5)).to be_a(AKS::DeliveryReport)
+      producer.cluster.connections.select(&:connected?).each do |conn|
+        conn.instance_variable_get(:@io).define_singleton_method(:write) {|*| raise OpenSSL::SSL::SSLError, "SSL_write"}
+      end
+      report = begin
+        producer.produce("t", "after").wait(timeout: 5)
+      rescue StandardError => e
+        e
+      end
+      expect(report).to be_a(AKS::DeliveryReport) # redelivered over a new connection; not ProducerFatalError
+      producer.close
+    end
+  end
+
   it "consumes with manual assignment over ssl and sasl_plaintext" do
     [:sasl_ssl, :sasl_plaintext].each do |protocol|
       sasl = FakeSasl.new(users: sec_users)

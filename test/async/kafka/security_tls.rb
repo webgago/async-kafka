@@ -63,6 +63,31 @@ describe "Async::Kafka TLS" do
     end
   end
 
+  describe "a failure on an established TLS connection" do
+    it "turns an SSLError from the socket write into a retriable-by-the-caller ConnectionError and closes the connection" do
+      tls_broker do |broker|
+        conn = sec_connection(broker, security: sec_tls).connect
+        conn.instance_variable_get(:@io).define_singleton_method(:write) {|*| raise OpenSSL::SSL::SSLError, "SSL_write"}
+        error = sec_outcome {conn.request(sec_metadata_request("a"))}
+        expect(error).to be_a(AKS::ConnectionError)
+        expect(error.message).to be(:include?, "write to")
+        expect(error.request_sent?).to be == true # the frame may have reached the broker
+        expect(conn.closed?).to be == true
+        expect(sec_outcome {conn.request(sec_metadata_request("a"))}).to be_a(AKS::ConnectionClosedError)
+      end
+    end
+  end
+
+  it "gives every concurrent first caller the non-retriable TlsError when the TLS setup fails" do
+    tls_broker(TestPki.server_context(:untrusted_server)) do |broker|
+      conn = sec_connection(broker, security: sec_tls)
+      errors = Array.new(3) {Async::Task.current.async {sec_outcome {conn.request(sec_metadata_request("a"))}}}.map(&:wait)
+      expect(errors.map(&:class)).to be == [AKS::TlsError] * 3
+      expect(errors.map(&:retriable?)).to be == [false] * 3
+      expect(sec_outcome {conn.request(sec_metadata_request("a"))}).to be_a(AKS::TlsError) # and later callers too
+    end
+  end
+
   describe "a supplied ssl_context that verifies host names itself" do
     def verifying_context
       OpenSSL::SSL::SSLContext.new.tap do |ctx|

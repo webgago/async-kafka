@@ -13,6 +13,15 @@ describe "Async::Kafka SASL" do
     AKS::Security.new(protocol: :sasl_plaintext, sasl: sec_sasl(mechanism: mechanism, **sasl))
   end
 
+  it "gives every concurrent first caller the AuthenticationError when the SASL setup fails" do
+    sasl_broker do |broker|
+      conn = sec_connection(broker, security: plain_security(password: "wrong"))
+      errors = Array.new(3) {Async::Task.current.async {sec_outcome {conn.request(sec_metadata_request("a"))}}}.map(&:wait)
+      expect(errors.map(&:class)).to be == [AKS::AuthenticationError] * 3
+      expect(errors.map(&:retriable?)).to be == [false] * 3
+    end
+  end
+
   %i[plain scram_sha_256 scram_sha_512].each do |mechanism|
     it "authenticates with #{mechanism} after ApiVersions and before any other request" do
       sasl_broker do |broker|

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "socket"
+require "openssl"
 require "async"
 require "async/semaphore"
 require "async/condition"
@@ -93,6 +94,7 @@ module Async
         @correlation_id = 0
         @ready = false
         @closed = false
+        @setup_error = nil
         @frames_read = 0
         @session_lifetime_ms = 0
         @reauthentications = 0
@@ -132,7 +134,10 @@ module Async
             @ready = true
             start_reauth_timer
           rescue Exception => error # rubocop:disable Lint/RescueException
-            terminate(setup_error(error))
+            failure = setup_error(error)
+            # What every other caller of this attempt (queued on the mutex, or arriving later) must see: the
+            # setup failure itself, not a bare "closed" (an AuthenticationError or TlsError is not retriable).
+            @setup_error = failure if terminate(failure)
             raise
           end
         end
@@ -352,7 +357,9 @@ module Async
             pending.write_started = true
             pending.on_write&.call
             @io.write(frame)
-          rescue IOError, SystemCallError => e
+          rescue IOError, SystemCallError, OpenSSL::SSL::SSLError => e
+            # An SSLError on an established TLS connection (a record-layer failure, a fatal alert) is a transport
+            # failure like a reset: it fails the connection, not the caller's request for good.
             error = ConnectionError.new("write to #{address} failed: #{e.message}", host: @host, port: @port)
             terminate(error)
             raise error
@@ -415,7 +422,7 @@ module Async
         loop {dispatch(read_frame)}
       rescue ConnectionError => e
         terminate(e)
-      rescue IOError, SystemCallError => e
+      rescue IOError, SystemCallError, OpenSSL::SSL::SSLError => e
         terminate(ConnectionError.new("read from #{address} failed: #{e.message}", host: @host, port: @port))
       rescue StandardError => e
         terminate(ConnectionError.new("unexpected #{e.class} reading from #{address}: #{e.message}",
@@ -584,7 +591,7 @@ module Async
 
       def close_quietly(io)
         io&.close
-      rescue IOError, SystemCallError
+      rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
         nil
       end
 
@@ -595,6 +602,7 @@ module Async
       end
 
       def raise_closed!
+        raise @setup_error.dup if @setup_error # the connection never became ready: say why, for every caller
         reason = @close_error ? " (#{@close_error.message})" : ""
         raise ConnectionClosedError.new("connection to #{address} is closed#{reason}", host: @host, port: @port,
           request_sent: false)
