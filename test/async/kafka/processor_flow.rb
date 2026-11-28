@@ -388,4 +388,32 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
       end
     end
   end
+
+  describe "a revoke abandoned by the member's rebalance timer (review round 3)" do
+    it "still removes the partition state and voids the late results" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events|
+        pt_fill(broker, {0 => 2})
+        gate = Async::Condition.new
+        release = false
+        processor = pt_processor(broker, commit: :batch, commit_interval: 60, revoke_timeout: 30)
+        task = pt_start(processor) do |m|
+          gate.wait until release if m.offset == 0
+        end
+        expect(ct_until {processor.stats.in_flight == 1}).to be == true
+        timeout_class = Class.new(StandardError)
+        begin
+          Async::Task.current.with_timeout(0.2, timeout_class) {processor.send(:on_revoked, [["t", 0]])}
+        rescue timeout_class
+          nil
+        end
+        expect(processor.stats.assigned).to be == [] # not eligible for commits any more
+        release = true
+        gate.signal
+        expect(ct_until {processor.stats.in_flight.zero?}).to be == true
+        expect(processor.stats.processed).to be == 0 # the late result was voided
+        processor.stop
+        task.wait
+      end
+    end
+  end
 end

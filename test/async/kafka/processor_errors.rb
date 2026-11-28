@@ -168,4 +168,93 @@ describe "Async::Kafka::Processor: handler errors" do
       expect(logger.at(:warn).any? {|l| l[2].to_s.include?("dropping a commit")}).to be == true
     end
   end
+
+  describe "cancelled handlers and lost partitions (review round 3)" do
+    it "does not commit a handler cancelled by shutdown_timeout whose ensure raised (on_error: :skip)" do
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+        pt_fill(broker, {0 => 3})
+        processor = pt_processor(broker, commit: :batch, commit_interval: 60, shutdown_timeout: 0.2, on_error: :skip)
+        handler = lambda do |m|
+          next unless m.offset == 1
+          begin
+            sleep 30
+          ensure
+            raise ArgumentError, "cleanup failed" # replaces the cancellation
+          end
+        end
+        task = pt_start(processor, &handler)
+        expect(ct_until {processor.stats.processed == 1 && processor.stats.in_flight == 1}).to be == true
+        processor.stop
+        task.wait
+        expect(processor.stats.skipped).to be == 0
+        expect(pt_offsets(coordinator)[["t", 0]]).to be == 1 # offset 1 never completed
+      end
+    end
+
+    it "does not commit a handler cancelled by shutdown_timeout that swallows the cancellation and returns" do
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+        pt_fill(broker, {0 => 3})
+        processor = pt_processor(broker, commit: :batch, commit_interval: 60, shutdown_timeout: 0.2)
+        task = pt_start(processor) do |m|
+          next unless m.offset == 1
+          begin
+            sleep 30
+          rescue Async::Cancel
+            nil
+          end
+        end
+        expect(ct_until {processor.stats.processed == 1 && processor.stats.in_flight == 1}).to be == true
+        processor.stop
+        task.wait
+        expect(pt_offsets(coordinator)[["t", 0]]).to be == 1
+      end
+    end
+
+    it "records no skipped count when the partition was lost while a callable on_error ran (cancellation swallowed)" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events|
+        pt_fill(broker, {0 => 1})
+        entered = false
+        on_error = lambda do |_e, _m|
+          entered = true
+          begin
+            sleep 30
+          rescue Async::Cancel
+            nil
+          end
+        end
+        processor = pt_processor(broker, commit: :batch, commit_interval: 60, on_error: on_error)
+        task = pt_start(processor) {|_m| raise "boom"}
+        expect(ct_until {entered}).to be == true
+        processor.send(:on_lost, [["t", 0]])
+        expect(ct_until {processor.stats.in_flight.zero?}).to be == true
+        expect(processor.stats.skipped).to be == 0
+        processor.stop
+        task.wait
+      end
+    end
+
+    it "does not stop the processor when on_error raises after the partition was lost" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events|
+        pt_fill(broker, {0 => 1})
+        entered = false
+        on_error = lambda do |_e, _m|
+          entered = true
+          begin
+            sleep 30
+          rescue Async::Cancel
+            raise IOError, "cleanup failed while cancelled"
+          end
+        end
+        processor = pt_processor(broker, commit: :batch, commit_interval: 60, on_error: on_error)
+        task = pt_start(processor) {|_m| raise "boom"}
+        expect(ct_until {entered}).to be == true
+        processor.send(:on_lost, [["t", 0]])
+        expect(ct_until {processor.stats.in_flight.zero?}).to be == true
+        expect(processor.stats.failed).to be == 0
+        expect(processor.stopped?).to be == false # a lost partition's failure must not stop the healthy ones
+        processor.stop
+        task.wait
+      end
+    end
+  end
 end
