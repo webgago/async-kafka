@@ -251,6 +251,28 @@ describe "Async::Kafka::Connection" do
     end
   end
 
+  it "does not mark an already-written request retriable when another request times out unsent and terminates" do
+    FakeBroker.run do |broker, task|
+      broker.on(3) {FakeBroker::Hang.new}
+      conn = connection_to(broker, request_timeout_overhead: 0.05).connect
+      written = task.async {outcome {conn.request(MetadataRequestFor.call, timeout: 5)}}
+      sleep 0.05
+      expect(broker.requests.count {|r| r.api_key == 3}).to be == 1
+      mutex = conn.instance_variable_get(:@write_mutex)
+      held = Thread::Queue.new
+      holder = task.async {mutex.synchronize {held << 1; sleep 3}}
+      held.pop
+      unsent = outcome {task.with_timeout(2) {conn.request(MetadataRequestFor.call, timeout: 0.05)}}
+      holder.stop
+      expect(unsent.request_sent?).to be == false
+      error = written.wait
+      expect(error).to be_a(AKC::ConnectionError)
+      expect(error.request_sent?).to be == true
+      expect(error.retriable?).to be == false
+      expect(unsent.request_sent?).to be == false # copies do not alias the originator
+    end
+  end
+
   it "fails requests waiting on a connection that is closed under them" do
     FakeBroker.run do |broker, task|
       broker.on(3) {FakeBroker::Hang.new}
