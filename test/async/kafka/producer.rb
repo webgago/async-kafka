@@ -585,6 +585,27 @@ describe "Async::Kafka::Producer" do
       end
     end
 
+    it "does not deadlock when a delivery callback closes while another fiber is already closing" do
+      # No pt_run here: its ensure would close again and hang on the very deadlock under test.
+      FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+        producer = PK::Producer.new(bootstrap_servers: broker.address, **pt_options)
+        callback_closed = false
+        producer.produce("t", "a") {|_handle| producer.close; callback_closed = true}
+        closer = task.async {producer.close(timeout: 2)} # already closing when the callback runs
+        finished = begin
+          task.with_timeout(3) {closer.wait}
+          true
+        rescue Async::TimeoutError
+          false
+        ensure
+          closer.stop # a stuck closer would otherwise keep the reactor alive
+        end
+        expect(finished).to be == true
+        expect(callback_closed).to be == true
+        expect(producer.closed?).to be == true
+      end
+    end
+
     it "fails pending records instead of hanging when the reactor ends without close" do
       handle = nil
       Async do |task|

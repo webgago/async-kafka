@@ -231,6 +231,24 @@ describe "Async::Kafka::RecordBatch" do
       expect(roundtrip(sample(1)).timestamp_type).to be == :create_time
     end
 
+    it "decodes every record of a LogAppendTime batch with the batch max_timestamp" do
+      records = [Rec.new(key: "a", value: "1", timestamp: 1000), Rec.new(key: "b", value: "2", timestamp: 1300)]
+      bytes = RB.build(records, timestamp_type: :log_append_time).dup.force_encoding(Encoding::BINARY)
+      # A broker overwrites MaxTimestamp when it appends and leaves the record deltas as the producer sent them.
+      # Patch MaxTimestamp to 9000 and recompute the CRC, as a broker does.
+      bytes[8 + 4 + 4 + 1 + 4 + 2 + 4 + 8, 8] = [9000].pack("q>")
+      bytes[17, 4] = [Async::Kafka::CRC32C.checksum(bytes.byteslice(21..))].pack("N")
+      batch = RB.decode(bytes)
+      expect(batch.timestamp_type).to be == :log_append_time
+      expect(batch.max_timestamp).to be == 9000
+      expect(batch.records.map(&:timestamp)).to be == [9000, 9000]
+    end
+
+    it "keeps per-record timestamps in CreateTime batches" do
+      batch = roundtrip([Rec.new(value: "1", timestamp: 1000), Rec.new(value: "2", timestamp: 1300)])
+      expect(batch.records.map(&:timestamp)).to be == [1000, 1300]
+    end
+
     it "does not hand control records to the application as data" do
       commit_key = [0, 1].pack("s>s>")
       abort_key = [0, 0].pack("s>s>")
