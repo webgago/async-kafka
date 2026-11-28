@@ -36,9 +36,33 @@ describe "Async::Kafka::Processor: commits" do
         expect(ct_until {processor.stats.processed == 13}).to be == true
         expect(ct_until {committed(coordinator).to_i >= 5}).to be == true
         sleep 0.1
-        # at most the resolved messages up to the last threshold crossing: 5, 10 (or a coalesced 13 never earlier than 5)
+        # whatever the scheduling: the first commit comes at the first threshold crossing (5, 10, or a commit that
+        # coalesced everything resolved meanwhile, up to 13), never earlier and never at the 60s interval
         expect(offsets_committed_for(events).all? {|o| o >= 5}).to be == true
-        expect(committed(coordinator)).to be < 13
+        expect(committed(coordinator)).to be <= 13
+        processor.stop
+        task.wait
+        expect(committed(coordinator)).to be == 13
+      end
+    end
+
+    it "commits everything resolved so far in one coalesced commit when the first threshold commit is slow" do
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, events|
+        pt_fill(broker, {0 => 13})
+        first = true
+        original = coordinator.method(:offset_commit)
+        coordinator.define_singleton_method(:offset_commit) do |request|
+          if first
+            first = false
+            sleep 0.2 # the first commit (5) stays in flight while the other messages are processed
+          end
+          original.call(request)
+        end
+        processor = pt_processor(broker, commit: :batch, commit_interval: 60, commit_threshold: 5)
+        task = pt_start(processor) {|_m| nil}
+        expect(ct_until {processor.stats.processed == 13}).to be == true
+        expect(ct_until(3) {committed(coordinator) == 13}).to be == true # before any shutdown commit
+        expect(offsets_committed_for(events).all? {|o| o >= 5}).to be == true
         processor.stop
         task.wait
         expect(committed(coordinator)).to be == 13
