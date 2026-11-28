@@ -13,6 +13,15 @@ module Async
 
       # Raised for an API version outside a message's valid range.
       class UnsupportedVersionError < Error; end
+
+      # Raised when a RecordBatch fails its CRC-32C check (or is otherwise provably corrupt).
+      class CorruptBatchError < DecodeError; end
+
+      # Raised when a batch uses a compression codec that is not registered (see Async::Kafka::Compression).
+      class UnsupportedCompressionError < Error; end
+
+      # Raised when decompressed data would exceed the configured maximum size (decompression-bomb guard).
+      class DecompressionSizeError < DecodeError; end
     end
   end
 end
