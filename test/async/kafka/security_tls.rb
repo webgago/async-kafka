@@ -222,4 +222,31 @@ describe "Async::Kafka TLS" do
       expect(sec_until {broker.open_connections.zero?}).to be == true
     end
   end
+
+  it "reports verification as disabled when the supplied ssl_context was switched to VERIFY_NONE afterwards" do
+    context = OpenSSL::SSL::SSLContext.new
+    context.verify_mode = OpenSSL::SSL::VERIFY_PEER
+    warnings = []
+    logger = Object.new
+    logger.define_singleton_method(:warn) {|*, &block| warnings << block&.call}
+    config = AKS::Security::Tls::Config.new(logger: logger, ssl_context: context)
+    expect(config.verify?).to be == true
+    expect(config.inspect).to be(:include?, "verify=true")
+    context.verify_mode = OpenSSL::SSL::VERIFY_NONE
+    expect(config.verify?).to be == false
+    expect(config.inspect).to be(:include?, "verify=false")
+    expect(context).not.to be(:frozen?) # the caller's context stays the caller's
+    expect(warnings).to be == []
+  end
+
+  it "warns when the supplied ssl_context does not verify the peer from the start" do
+    context = OpenSSL::SSL::SSLContext.new
+    context.verify_mode = OpenSSL::SSL::VERIFY_NONE
+    warnings = []
+    logger = Object.new
+    logger.define_singleton_method(:warn) {|*, &block| warnings << block&.call}
+    config = AKS::Security::Tls::Config.new(logger: logger, ssl_context: context)
+    expect(config.verify?).to be == false
+    expect(warnings.size).to be == 1
+  end
 end

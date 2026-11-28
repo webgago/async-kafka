@@ -34,7 +34,9 @@ module Async
         # min_version::            :TLS1_2 (default) or :TLS1_3
         # ciphers::                OpenSSL cipher list (TLS 1.2 and below), nil = OpenSSL defaults
         # ssl_context::            a ready OpenSSL::SSL::SSLContext; it replaces every option above except
-        #                          hostname_verification (its own verify_mode decides whether the peer is verified)
+        #                          hostname_verification (its own verify_mode decides whether the peer is verified).
+        #                          The context stays yours: it is used as given (not copied or frozen), `verify?`
+        #                          reads its live mode, and changing it after the connections were opened is up to you
         class Config
           attr_reader :context, :hostname_verification
 
@@ -46,13 +48,14 @@ module Async
               raise ConfigError, "ssl: hostname_verification must be true or false"
             end
             @context = options[:ssl_context] || build_context(options)
-            @verify = @context.verify_mode != OpenSSL::SSL::VERIFY_NONE
             @summary = summarize(options)
             warn_insecure(logger)
             freeze
           end
 
-          def verify? = @verify
+          # Whether the broker certificate is verified: read from the context in use, so a supplied `ssl_context:`
+          # (which stays the caller's object, never frozen or copied here) that is switched later is not misreported.
+          def verify? = @context.verify_mode != OpenSSL::SSL::VERIFY_NONE
 
           def socket_factory
             config = self
@@ -62,7 +65,7 @@ module Async
           end
 
           def to_s = inspect
-          def inspect = "#<#{self.class.name} #{@summary}>"
+          def inspect = "#<#{self.class.name} #{@summary} verify=#{verify?} hostname_verification=#{@hostname_verification}>"
 
           private
 
@@ -137,16 +140,14 @@ module Async
             parts << (options[:ssl_context] ? "ssl_context=custom" : "ca=#{options[:ca_file] || options[:ca_path] || "system"}")
             parts << "client_cert=#{options[:cert_file]}" if options[:cert_file]
             parts << "key_password=#{Secret::MASK}" if options[:key_password]
-            parts << "verify=#{@verify}"
-            parts << "hostname_verification=#{@hostname_verification}"
             parts.join(" ")
           end
 
           def warn_insecure(logger)
-            unless @verify
+            unless verify?
               logger.warn(self) {"TLS certificate verification is disabled (ssl: {verify: false}); do not use this in production"}
             end
-            if @verify && !@hostname_verification
+            if verify? && !@hostname_verification
               logger.warn(self) {"TLS host name verification is disabled (ssl: {hostname_verification: false})"}
             end
           end
