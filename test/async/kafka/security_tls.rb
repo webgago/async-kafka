@@ -184,6 +184,21 @@ describe "Async::Kafka TLS" do
     end
   end
 
+  it "gives every concurrent and later caller the same non-retriable TlsError when the reader ended the TLS 1.3 setup" do
+    context = TestPki.server_context(client_auth: :required)
+    context.min_version = OpenSSL::SSL::TLS1_3_VERSION
+    tls_broker(context) do |broker|
+      conn = sec_connection(broker, security: sec_tls(min_version: :TLS1_3))
+      tasks = Array.new(4) {Async::Task.current.async {sec_outcome {conn.request(sec_metadata_request("a"))}}}
+      errors = tasks.map(&:wait)
+      later = sec_outcome {conn.request(sec_metadata_request("a"))}
+      expect(errors.map(&:class)).to be == [AKS::TlsError] * 4
+      expect(later).to be_a(AKS::TlsError)
+      expect(later.message).to be(:include?, "client certificate")
+      expect(later).not.to be_a(AKS::ConnectionClosedError)
+    end
+  end
+
   it "reads an encrypted client key with a String or a callable password" do
     context = TestPki.server_context(client_auth: :required)
     key = TestPki.encrypted_key_pem(:client, "key-pass-123")

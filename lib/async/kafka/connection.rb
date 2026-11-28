@@ -95,6 +95,7 @@ module Async
         @ready = false
         @closed = false
         @setup_error = nil
+        @client_closed = false
         @frames_read = 0
         @session_lifetime_ms = 0
         @reauthentications = 0
@@ -137,7 +138,10 @@ module Async
             failure = setup_error(error)
             # What every other caller of this attempt (queued on the mutex, or arriving later) must see: the
             # setup failure itself, not a bare "closed" (an AuthenticationError or TlsError is not retriable).
-            @setup_error = failure if terminate(failure)
+            # The reader or the writer may have closed the connection first (a TLS 1.3 client-certificate alert
+            # arrives after the handshake): then `terminate` is a no-op, but the failure is still the setup's
+            # and must be cached too. Only a close by the client itself keeps its plain "closed" answer.
+            @setup_error = failure if terminate(failure) || !@client_closed
             raise
           end
         end
@@ -176,6 +180,7 @@ module Async
 
       # Idempotent. Fails every request in flight with ConnectionClosedError and stops the reader fiber.
       def close
+        @client_closed = true
         terminate(ConnectionClosedError.new("connection to #{address} was closed by the client", host: @host, port: @port))
         self
       end
