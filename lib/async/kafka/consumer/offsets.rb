@@ -128,6 +128,8 @@ module Async
             end
             by_node[leader.node_id] << tp
           rescue Error => e
+            # A broker's non-retriable verdict (authorization failed, ...) will not change by waiting for it.
+            raise if e.is_a?(KafkaError) && !e.retriable?
             yield nil, nil, e
           end
           by_node.each {|node_id, tps| yield node_id, tps, nil}
