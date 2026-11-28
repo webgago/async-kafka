@@ -307,7 +307,7 @@ module Async
             return if absent == :never
             ref = "@#{f.ruby_name}"
             default = default_expr(f)
-            differs = if f.array && default == "[]" then "!#{ref}.to_a.empty?"
+            differs = if f.array && default == "[]" then "#{ref} != []"
             elsif default == "nil" then "!#{ref}.nil?"
             else "#{ref} != #{default}"
             end
@@ -334,25 +334,25 @@ module Async
             test = [(p unless p == :always), "#{ref} != #{default_expr(f)}"].compact.join(" && ")
             e.block("if #{test}") do
               e.line("sub = Encoder.new")
-              write_value(e, "sub", ref, f, :always, pred(f.nullable_versions))
+              write_value(e, "sub", ref, f, :always, pred(f.nullable_versions), tagged: true)
               e.line("(tagged ||= {})[#{f.tag}] = sub.to_s")
             end
           end
 
-          def write_value(e, enc, ref, f, flex, nul)
+          def write_value(e, enc, ref, f, flex, nul, tagged: false)
             if f.array
               e.line("list = #{ref}")
               e.block("if #{enc}.array_header(list, #{flex_ref(flex)}, #{cond(nul)})") do
                 e.block("list.each do |item|") {write_scalar(e, enc, "item", f, flex, :never)}
               end
             else
-              write_scalar(e, enc, ref, f, flex, nul)
+              write_scalar(e, enc, ref, f, flex, nul, tagged: tagged)
             end
           end
 
-          def write_scalar(e, enc, expr, f, flex, nul)
+          def write_scalar(e, enc, expr, f, flex, nul, tagged: false)
             if f.struct
-              write_struct(e, enc, expr, nul)
+              write_struct(e, enc, expr, nul, tagged: tagged)
             elsif %w[string bytes records].include?(f.type)
               e.line(call(enc, f.type, expr, flex, nul))
             else
@@ -360,15 +360,18 @@ module Async
             end
           end
 
-          # A nullable struct is an int8 marker (-1 null, 1 present) followed by the struct.
-          def write_struct(e, enc, expr, nul)
+          # A nullable struct is an int8 marker (-1 null, 1 present) followed by the struct; inside a tagged
+          # field Kafka writes the marker as an unsigned varint (0 null, 1 present), as read_scalar expects.
+          def write_struct(e, enc, expr, nul, tagged: false)
+            null_marker = tagged ? "#{enc}.uvarint(0)" : "#{enc}.int8(-1)"
+            present_marker = tagged ? "#{enc}.uvarint(1)" : "#{enc}.int8(1)"
             plain = -> {e.line("#{expr}.write(#{enc}, version)")}
             nullable = lambda do
               e.line("if #{expr}.nil?")
-              e.indent {e.line("#{enc}.int8(-1)")}
+              e.indent {e.line(null_marker)}
               e.line("else")
               e.indent do
-                e.line("#{enc}.int8(1)")
+                e.line(present_marker)
                 plain.call
               end
               e.line("end")
