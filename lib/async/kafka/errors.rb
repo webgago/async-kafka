@@ -118,6 +118,46 @@ module Async
       end
     end
 
+    # --- Consumer errors ---
+
+    # The consumer was closed (or its reactor stopped); raised by poll and friends.
+    class ConsumerClosedError < Error; end
+
+    # The consumer hit an internal failure it cannot recover from; `cause` holds the original error.
+    class ConsumerFatalError < Error; end
+
+    # A partition has no position (nothing was assigned with an offset or sought to) and
+    # auto_offset_reset is :none.
+    class NoOffsetError < Error
+      attr_reader :topic, :partition
+
+      def initialize(topic, partition)
+        @topic = topic
+        @partition = partition
+        super("no offset for #{topic}-#{partition}: seek to an offset, or set auto_offset_reset to :earliest or :latest")
+      end
+    end
+
+    # Raised from the consumer when the records of one partition cannot be used. The partition stops being
+    # fetched until the application seeks it somewhere else; other partitions are not affected.
+    class FetchError < Error
+      attr_reader :topic, :partition, :offset
+
+      def initialize(message, topic:, partition:, offset:)
+        @topic = topic
+        @partition = partition
+        @offset = offset
+        super("#{topic}-#{partition} at offset #{offset}: #{message}")
+      end
+    end
+
+    # A fetched batch is corrupt, uses an unregistered compression codec, or is otherwise undecodable.
+    # `cause` holds the codec error.
+    class RecordDecodeError < FetchError; end
+
+    # A single record batch is larger than the largest fetch size the consumer is willing to use.
+    class RecordTooLargeError < FetchError; end
+
     # Table of all Kafka protocol error codes (generated, see tasks/kafka_errors.rake) and one KafkaError
     # subclass per code, e.g. Errors::LeaderNotAvailable.
     module Errors
@@ -156,6 +196,20 @@ module Async
       # Raises the exception for `code`; does nothing for 0 (NONE).
       def self.raise_for(code, context = nil)
         raise exception_for(code, context) unless code.zero?
+      end
+    end
+
+    # OFFSET_OUT_OF_RANGE for a consumer with auto_offset_reset: :none (the partition waits for a seek).
+    class OffsetOutOfRangeError < Errors::OffsetOutOfRange
+      attr_reader :topic, :partition, :offset
+
+      def initialize(topic:, partition:, offset:, detail: nil)
+        @topic = topic
+        @partition = partition
+        @offset = offset
+        entry = Errors.for_code(1)
+        super(entry.code, entry.name, "offset #{offset} is out of range for #{topic}-#{partition}#{detail && " (#{detail})"}",
+          nil, retriable: false)
       end
     end
   end
