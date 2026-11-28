@@ -234,7 +234,11 @@ module Async
         def delivered(batch, base_offset, log_append_time)
           accumulator = @producer.accumulator
           accumulator.inflight_done(batch)
-          accumulator.queue_of(batch).acked_sequence = batch.end_sequence if batch.sequenced?
+          if batch.sequenced?
+            queue = accumulator.queue_of(batch)
+            # Only forward: a duplicate answer for an older retried batch must not lower it.
+            queue.acked_sequence = batch.end_sequence if Sequence.later?(batch.end_sequence, queue.acked_sequence)
+          end
           @producer.idempotence.progress!
           accumulator.settle_batch(batch) do |entry, index|
             DeliveryReport.new(topic: batch.topic, partition: batch.partition,

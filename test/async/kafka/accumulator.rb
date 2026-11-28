@@ -276,3 +276,67 @@ describe "Async::Kafka::Producer::Accumulator batch_sealed notifications" do
     expect(calls.sort).to be == [["t", 0], ["t", 1]]
   end
 end
+
+describe "Async::Kafka::Producer::Sender acknowledgements" do
+  PartitionResult = Struct.new(:error_code, :base_offset, :log_append_time_ms, :error_message) unless defined?(PartitionResult)
+
+  def sender_setup
+    accumulator, now = acc_build(max_batch_bytes: 300)
+    identity = Async::Kafka::Producer::Idempotence.new(true).tap {|i| i.install(7, 0)}
+    resets = []
+    producer = Object.new
+    producer.define_singleton_method(:accumulator) {accumulator}
+    producer.define_singleton_method(:idempotence) {identity}
+    producer.define_singleton_method(:wake) {}
+    producer.define_singleton_method(:retries) {1000}
+    producer.define_singleton_method(:retry_backoff) {0.01}
+    producer.define_singleton_method(:retry_backoff_max) {0.01}
+    producer.define_singleton_method(:random) {Random.new(1)}
+    producer.define_singleton_method(:clock) {-> {now[0]}}
+    producer.define_singleton_method(:reset_producer_id) {|error| resets << error}
+    producer.define_singleton_method(:request_refresh) {|*, **| nil}
+    [accumulator, identity, Async::Kafka::Producer::Sender.new(producer, 1), resets]
+  end
+
+  def sequenced_batches(accumulator, identity, count)
+    (count + 1).times {acc_add(accumulator, "t", 0, "x" * 200)} # each record seals the previous batch
+    accumulator.seal_all
+    count.times.map {accumulator.drain(1, now: 1.0, max_bytes: 1_000_000, partition_limit: 50, identity: identity).first}
+  end
+
+  it "does not move acked_sequence backwards when an older retried batch is acknowledged as a duplicate" do
+    accumulator, identity, sender, = sender_setup
+    older, newer = sequenced_batches(accumulator, identity, 2)
+    queue = accumulator.queue_of(older)
+    sender.send(:delivered, newer, 10, -1)
+    expect(queue.acked_sequence).to be == newer.end_sequence
+    sender.send(:handle_partition, older, PartitionResult.new(46, -1, -1, nil)) # DUPLICATE_SEQUENCE_NUMBER
+    expect(queue.acked_sequence).to be == newer.end_sequence
+  end
+
+  it "still advances acked_sequence for acknowledgements in order, also across the sequence wrap-around" do
+    accumulator, identity, sender, = sender_setup
+    first, second = sequenced_batches(accumulator, identity, 2)
+    queue = accumulator.queue_of(first)
+    sender.send(:delivered, first, 0, -1)
+    expect(queue.acked_sequence).to be == first.end_sequence
+    sender.send(:delivered, second, 1, -1)
+    expect(queue.acked_sequence).to be == second.end_sequence
+    expect(Async::Kafka::Producer::Sequence.later?(1, 2**31 - 1)).to be == true
+    expect(Async::Kafka::Producer::Sequence.later?(2**31 - 1, 1)).to be == false
+    expect(Async::Kafka::Producer::Sequence.later?(5, 5)).to be == false
+  end
+
+  it "resets the producer id for a genuine out-of-order error after a duplicate ack of an older batch" do
+    accumulator, identity, sender, resets = sender_setup
+    older, newer, third = sequenced_batches(accumulator, identity, 3)
+    queue = accumulator.queue_of(older)
+    sender.send(:delivered, newer, 10, -1)
+    sender.send(:handle_partition, older, PartitionResult.new(46, -1, -1, nil))
+    queue.inflight.delete(older)
+    queue.inflight.delete(newer)
+    expect(third.base_sequence).to be == newer.end_sequence
+    sender.send(:handle_partition, third, PartitionResult.new(45, -1, -1, nil)) # OUT_OF_ORDER_SEQUENCE_NUMBER
+    expect(resets.size).to be == 1
+  end
+end
