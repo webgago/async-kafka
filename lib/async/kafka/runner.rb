@@ -18,7 +18,7 @@ module Async
   module Kafka
     # Runner script DSL for Kafka consumers:
     #
-    #   #!/usr/bin/env bundle exec async-runner run -f
+    #   #!/usr/bin/env -S bundle exec async-runner run -f
     #   require "async/kafka/runner"
     #
     #   kafka_defaults bootstrap_servers: "localhost:9092"
@@ -29,6 +29,8 @@ module Async
     #       process(message)
     #     end
     #   end
+    #
+    # (The `-S` is required on Linux, which passes the rest of a shebang line to env as one argument.)
     #
     # Each instance builds its own consumer inside `run` (never in `setup`, which runs before forking). `job_id`
     # makes the client id `"<group>-<job_id>"`, and with `static: true` the static group instance id, so a restarted
@@ -60,12 +62,12 @@ module Async
         # Returns when stopped; see Processor for all options (`commit:`, `ordering:`, `commit_interval:`, ...).
         #
         # group::             required
-        # static::            use "<group>-<job_id>" as the static group instance id (default false)
+        # static::            use "<group>-<job_id>" as the static group instance id (else kafka_defaults, else false)
         # bootstrap_servers:: else kafka_defaults, else ENV["KAFKA_BOOTSTRAP_SERVERS"]
         # commit::            :batch or :message; else ENV["ASYNC_KAFKA_COMMIT"] ("batch"/"message"), else
         #                     kafka_defaults, else :batch
         # on_error::          else kafka_defaults, else the job's rescue_from handlers
-        def consume(topics, group:, static: false, bootstrap_servers: nil, commit: nil, ordering: nil, on_error: nil,
+        def consume(topics, group:, static: nil, bootstrap_servers: nil, commit: nil, ordering: nil, on_error: nil,
           **options, &handler)
           raise ArgumentError, "consume needs a block taking the message" unless handler
           defaults = @kafka_defaults || {}
@@ -75,9 +77,10 @@ module Async
           end
           commit ||= commit_from_env || defaults[:commit] || :batch
           ordering ||= defaults[:ordering] || :partition
+          static = defaults.fetch(:static, false) if static.nil? # a per-call false overrides a default true
           id = "#{group}-#{job_id}"
           on_error ||= defaults[:on_error] || ->(error, _message) {handle_exception(error)}
-          merged = defaults.except(:bootstrap_servers, :commit, :ordering, :on_error).merge(options)
+          merged = defaults.except(:bootstrap_servers, :commit, :ordering, :on_error, :static).merge(options)
           merged[:client_id] ||= id
           merged[:group_instance_id] ||= id if static
           merged[:concurrency] ||= self.options[:jobs]

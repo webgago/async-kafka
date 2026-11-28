@@ -1,0 +1,127 @@
+# frozen_string_literal: true
+
+require_relative "producer_support"
+
+# Two brokers on one directory: node 1 is the bootstrap broker, node 2 leads the only partition, so the
+# first ApiVersions handshake on node 2 is the one of the Produce connection.
+def pe_two_brokers(**producer_options)
+  directory = FakeBroker::Directory.new({"t" => [2]})
+  FakeBroker.run(directory: directory, node_id: 1) do |one, task|
+    two = FakeBroker.new(node_id: 2, directory: directory).start(task)
+    producer = PK::Producer.new(bootstrap_servers: one.address, **pt_options(**producer_options))
+    begin
+      yield producer, one, two
+    ensure
+      producer.close(flush: false)
+      two.stop
+    end
+  end
+end
+
+describe "Async::Kafka::Producer input edge cases" do
+  it "rejects a header key that cannot be transcoded to UTF-8 for this call only" do
+    pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+      bad = "k\xFF".dup.force_encoding("US-ASCII")
+      expect(pt_outcome {producer.produce("t", "bad", headers: {bad => "v"})}).to be_a(ArgumentError)
+      expect(pt_outcome {producer.produce("t", "good").wait(timeout: 3)}).to be_a(PK::DeliveryReport)
+    end
+  end
+
+  it "sends header keys of other encodings as UTF-8" do
+    pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+      key = "caf\xE9".dup.force_encoding("ISO-8859-1")
+      producer.produce("t", "v", headers: {key => "x"}).wait(timeout: 3)
+      record = pt_log(broker, "t", 0).first
+      expect(record.headers.map {|k, _| k.b}).to be == ["caf".b + "\xC3\xA9".b]
+    end
+  end
+
+  it "counts a header key at its UTF-8 size, so a key that expands is held to max_message_bytes" do
+    pt_run(topics: {"t" => 1}, idempotent: false, max_message_bytes: 1000) do |producer, broker|
+      expanding = ("\xE9" * 600).dup.force_encoding("ISO-8859-1") # 600 bytes here, 1200 once sent as UTF-8
+      expect(pt_outcome {producer.produce("t", "v", headers: {expanding => "v"})}).to be_a(PK::MessageTooLargeError)
+    end
+  end
+
+  it "rejects a timestamp outside 0..2**63-1 for this call only" do
+    pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+      [2**63, -1, Time.at(-5)].each do |timestamp|
+        expect(pt_outcome {producer.produce("t", "bad", timestamp: timestamp)}).to be_a(ArgumentError)
+      end
+      expect(pt_outcome {producer.produce("t", "good").wait(timeout: 3)}).to be_a(PK::DeliveryReport)
+      expect(pt_outcome {producer.produce("t", "epoch", timestamp: 0).wait(timeout: 3)}).to be_a(PK::DeliveryReport)
+    end
+  end
+
+  it "refuses a record larger than max_buffered_bytes instead of exceeding the buffer bound" do
+    pt_run(topics: {"t" => 1}, idempotent: false, max_buffered_bytes: 1000) do |producer, broker|
+      expect(pt_outcome {producer.produce("t", "x" * 2000)}).to be_a(PK::MessageTooLargeError)
+      expect(producer.buffered_bytes).to be == 0
+      expect(pt_outcome {producer.produce("t", "x" * 100).wait(timeout: 3)}).to be_a(PK::DeliveryReport)
+    end
+  end
+end
+
+describe "Async::Kafka::Producer close during produce" do
+  it "does not append to a producer that was closed while the partitioner was suspended" do
+    entered = Async::Condition.new
+    gate = Async::Condition.new
+    partitioner = lambda do |topic:, key:, value:, partition_count:, available_partitions:|
+      entered.signal
+      gate.wait
+      0
+    end
+    pt_run(topics: {"t" => 1}, idempotent: false, partitioner: partitioner) do |producer, broker, task|
+      late = task.async {pt_outcome {producer.produce("t", "late")}}
+      entered.wait
+      producer.close(flush: false)
+      gate.signal
+      result = late.wait
+      settled = result.is_a?(StandardError) ? result : pt_outcome {result.wait(timeout: 0.5)}
+      expect(settled).to be_a(PK::ProducerClosedError)
+      expect(producer.buffered_records).to be == 0
+    end
+  end
+end
+
+describe "Async::Kafka::Producer delivery callbacks" do
+  # White-box: the callback fiber is stuck in the first callback, so the second settled record waits in the queue.
+  it "queues only the callback and the handle, not the record payload" do
+    gate = Async::Condition.new
+    blocked = true
+    pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+      callback = proc {gate.wait while blocked}
+      producer.produce("t", "first", &callback).wait(timeout: 3)
+      second = producer.produce("t", "second" + ("x" * 100), &callback)
+      second.wait(timeout: 3)
+      queued = producer.instance_variable_get(:@callbacks).dequeue
+      expect(queued).to be == [callback, second]
+      blocked = false
+      gate.signal
+    end
+  end
+end
+
+describe "Async::Kafka::Producer connection setup" do
+  it "bounds a stalled connection handshake by delivery_timeout" do
+    pe_two_brokers(idempotent: false, delivery_timeout: 0.6, request_timeout: 0.3, request_timeout_overhead: 2) do |producer, one, two|
+      two.on(18) {FakeBroker::Hang.new} # the Produce connection never completes its handshake
+      started = pt_now
+      outcome = pt_outcome {producer.produce("t", "stalled").wait(timeout: 8)}
+      elapsed = pt_now - started
+      expect(outcome).to be_a(PK::DeliveryTimeoutError)
+      expect(elapsed).to be < 1.2 # delivery_timeout 0.6; the handshake alone is allowed 2s (request_timeout_overhead)
+    end
+  end
+
+  it "retries a record whose connection setup failed although no Produce request was sent (at most once)" do
+    pe_two_brokers(idempotent: false, retry_ambiguous: false, request_timeout_overhead: 0.3) do |producer, one, two|
+      stalled = false
+      # The first handshake of the Produce connection is never answered; the next one is.
+      two.on(18) {stalled ? FakeBroker::Delay.new(0, nil) : (stalled = true; FakeBroker::Hang.new)}
+      outcome = pt_outcome {producer.produce("t", "once").wait(timeout: 5)}
+      expect(outcome).to be_a(PK::DeliveryReport)
+      expect(two.produce_calls.size).to be == 1
+    end
+  end
+end

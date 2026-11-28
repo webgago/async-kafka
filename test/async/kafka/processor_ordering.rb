@@ -175,4 +175,30 @@ describe "Async::Kafka::Processor: ordering and concurrency" do
       end
     end
   end
+
+  it "ordering: :key: a clean revoke can deliver a handled message again when its lane predecessor was dropped" do
+    gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+      pt_fill(broker, {0 => 3}, key: ->(_p, i) {(i == 2) ? "B" : "A"})
+      gate = Async::Condition.new
+      release = false
+      processed = []
+      processor = pt_processor(broker, "p1", commit: :batch, commit_interval: 60, ordering: :key)
+      task = pt_start(processor) do |message|
+        gate.wait until release if message.offset == 0
+        processed << message.offset
+      end
+      # offset 0 (key A) runs, offset 1 (key A) is queued behind it, offset 2 (key B) runs and finishes
+      expect(ct_until(5) {processed == [2] && processor.queued == 1}).to be == true
+      revoking = Async::Task.current.async {processor.send(:on_revoked, [["t", 0]])}
+      expect(ct_until(2) {processor.queued.zero?}).to be == true # the queued offset 1 was dropped
+      release = true
+      gate.signal
+      revoking.wait
+      # the watermark stops below the dropped offset 1, so the already handled offset 2 is delivered again
+      expect(pt_offsets(coordinator)[["t", 0]]).to be == 1
+      expect(processed).to be == [2, 0]
+      processor.stop
+      task.wait
+    end
+  end
 end

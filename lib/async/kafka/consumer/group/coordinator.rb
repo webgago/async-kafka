@@ -5,6 +5,7 @@ require "async/condition"
 
 require_relative "../../errors"
 require_relative "../../retry"
+require_relative "../../deadline"
 
 module Async
   module Kafka
@@ -111,12 +112,16 @@ module Async
           def version_for(request_class) = connection.version_for(request_class)
 
           # Sends `message` to the coordinator (which must be known). Transport failures forget the coordinator.
-          # `budget` caps the whole request, transport overhead included (see Connection#request).
+          # `budget` caps the whole call: the connection checkout (dial, handshake) and the request, transport
+          # overhead included (see Connection#request).
           def request(message, timeout: nil, version: nil, budget: nil)
             node = @node_id or raise Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE,
               "the coordinator of group #{@group_id.inspect} is not known (it moved while the request was prepared)")
-            conn = connection(node)
-            conn.request(message, version: version, timeout: timeout, budget: budget)
+            limit = budget && Deadline::CLOCK.call + budget
+            conn = Deadline.within(budget, "connecting to the coordinator of group #{@group_id.inspect} exceeded #{budget}s") do
+              connection(node)
+            end
+            conn.request(message, version: version, timeout: timeout, budget: limit && limit - Deadline::CLOCK.call)
           rescue ConnectionError, NoBrokerAvailableError
             invalidate!(node)
             raise
@@ -153,11 +158,12 @@ module Async
           def lookup(attempts, deadline)
             flight = @flight = Flight.new
             done = false
+            limit = deadline && Deadline::CLOCK.call + deadline
             begin
               node = Retry.run(retries: attempts ? attempts - 1 : Float::INFINITY, deadline: deadline,
                 initial_backoff: @settings.retry_backoff, max_backoff: @settings.retry_backoff_max, jitter: 0.2,
                 idempotent: true, clock: @settings.clock, random: @settings.random,
-                on_retry: method(:lookup_retry)) {find_once}
+                on_retry: method(:lookup_retry)) {find_once(limit)}
               @node_id = node
               @lookups += 1
               done = true
@@ -183,11 +189,17 @@ module Async
             end
           end
 
-          def find_once
-            brokers = @cluster.brokers
+          # `limit` (a Deadline::CLOCK reading, or nil) is the end of the caller's deadline: the checkout and the
+          # request of every broker tried stay inside it.
+          def find_once(limit = nil)
+            brokers = Deadline.within(left(limit), "looking up the coordinator of group #{@group_id.inspect}: metadata") do
+              @cluster.brokers
+            end
             failures = []
             brokers.each do |broker|
-              conn = @cluster.connection(broker.node_id, purpose: :normal)
+              conn = Deadline.within(left(limit), "connecting to #{broker.address} for the coordinator lookup") do
+                @cluster.connection(broker.node_id, purpose: :normal)
+              end
               version = conn.version_for(FIND)
               # v4+ carries the keys in coordinator_keys, older versions in key (the codec refuses the other one).
               request = if version >= 4
@@ -195,13 +207,15 @@ module Async
               else
                 FIND.new(key: @group_id, key_type: GROUP_KEY)
               end
-              response = conn.request(request, version: version)
+              response = conn.request(request, version: version, budget: left(limit))
               return coordinator_from(response, version)
             rescue ConnectionError => e
               failures << [broker.address, e]
             end
             raise NoBrokerAvailableError.new(failures)
           end
+
+          def left(limit) = limit && limit - Deadline::CLOCK.call
 
           def coordinator_from(response, version)
             entry = version >= 4 ? response.coordinators.find {|c| c.key == @group_id} : response

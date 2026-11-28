@@ -47,7 +47,9 @@ mismatch and enforces a decompressed-size limit (256 MiB by default).
 
 ## Connection, cluster and retries
 
-Everything runs inside an Async task (`Sync { ... }`).
+Everything runs inside an Async task (`Sync { ... }`). The supported range is `async ~> 2.46` (the version the
+test suite runs against; older 2.x releases wake `Async::Condition` waiters synchronously, which the metadata
+refresh does not support).
 
 ```ruby
 require "async/kafka"
@@ -190,12 +192,15 @@ end
 
 * `produce` only appends to a bounded in-memory buffer; it waits (the calling fiber, never the reactor) while
   `max_buffered_records`/`max_buffered_bytes` are reached (`max_block:` turns that into `BufferFullError`).
+  A record larger than `max_buffered_bytes` or `max_message_bytes` raises `MessageTooLargeError`; a timestamp
+  outside 0..2**63-1 and a header key that cannot be converted to UTF-8 raise `ArgumentError`.
   Idempotence follows the Java client's rules: if `idempotent:` is not given, an explicit `acks:` other than `:all`
   or `retries: 0` switches it off (one info log line; check `producer.idempotent?`); with `idempotent: true`
   they raise `ConfigError`. `max_in_flight` above 5 raises `ConfigError` whenever idempotence is not
   explicitly `false`.
   A block given to `produce` is called with the handle when the record is delivered or failed (in its own
-  fiber, so it may call `close`).
+  fiber, so it may call `close`). Callbacks run one after another on one fiber, so keep them short: settled
+  records queue up behind a slow callback without counting against the buffer limits.
 * Partitioning: keyed records go to `murmur2(key) % partition_count` exactly like the Java client's default
   partitioner (`Partitioner::Murmur2`); keyless records stick to one partition per batch, then rotate over the
   partitions that have a leader. Also `Partitioner::RoundRobin`, `Partitioner::Manual`, any callable
@@ -406,6 +411,10 @@ end
 | A crash repeats | what finished since the last commit, plus what was running | what was running (and at most one commit round trip of finished messages) |
 | Cost | few requests, fast | a request per message under light load, coalesced under load |
 
+With `ordering: :key` or `:none` a crash repeats more than the table says: the committed watermark stops at the
+oldest unfinished message of a partition, so everything that finished after it is replayed too (at most
+`max_outstanding_records` per partition).
+
 **Ordering: `ordering:`.** `:partition` (default) runs one message at a time per partition, in order, partitions in
 parallel. `:key` keeps messages with the same key (within a partition) in order and runs different keys in parallel;
 messages without a key form one serial lane per partition. `:none` runs every message as its own task (unsafe for
@@ -433,7 +442,9 @@ an error: it triggers the same graceful shutdown (drain, commit, LeaveGroup, clo
 
 **Rebalances.** On revoke the queued messages of the revoked partitions are dropped, their running handlers awaited
 (`revoke_timeout`, 80% of `rebalance_timeout`, then cancelled) and their watermarks committed synchronously before the
-callback returns, so the rejoin waits for it: no loss and no duplicates from a clean revoke. On lost membership
+callback returns, so the rejoin waits for it: no loss, and nothing below the committed watermark is repeated. With
+`ordering: :key` the queued messages of other lanes are dropped as well, so a message that already finished beyond a
+dropped queued offset is delivered again to the next owner (at-least-once). On lost membership
 nothing is committed and the handlers are cancelled (their results are discarded). `on_assigned:`, `on_revoked:`
 and `on_lost:` of yours run after the processor's own work. `stats` (delivered, processed, failed, skipped, in_flight,
 queued, commits, committed_offsets, watermarks, paused) is for tests and operators.
@@ -444,7 +455,7 @@ queued, commits, committed_offsets, watermarks, paused) is for tests and operato
 `consume` and `kafka_defaults` to the script DSL of [async-runner](https://github.com/webgago/async-runner):
 
 ```ruby
-#!/usr/bin/env bundle exec async-runner run -f
+#!/usr/bin/env -S bundle exec async-runner run -f
 require "async/kafka/runner"
 
 kafka_defaults bootstrap_servers: ENV.fetch("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
@@ -469,7 +480,7 @@ Switching the commit mode: the `commit:` option, or `ASYNC_KAFKA_COMMIT=batch|me
 honoured only when the script passes no `commit:` itself (`kafka_defaults commit:` counts as a default, the variable
 wins over it). A `--commit` flag on the runner command line would need a change in async-runner. Bootstrap servers:
 `bootstrap_servers:`, `kafka_defaults`, or `KAFKA_BOOTSTRAP_SERVERS`. Run it with `bundle exec async-runner run --count 2 --jobs 10 -f examples/consume.rb` (or `./examples/consume.rb`, whose shebang
-does the same, but `--count` then defaults to the number of CPUs: one instance per core, so pass the flags when
+(`env -S`: required on Linux, which passes the whole line as one argument without it) does the same, but `--count` then defaults to the number of CPUs: one instance per core, so pass the flags when
 you want fewer). With `static: true` an instance that stops does not leave the group: its partitions wait for its
 return, or for `session_timeout` (45 s by default), so changing `--count` between runs shows up as idle partitions for
 that long. See `examples/consume.rb` (runner) and `examples/consume_standalone.rb` (core API; it turns SIGTERM

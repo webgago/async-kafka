@@ -41,6 +41,7 @@ module Async
             @identity = identity
             @on_membership_error = on_membership_error
             @committed = {}
+            @revisions = Hash.new(0) # bumped on every write of @committed for a partition, see #commit
             @commits = 0
           end
 
@@ -52,34 +53,39 @@ module Async
           # Replaces what is known about `tps`: `known` ({tp => offset}) are the broker's committed offsets, the other
           # partitions have none.
           def seed(tps, known)
-            tps.each {|tp| @committed.delete(tp)}
-            @committed.merge!(known)
+            tps.each {|tp| store(tp, nil)}
+            known.each {|tp, offset| store(tp, offset)}
           end
 
-          def forget(tps) = tps.each {|tp| @committed.delete(tp)}
+          def forget(tps) = tps.each {|tp| store(tp, nil)}
 
           # The offsets in `offsets` that differ from what is already committed.
           def changed(offsets) = offsets.reject {|tp, offset| @committed[tp] == offset}
 
-          # Commits {tp => offset}; returns the offsets that were stored (empty when nothing changed). An offset whose
-          # partition got another commit stored while this one was being retried is dropped, so a retry never
-          # overwrites a newer commit (nor the committed cache). Retriable
+          # Commits {tp => offset}; returns the offsets that were stored (empty when nothing changed). A partition whose
+          # committed state was written by anything else while this one was being retried (another commit, even
+          # one that put the same offset back, a rebalance) is dropped, so a retry never overwrites a newer commit
+          # (nor the committed cache): that is tracked with a revision per partition, not by comparing offsets. Retriable
           # failures (coordinator moving, loading) are retried for up to `timeout` seconds; a membership error raises
           # CommitFailedError; anything else raises the broker's error.
           def commit(offsets, timeout: @settings.api_timeout)
             pending = changed(offsets)
             return {} if pending.empty?
-            issued_over = pending.keys.to_h {|tp| [tp, @committed[tp]]}
+            issued_over = pending.keys.to_h {|tp| [tp, @revisions[tp]]}
             started = @settings.clock.call
             attempt = 0
             stored = {}
             # Every attempt of this commit is made under the identity it was issued with: a retry must never be
             # accepted under a newer generation after a rebalance.
             identity = @identity.call
+            last_error = nil
             loop do
               left = timeout - (@settings.clock.call - started)
+              # the backoff sleep overran the deadline: report what the last attempt said, do not start another
+              raise last_error if left <= 0 && last_error
               error = begin
                 @coordinator.ensure!(deadline: [left, 0].max)
+                left = timeout - (@settings.clock.call - started) # the lookup used part of it
                 retriable, final = attempt_commit(pending, identity, stored, left)
                 raise final if final
                 retriable
@@ -92,6 +98,7 @@ module Async
                 e
               end
               return stored if pending.empty?
+              last_error = error
               attempt += 1
               delay = Retry.backoff(attempt, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2, @settings.random)
               if @settings.clock.call - started + delay > timeout
@@ -101,7 +108,7 @@ module Async
               current = @identity.call
               raise identity_changed(identity, current) unless current == identity
               # a later commit of the same partition was stored while this one was waiting: it wins, never overwrite it
-              pending.delete_if {|tp, _| @committed[tp] != issued_over[tp]}
+              pending.delete_if {|tp, _| @revisions[tp] != issued_over[tp]}
               return stored if pending.empty?
             end
           end
@@ -112,13 +119,17 @@ module Async
             return {} if tps.empty?
             started = @settings.clock.call
             attempt = 0
+            last_error = nil
             loop do
               left = timeout - (@settings.clock.call - started)
+              raise last_error if left <= 0 && last_error # the backoff sleep overran the deadline
               begin
                 @coordinator.ensure!(deadline: [left, 0].max)
+                left = timeout - (@settings.clock.call - started) # the lookup used part of it
                 return attempt_fetch(tps, left)
               rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
                 raise unless e.retriable? || e.is_a?(ConnectionError)
+                last_error = e
                 attempt += 1
                 delay = Retry.backoff(attempt, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2, @settings.random)
                 raise e if @settings.clock.call - started + delay > timeout
@@ -128,6 +139,13 @@ module Async
           end
 
           private
+
+          # The only writer of @committed (nil forgets the partition).
+          def store(tp, offset)
+            @revisions[tp] += 1
+            offset.nil? ? @committed.delete(tp) : @committed[tp] = offset
+            offset
+          end
 
           # One OffsetCommit. Moves committed partitions out of `pending` into `stored`. Returns
           # [retriable error that is left or nil, error to raise or nil].
@@ -145,7 +163,7 @@ module Async
                 next unless pending.key?(tp)
                 code = part.error_code
                 if code.zero?
-                  stored[tp] = @committed[tp] = pending.delete(tp)
+                  stored[tp] = store(tp, pending.delete(tp))
                 elsif Codes::MEMBERSHIP.include?(code)
                   fatal ||= membership_failure(code, identity)
                 elsif RETRIABLE_COMMIT.include?(code)
@@ -242,7 +260,7 @@ module Async
               topics = tps.group_by(&:first).map do |name, list|
                 FETCH::OffsetFetchRequestTopic.new(name: name, partition_indexes: list.map(&:last))
               end
-              FETCH.new(group_id: group_id, topics: topics, require_stable: true)
+              FETCH.new(group_id: group_id, topics: topics, require_stable: version >= 7)
             end
           end
         end

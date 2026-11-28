@@ -74,6 +74,27 @@ describe "Async::Kafka::ConnectionPool" do
     end
   end
 
+  it "fails a checkout queued behind a dial that close_where invalidated instead of dialing the old address" do
+    FakeBroker.run do |old_broker, task|
+      FakeBroker.run do |new_broker|
+        pool, started, release = stalled_first_dial
+        key = [1, :normal]
+        dialing = task.async {outcome {pool.checkout(key, "127.0.0.1", old_broker.port, node_id: 1)}}
+        started.pop
+        queued = task.async {outcome {pool.checkout(key, "127.0.0.1", old_broker.port, node_id: 1)}} # waits for the key lock
+        pool.close_where {|k| k.first == 1} # metadata moved node 1 to new_broker
+        release << true
+        expect(dialing.wait).to be_a(AKP::ConnectionClosedError)
+        queued_error = queued.wait
+        expect(queued_error).to be_a(AKP::ConnectionClosedError)
+        expect(queued_error.request_sent?).to be == false
+        expect(pool.size).to be == 0 # nothing cached for the old address
+        expect(pool.checkout(key, "127.0.0.1", new_broker.port, node_id: 1).port).to be == new_broker.port
+        pool.close
+      end
+    end
+  end
+
   it "keeps a dial in progress for keys close_where did not match" do
     FakeBroker.run do |broker, task|
       pool, started, release = stalled_first_dial
@@ -96,6 +117,28 @@ describe "Async::Kafka::ConnectionPool" do
       release << true
       expect(dial.wait).to be_a(AKP::ConnectionClosedError)
       expect(pool.size).to be == 0
+    end
+  end
+
+  it "keeps no lock or generation for a closed owner's key, nor for one that is still busy" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker, _task|
+      cluster = AKP::Cluster.new(bootstrap_servers: broker.address)
+      cluster.refresh_metadata!
+      pool = cluster.instance_variable_get(:@pool)
+      owners = Array.new(3) {Object.new}
+      owners.each do |owner|
+        cluster.connection(broker.node_id, purpose: :group, owner: owner)
+        cluster.close_owner_connections(owner)
+      end
+      leftovers = pool.instance_variable_get(:@locks).keys.select {|key| owners.any? {|owner| key.last.equal?(owner)}}
+      expect(leftovers).to be == []
+      # a key another fiber still holds keeps its lock
+      lock = pool.instance_variable_get(:@locks)[[:busy]]
+      lock.synchronize do
+        pool.close_where {|key| key == [:busy]}
+        expect(pool.instance_variable_get(:@locks).key?([:busy])).to be == true
+      end
+      cluster.close
     end
   end
 end

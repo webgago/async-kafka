@@ -11,6 +11,7 @@ require_relative "errors"
 require_relative "protocol"
 require_relative "versions"
 require_relative "security"
+require_relative "deadline"
 
 module Async
   module Kafka
@@ -134,16 +135,21 @@ module Async
       # Sends `message` (a generated request instance) and returns the decoded response. Blocks only the
       # calling fiber. `version` defaults to the highest version both sides support. `timeout` is the
       # broker-side wait (seconds) when the message does not carry one; the deadline is that plus the
-      # configured overhead. A timeout closes the connection. `budget` caps the whole deadline (overhead included)
-      # in seconds, for callers that have their own overall deadline.
+      # configured overhead. A timeout closes the connection. `budget` is one absolute deadline (overhead included),
+      # in seconds from this call, for callers that have their own overall deadline: it bounds the whole call,
+      # that is connection setup (dial, ApiVersions, SASL), the wait for an in-flight slot and the wire time.
+      # Running out before the request is written raises RequestTimeoutError (`request_sent?` false) and leaves
+      # the connection alone; running out while waiting for the response closes it, as any timeout does.
       #
       # With `response: false` the request is written and nothing is read back (for the few requests the broker
       # never answers, such as Produce with acks=0); returns nil once the frame is on the socket.
       def request(message, version: nil, timeout: nil, response: true, budget: nil)
-        connect
+        limit = budget && Deadline::CLOCK.call + budget
+        what = "#{ClientVersions.api_name(message.class::API_KEY)} request to #{address}"
+        Deadline.within(left(limit), "#{what} exceeded its #{budget}s budget while connecting") {connect}
         version ||= version_for(message.class)
-        return perform(message, version, timeout, budget) if response
-        send_without_response(message, version, timeout, budget)
+        return perform(message, version, timeout, limit, budget) if response
+        send_without_response(message, version, timeout, limit, budget)
       end
 
       # Highest version of `request_class` both sides support, optionally capped.
@@ -225,28 +231,38 @@ module Async
       end
 
       # `gated: false` is for the SASL exchange itself, which must run while ordinary requests are held back.
-      def perform(message, version, timeout, budget, gated: true)
+      # `limit` is the absolute end of the caller's budget (nil: none): it bounds the wait parked behind a
+      # re-authentication, the wait for an in-flight slot and the wire time together.
+      def perform(message, version, timeout, limit, budget = nil, gated: true)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
-        deadline = deadline_for(message, timeout, budget)
-        admitted(gated) do |ticket|
-          @semaphore.acquire do
+        what = "#{ClientVersions.api_name(api_key)} v#{version} request to #{address}"
+        admitted(gated, limit, "#{what} exceeded its #{budget}s budget parked behind a re-authentication") do |ticket|
+          Deadline.within(left(limit), "#{what} exceeded its #{budget}s budget waiting for an in-flight slot") do
+            @semaphore.acquire
+          end
+          begin
             raise_closed! if @closed
             pending = Pending.new(nil, api_key, version, Protocol::Messages::REGISTRY.fetch(api_key)[:response],
               Protocol::ResponseHeader.version_for(api_key, version), Thread::Queue.new)
+            deadline = deadline_for(message, timeout, limit, "#{what} exceeded its #{budget}s budget before it was sent")
             exchange(pending, api_key, version, body, deadline, ticket)
+          ensure
+            @semaphore.release
           end
         end
       end
 
-      def send_without_response(message, version, timeout, budget)
+      def send_without_response(message, version, timeout, limit, budget = nil)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
-        deadline = deadline_for(message, timeout, budget)
+        what = "write of #{ClientVersions.api_name(api_key)} to #{address}"
         pending = Pending.new(nil, api_key, version, nil, nil, nil)
-        admitted(true) do |ticket|
+        deadline = nil
+        admitted(true, limit, "#{what} exceeded its #{budget}s budget parked behind a re-authentication") do |ticket|
+          deadline = deadline_for(message, timeout, limit, "#{what} exceeded its #{budget}s budget before it was sent")
           Async::Task.current.with_timeout(deadline, DeadlineExceeded) do
             write_request(pending, body, track: false, ticket: ticket)
           end
@@ -286,10 +302,16 @@ module Async
         raise
       end
 
-      def deadline_for(message, timeout, budget)
+      # Seconds the request may spend on the wire from now: its own deadline, capped by what is left of the budget.
+      def deadline_for(message, timeout, limit, message_if_spent)
         deadline = base_timeout(message, timeout) + @request_timeout_overhead
-        budget ? [deadline, budget].min : deadline
+        return deadline unless limit
+        remaining = left(limit)
+        raise Deadline::Exceeded.new(message_if_spent, host: @host, port: @port) if remaining <= 0
+        [deadline, remaining].min
       end
+
+      def left(limit) = limit && limit - Deadline::CLOCK.call
 
       def base_timeout(message, timeout)
         return timeout if timeout
@@ -328,12 +350,12 @@ module Async
 
       # Counts the request as in flight for the drain before a re-authentication; while one is under way the
       # request waits in line first (ticket) and is released in arrival order.
-      def admitted(gated)
+      def admitted(gated, limit, parked_message)
         return yield(nil) unless gated
         ticket = nil
         counted = false
         begin
-          ticket = park if @reauthenticating
+          ticket = park(limit, parked_message) if @reauthenticating
           @admitted += 1
           counted = true
           yield ticket
@@ -347,14 +369,16 @@ module Async
         end
       end
 
-      def park
+      # Waits for the replay to release the request, at most until `limit`: a request that runs out of budget parked
+      # leaves the line and fails with RequestTimeoutError (nothing was sent, the connection is left alone).
+      def park(limit, message)
         ticket = Ticket.new(Thread::Queue.new, Thread::Queue.new)
         @parked << ticket
         begin
-          verdict = ticket.go.pop
+          verdict = Deadline.within(left(limit), message) {ticket.go.pop}
         rescue Exception # rubocop:disable Lint/RescueException
-          # Cancelled while parked: leave the line. When the replay already released this ticket (it is no longer in
-          # the line) it is waiting for the frame to be written, so tell it nothing will come.
+          # Cancelled (or out of budget) while parked: leave the line. When the replay already released this ticket
+          # (it is no longer in the line) it is waiting for the frame to be written, so tell it nothing will come.
           ticket.written << true unless @parked.delete(ticket)
           raise
         end

@@ -109,6 +109,41 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
     end
   end
 
+  describe "heartbeat and the session deadline" do
+    def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    it "reports the lost session near session_timeout when the coordinator lookup stalls" do
+      gt_run do |broker, coordinator, events, _task|
+        consumer = gt_consumer(broker, "c1", session_timeout: 0.3, request_timeout_overhead: 1)
+        gt_subscribe(consumer, "c1", events)
+        expect(gt_stable(consumer)).to be == true
+        coordinator.delay(10, 5.0, times: 1) # the coordinator lookup stalls ...
+        coordinator.disconnect(12, times: 1) # ... after a heartbeat lost its connection (coordinator forgotten)
+        started = now
+        expect(ct_until(5) {consumer.poll(timeout: 0.01); events.count {|e| e[0] == :lost} == 1}).to be == true
+        expect(now - started).to be < 0.7
+        consumer.close
+      end
+    end
+  end
+
+  describe "a fatal error while the join completes" do
+    it "keeps the member :failed and does not run on_assigned" do
+      gt_run do |broker, coordinator, events, _task|
+        consumer = gt_consumer(broker, "c1", group_instance_id: "inst-1")
+        gt_subscribe(consumer, "c1", events)
+        coordinator.delay(9, 0.5, times: 1) # the OffsetFetch of the join completion
+        expect(ct_until {coordinator.request_count(9) >= 1 && consumer.group_state == :syncing}).to be == true
+        consumer.member.fatal!(Async::Kafka::Errors.exception_for(82, "fenced while joining")) # what a heartbeat does
+        expect(consumer.group_state).to be == :failed
+        expect(ct_until(1.5) {consumer.group_state != :failed}).to be == false
+        expect(events.count {|e| e[0] == :assigned}).to be == 0
+        expect(ct_outcome {consumer.poll(timeout: 0.01)}).to be_a(CK::ConsumerFatalError)
+        consumer.close
+      end
+    end
+  end
+
   describe "coordinator trouble" do
     it "looks the coordinator up again when it moves to another broker, without a rebalance" do
       gt_run do |broker, coordinator, events, task|

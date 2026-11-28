@@ -45,6 +45,9 @@ module Async
     # * `:message`: a commit is started as soon as a message finished. One commit request is in flight at a time;
     #   messages that finish meanwhile are covered by the next request (latest watermark wins), so under load one
     #   request covers many messages, but nothing waits on a timer. A crash re-delivers at most the running messages.
+    # With `ordering: :key` or `:none` both modes also re-deliver the finished messages that sit behind an unfinished
+    # one in their partition: the committed watermark stops at the oldest unfinished message, so after a crash
+    # everything that finished after it is replayed (at most `max_outstanding_records` of them per partition).
     #
     # Ordering (`ordering:`):
     # * `:partition` (default): one message at a time per partition, in offset order; partitions run concurrently.
@@ -82,7 +85,10 @@ module Async
     # Rebalances (the group callbacks run in the member's fiber): on revoke, queued messages of the revoked
     # partitions are dropped, their running handlers are awaited (at most `revoke_timeout`, default 80% of the
     # consumer's rebalance_timeout; then cancelled), their watermarks committed synchronously, and only then the
-    # callback returns, so the rejoin waits for it. On lost membership nothing is committed: the handlers are
+    # callback returns, so the rejoin waits for it. Nothing below the committed watermark is repeated; with
+    # `ordering: :key` the queued messages of the other lanes are dropped too, so a message that already finished
+    # beyond a dropped queued offset is delivered again to the next owner (at-least-once, as everywhere).
+    # On lost membership nothing is committed: the handlers are
     # cancelled and their results discarded (a handler that cannot be cancelled may still finish, harmlessly).
     # `on_assigned` / `on_revoked` / `on_lost` of the user run after the processor's own work.
     class Processor
@@ -100,7 +106,7 @@ module Async
       # Everything the processor knows about one assigned partition.
       class PartitionState
         attr_reader :tp, :tracker, :lanes
-        attr_accessor :queued, :running, :paused, :closed
+        attr_accessor :queued, :running, :paused, :closed, :lost
 
         def initialize(tp)
           @tp = tp
@@ -110,6 +116,7 @@ module Async
           @running = 0
           @paused = false
           @closed = false
+          @lost = false # membership of the partition is gone: whatever a handler still does is discarded
         end
       end
 
@@ -523,13 +530,19 @@ module Async
         @running[task] = part
         return if part.closed || @stop_requested
         resolved = false
+        handled = false
         begin
           @handler.call(record)
-          @processed += 1
+          handled = true
           resolved = true
         rescue StandardError => e
+          # A failure after the partition was lost (a cleanup that raises while the handler is cancelled, a handler
+          # that could not be cancelled) is part of the discarded result: no on_error, no stop.
+          return if part.lost
           resolved = handler_failed(e, record)
         end
+        return if part.lost # the result of a lost partition is discarded, whatever it was
+        @processed += 1 if handled
         if resolved
           part.tracker.done(record.offset)
           resume_if_drained(part)
@@ -659,7 +672,10 @@ module Async
 
       def on_lost(partitions)
         parts = partitions.filter_map {|tp| @partitions.delete(tp)}
-        parts.each {|part| discard(part)}
+        parts.each do |part|
+          part.lost = true # before the handlers are cancelled: what they do from now on is discarded
+          discard(part)
+        end
         # all of them at once: cancelling one partition after the other would wait out CANCEL_GRACE for the handlers
         # that are not cancelled yet
         cancel_tasks(@running.select {|_, owner| parts.include?(owner)}.keys, parts) unless parts.empty?

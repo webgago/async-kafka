@@ -293,4 +293,99 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
       task.wait
     end
   end
+
+  describe "late results of a lost partition" do
+    it "ignores a failure raised by the cleanup of a cancelled handler: no on_error, no stop" do
+      gt_run(topics: {"t" => 2}) do |broker, _coordinator, _events|
+        pt_fill(broker, {0 => 1, 1 => 1})
+        errors = []
+        processor = pt_processor(broker, "p1", commit: :message, shutdown_timeout: 0.5,
+          on_error: ->(error, message) {errors << [error.message, message.partition]})
+        started = []
+        task = pt_start(processor) do |message|
+          started << message.partition
+          if message.partition == 0
+            begin
+              sleep 30
+            ensure
+              raise "cleanup of a cancelled handler failed"
+            end
+          else
+            sleep 30
+          end
+        end
+        expect(ct_until(5) {started.size == 2}).to be == true
+        processor.send(:on_lost, [["t", 0]])
+        expect(ct_until(2) {processor.stats.in_flight == 1}).to be == true
+        expect(errors).to be == []
+        expect(processor.stopped?).to be == false
+        expect(processor.failure).to be_nil
+        expect(processor.stats.failed).to be == 0
+        processor.stop
+        task.wait
+      end
+    end
+
+    it "ignores a late failure of a handler that could not be cancelled" do
+      gt_run(topics: {"t" => 2}) do |broker, _coordinator, _events|
+        pt_fill(broker, {0 => 1, 1 => 1})
+        gate = Async::Condition.new
+        released = false
+        processor = pt_processor(broker, "p1", commit: :message, shutdown_timeout: 0.5, on_error: :raise)
+        started = []
+        task = pt_start(processor) do |message|
+          started << message.partition
+          if message.partition == 0
+            begin
+              gate.wait until released
+            rescue Async::Stop
+              retry # swallows the cancellation, like a handler stuck in cleanup
+            end
+            raise IOError, "late failure after the partition was lost"
+          else
+            sleep 30
+          end
+        end
+        expect(ct_until(5) {started.size == 2}).to be == true
+        processor.send(:on_lost, [["t", 0]])
+        released = true
+        gate.signal
+        expect(ct_until(2) {processor.stats.in_flight == 1}).to be == true
+        expect(processor.stopped?).to be == false
+        expect(processor.failure).to be_nil
+        processor.stop
+        task.wait
+      end
+    end
+
+    it "does not count a late success of a lost partition" do
+      gt_run(topics: {"t" => 2}) do |broker, _coordinator, _events|
+        pt_fill(broker, {0 => 1, 1 => 1})
+        gate = Async::Condition.new
+        released = false
+        processor = pt_processor(broker, "p1", commit: :message, shutdown_timeout: 0.5)
+        started = []
+        task = pt_start(processor) do |message|
+          started << message.partition
+          if message.partition == 0
+            begin
+              gate.wait until released
+            rescue Async::Stop
+              retry
+            end
+          else
+            sleep 30
+          end
+        end
+        expect(ct_until(5) {started.size == 2}).to be == true
+        processor.send(:on_lost, [["t", 0]])
+        released = true
+        gate.signal
+        expect(ct_until(2) {processor.stats.in_flight == 1}).to be == true
+        expect(processor.stats.processed).to be == 0
+        processor.stop
+        task.wait
+      end
+    end
+  end
 end
