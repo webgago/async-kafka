@@ -11,7 +11,7 @@ module Async
       # to `next_offset` even though no record was handed out for the gap, so the consumer never fetches the same
       # offset twice. An empty chunk is such a gap on its own.
       class PartitionBuffer
-        Chunk = Struct.new(:records, :next_offset, :bytes, :index, :freed)
+        Chunk = Struct.new(:records, :next_offset, :bytes, :index)
 
         attr_reader :bytes, :record_count
 
@@ -35,7 +35,6 @@ module Async
             return self
           end
           chunk.index = 0
-          chunk.freed = 0
           @chunks << chunk
           adjust(chunk.bytes, chunk.records.size)
           self
@@ -61,9 +60,10 @@ module Async
             chunk.index += n
             out.concat(slice)
             done = chunk.index == chunk.records.size
-            upto = done ? chunk.bytes : chunk.bytes * chunk.index / chunk.records.size
-            adjust(chunk.freed - upto, -n)
-            chunk.freed = upto
+            # The chunk's whole byte charge is held until its last record is taken, never prorated by record count:
+            # the undelivered records may be the large ones, and releasing their share early would let the byte
+            # limits admit more data while the retained data is still over them.
+            adjust(done ? -chunk.bytes : 0, -n)
             position = slice.last.offset + 1
             if done
               position = chunk.next_offset

@@ -100,7 +100,8 @@ module Async
       #                             that partition (doubling, up to max(fetch_max_bytes, this)) before it gives up
       #                             with RecordTooLargeError
       # max_buffered_bytes, max_buffered_records::  bounds on decoded records not yet returned by poll. Bytes are
-      #                             an estimate: key + value + headers + 128 per record
+      #                             an estimate: key + value + headers + 128 per record.
+      #                             A fetched chunk's bytes count until all its records were returned
       # request_timeout::           seconds for non-fetch requests (ListOffsets)
       # api_timeout::               seconds `beginning_offsets` & co. keep retrying retriable errors
       # retry_backoff, retry_backoff_max::  jittered exponential backoff of failed fetches and lookups
