@@ -141,4 +141,33 @@ describe "Async::Kafka::ConnectionPool" do
       cluster.close
     end
   end
+  it "keeps no lock or generation for a closed owner's key whose dial was interrupted, or with a queued caller when it closed" do
+    FakeBroker.run do |broker, task|
+      pool, started, release = stalled_first_dial
+      locks = pool.instance_variable_get(:@locks)
+      generations = pool.instance_variable_get(:@generations)
+      owner = Object.new
+      key = [1, :group, owner]
+      dial = task.async {outcome {pool.checkout(key, "127.0.0.1", broker.port, node_id: 1)}}
+      started.pop
+      pool.close_where {|k| k.size == 3 && k[2].equal?(owner)} # the owner closes while its dial is in progress
+      release << true
+      expect(dial.wait).to be_a(AKP::ConnectionClosedError)
+      expect([locks.key?(key), generations.key?(key)]).to be == [false, false]
+
+      # a caller queued behind a lock holder when the owner closes
+      other = [2, :group, Object.new]
+      lock = locks[other]
+      queued = nil
+      lock.synchronize do
+        queued = task.async {outcome {pool.checkout(other, "127.0.0.1", broker.port, node_id: 2)}}
+        sleep 0.01
+        pool.close_where {|k| k == other}
+        expect([locks.key?(other), generations.key?(other)]).to be == [true, true] # the waiter still needs them
+      end
+      expect(queued.wait).to be_a(AKP::ConnectionClosedError)
+      expect([locks.key?(other), generations.key?(other)]).to be == [false, false]
+      pool.close
+    end
+  end
 end
