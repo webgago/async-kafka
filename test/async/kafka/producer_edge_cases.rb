@@ -2,6 +2,22 @@
 
 require_relative "producer_support"
 
+# Two brokers on one directory: node 1 is the bootstrap broker, node 2 leads the only partition, so the
+# first ApiVersions handshake on node 2 is the one of the Produce connection.
+def pe_two_brokers(**producer_options)
+  directory = FakeBroker::Directory.new({"t" => [2]})
+  FakeBroker.run(directory: directory, node_id: 1) do |one, task|
+    two = FakeBroker.new(node_id: 2, directory: directory).start(task)
+    producer = PK::Producer.new(bootstrap_servers: one.address, **pt_options(**producer_options))
+    begin
+      yield producer, one, two
+    ensure
+      producer.close(flush: false)
+      two.stop
+    end
+  end
+end
+
 describe "Async::Kafka::Producer input edge cases" do
   it "rejects a header key that cannot be transcoded to UTF-8 for this call only" do
     pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
@@ -86,3 +102,26 @@ describe "Async::Kafka::Producer delivery callbacks" do
   end
 end
 
+describe "Async::Kafka::Producer connection setup" do
+  it "bounds a stalled connection handshake by delivery_timeout" do
+    pe_two_brokers(idempotent: false, delivery_timeout: 0.6, request_timeout: 0.3, request_timeout_overhead: 2) do |producer, one, two|
+      two.on(18) {FakeBroker::Hang.new} # the Produce connection never completes its handshake
+      started = pt_now
+      outcome = pt_outcome {producer.produce("t", "stalled").wait(timeout: 8)}
+      elapsed = pt_now - started
+      expect(outcome).to be_a(PK::DeliveryTimeoutError)
+      expect(elapsed).to be < 1.2 # delivery_timeout 0.6; the handshake alone is allowed 2s (request_timeout_overhead)
+    end
+  end
+
+  it "retries a record whose connection setup failed although no Produce request was sent (at most once)" do
+    pe_two_brokers(idempotent: false, retry_ambiguous: false, request_timeout_overhead: 0.3) do |producer, one, two|
+      stalled = false
+      # The first handshake of the Produce connection is never answered; the next one is.
+      two.on(18) {stalled ? FakeBroker::Delay.new(0, nil) : (stalled = true; FakeBroker::Hang.new)}
+      outcome = pt_outcome {producer.produce("t", "once").wait(timeout: 5)}
+      expect(outcome).to be_a(PK::DeliveryReport)
+      expect(two.produce_calls.size).to be == 1
+    end
+  end
+end
