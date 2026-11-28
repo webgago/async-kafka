@@ -59,12 +59,15 @@ module Async
           # The offsets in `offsets` that differ from what is already committed.
           def changed(offsets) = offsets.reject {|tp, offset| @committed[tp] == offset}
 
-          # Commits {tp => offset}; returns the offsets that were stored (empty when nothing changed). Retriable
+          # Commits {tp => offset}; returns the offsets that were stored (empty when nothing changed). An offset whose
+          # partition got another commit stored while this one was being retried is dropped, so a retry never
+          # overwrites a newer commit (nor the committed cache). Retriable
           # failures (coordinator moving, loading) are retried for up to `timeout` seconds; a membership error raises
           # CommitFailedError; anything else raises the broker's error.
           def commit(offsets, timeout: @settings.api_timeout)
             pending = changed(offsets)
             return {} if pending.empty?
+            issued_over = pending.keys.to_h {|tp| [tp, @committed[tp]]}
             started = @settings.clock.call
             attempt = 0
             stored = {}
@@ -95,6 +98,9 @@ module Async
               sleep(delay)
               current = @identity.call
               raise identity_changed(identity, current) unless current == identity
+              # a later commit of the same partition was stored while this one was waiting: it wins, never overwrite it
+              pending.delete_if {|tp, _| @committed[tp] != issued_over[tp]}
+              return stored if pending.empty?
             end
           end
 

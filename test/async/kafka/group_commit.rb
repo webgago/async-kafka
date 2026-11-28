@@ -297,6 +297,23 @@ describe "Async::Kafka::Consumer groups: offsets" do
       end
     end
 
+    it "does not let a retried older commit overwrite a newer one" do
+      gt_run do |broker, coordinator, events|
+        consumer = joined(broker, events, "c1", retry_backoff: 0.5, retry_backoff_max: 0.5, api_timeout: 10)
+        coordinator.fail(8, COORDINATOR_LOAD_IN_PROGRESS, times: 1, only: ->(r) {commit_offset(r) == 10})
+        older = consumer.commit({["t", 0] => 10}, sync: false)
+        expect(ct_until {coordinator.request_count(8) >= 1}).to be == true # the older commit is now in its backoff
+
+        expect(consumer.commit({["t", 0] => 20})).to be == {["t", 0] => 20}
+        expect(ct_until(5) {older.done?}).to be == true
+
+        expect(broker.requests_for(8).map {|r| commit_offset(r)}.last).to be == 20
+        expect(coordinator.group("g").offsets[["t", 0]]).to be == 20
+        expect(consumer.committer.committed_offsets[["t", 0]]).to be == 20
+        consumer.close
+      end
+    end
+
     it "still lets a deliberate rewind commit a lower offset" do
       gt_run do |broker, coordinator, events|
         consumer = joined(broker, events)
