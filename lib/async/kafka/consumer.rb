@@ -183,6 +183,7 @@ module Async
         @cluster = cluster || Cluster.new(bootstrap_servers: bootstrap_servers, client_id: client_id, **cluster_options)
         @closed = false
         @closing = false # close is running its revoke callback and final commit: only `commit` still works
+        @async_commits = {} # running task => CommitHandle of the commits made with sync: false
         @parent = Async::Task.current
         @mode = nil
         @group = group
@@ -282,12 +283,15 @@ module Async
         offsets = offsets.nil? ? @fetcher.committable_positions : normalize_offsets(offsets)
         return @committer.commit(offsets) if sync
         handle = Group::CommitHandle.new
-        @parent.async(transient: true, annotation: "kafka async commit") do
+        task = @parent.async(transient: true, annotation: "kafka async commit") do
           handle.finish(offsets: @committer.commit(offsets))
         rescue StandardError => e
           Console.debug(self, "asynchronous commit failed: #{e.class}: #{e.message}")
           handle.finish(error: e)
+        ensure
+          @async_commits.delete(Async::Task.current)
         end
+        @async_commits[task] = handle unless handle.done?
         handle
       end
 
@@ -427,10 +431,14 @@ module Async
         @closing = true
         @watch&.stop
         begin
+          # Like Java, give the commits that are still running a chance to finish (they carry what the application
+          # asked for, and must not land after the final commit); whatever is left is cancelled.
+          settle_async_commits(wait: true)
           @member&.close(commit: commit)
         ensure
           @closed = true
           @closing = false
+          settle_async_commits(wait: false)
           @fetcher.close
           @coordinator&.drop_connection!
           @cluster.close if @owns_cluster
@@ -447,9 +455,36 @@ module Async
         return if closed?
         @closed = true
         @watch&.stop unless @watch&.equal?(Async::Task.current?)
+        settle_async_commits(wait: false)
         @fetcher.close
         @coordinator&.drop_connection!
         @cluster.close if @owns_cluster
+      end
+
+      # Waits (at most close_timeout seconds, when `wait`) for the asynchronous commits that are still running, then
+      # stops the rest and finishes their handles with ConsumerClosedError, so nothing of a closed consumer keeps
+      # retrying or writes offsets later.
+      def settle_async_commits(wait:)
+        return if @async_commits.empty?
+        pending = @async_commits.dup
+        if wait
+          deadline = MONOTONIC_CLOCK.call + @group.close_timeout
+          pending.each_value do |handle|
+            left = deadline - MONOTONIC_CLOCK.call
+            break if left <= 0
+            begin
+              handle.wait(left)
+            rescue StandardError
+              nil # the failure is in the handle for whoever holds it
+            end
+          end
+        end
+        pending.each do |task, handle|
+          next if handle.done?
+          task.stop
+          handle.finish(error: ConsumerClosedError.new("the consumer was closed before the commit finished"))
+        end
+        @async_commits.clear
       end
 
       def require_group!(what)
