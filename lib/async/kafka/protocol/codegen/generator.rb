@@ -169,7 +169,7 @@ module Async
               e.line
               render_initialize(e, fields)
               e.line
-              render_write(e, fields)
+              render_write(e, name, fields)
               e.line
               render_read(e, fields)
               render_headers(e) if top
@@ -276,11 +276,12 @@ module Async
 
           # --- write ------------------------------------------------------------------------
 
-          def render_write(e, fields)
+          def render_write(e, owner, fields)
             e.block("def write(enc, version)") do
               flexible_local(e)
-              fields.reject(&:tagged?).each do |f|
-                with_presence(e, pred(f.versions)) do
+              fields.each {|f| render_unsupported_check(e, owner, f)}
+              fields.each do |f|
+                with_presence(e, pred(f.ordinary_versions)) do
                   write_value(e, "enc", "@#{f.ruby_name}", f, field_flex_pred(f), pred(f.nullable_versions))
                 end
               end
@@ -296,6 +297,34 @@ module Async
                 e.line("enc.tagged_fields(tagged, @unknown_tags)#{guard}")
               end
             end
+          end
+
+          # Kafka refuses to drop a non-default value of a non-ignorable field the version cannot carry
+          # (generateNonIgnorableFieldCheck); a silent drop would, for example, turn static membership dynamic.
+          def render_unsupported_check(e, owner, f)
+            return if f.ignorable
+            absent = absent_pred(f)
+            return if absent == :never
+            ref = "@#{f.ruby_name}"
+            default = default_expr(f)
+            differs = if f.array && default == "[]" then "!#{ref}.to_a.empty?"
+            elsif default == "nil" then "!#{ref}.nil?"
+            else "#{ref} != #{default}"
+            end
+            absent = "(#{absent})" if absent.is_a?(String) && absent.include?("||")
+            test = [(absent unless absent == :always), differs].compact.join(" && ")
+            e.line(%(raise EncodeError, "#{owner}.#{f.ruby_name} is not supported by version \#{version}" if #{test}))
+          end
+
+          # Valid versions that `versions` does not cover, as a Ruby expression (parenthesised parts).
+          def absent_pred(f)
+            r = Codegen.clip(f.versions, @msg.valid_versions)
+            v = @msg.valid_versions
+            return :always if r.nil?
+            parts = []
+            parts << "version < #{r.begin}" if r.begin > v.begin
+            parts << "version > #{r.end}" if r.end < v.end
+            parts.empty? ? :never : parts.join(" || ")
           end
 
           def render_write_tagged(e, f)
@@ -335,7 +364,8 @@ module Async
           def write_struct(e, enc, expr, nul)
             plain = -> {e.line("#{expr}.write(#{enc}, version)")}
             nullable = lambda do
-              e.block("if #{expr}.nil?") {e.line("#{enc}.int8(-1)")}
+              e.line("if #{expr}.nil?")
+              e.indent {e.line("#{enc}.int8(-1)")}
               e.line("else")
               e.indent do
                 e.line("#{enc}.int8(1)")
@@ -361,8 +391,8 @@ module Async
             e.block("def self.read(dec, version)") do
               flexible_local(e)
               e.line("obj = new")
-              fields.reject(&:tagged?).each do |f|
-                with_presence(e, pred(f.versions)) do
+              fields.each do |f|
+                with_presence(e, pred(f.ordinary_versions)) do
                   read_value(e, "dec", "obj.#{f.ruby_name} =", f, field_flex_pred(f), pred(f.nullable_versions))
                 end
               end

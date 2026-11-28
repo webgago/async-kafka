@@ -33,6 +33,8 @@ module Async
       CRC_START = 21
       # Header size including RecordsCount.
       HEADER_SIZE = 61
+      # Smallest encoded record: length, attributes, timestamp delta, offset delta, key length, value length, header count.
+      MIN_RECORD_SIZE = 7
 
       CONTROL_TYPES = {0 => :abort, 1 => :commit}.freeze
       TIMESTAMP_TYPES = %i[create_time log_append_time].freeze
@@ -226,9 +228,12 @@ module Async
 
         def decode_records(payload, count, base_offset, base_ts, log_append_time = nil)
           dec = Protocol::Decoder.new(payload)
-          # Each record needs at least a length byte and 6 more, so a larger count can only be corrupt.
-          raise Protocol::DecodeError, "record count #{count} exceeds payload size" if count > dec.remaining
-          Array.new(count) do
+          # A record is at least 7 bytes (length, attributes, two deltas, two null lengths, header count), so a
+          # larger count can only be corrupt; this keeps the array below the size of the data.
+          if count > dec.remaining / MIN_RECORD_SIZE
+            raise Protocol::DecodeError, "record count #{count} exceeds payload size"
+          end
+          records = Array.new(count) do
             len = dec.varint
             raise Protocol::DecodeError, "invalid record length #{len}" if len < 0
             start = dec.pos
@@ -239,7 +244,9 @@ module Async
             value = read_nullable(dec)
             n = dec.varint
             raise Protocol::DecodeError, "negative header count #{n}" if n < 0
-            raise Protocol::DecodeError, "header count #{n} exceeds payload size" if n > dec.remaining
+            # A header is at least 2 bytes (two lengths) and all of them lie inside this record.
+            available = [start + len - dec.pos, dec.remaining].min
+            raise Protocol::DecodeError, "header count #{n} exceeds record size" if n > available / 2
             headers = Array.new(n) do
               klen = dec.varint
               raise Protocol::DecodeError, "invalid header key length #{klen}" if klen < 0
@@ -250,7 +257,10 @@ module Async
               raise Protocol::DecodeError, "record length mismatch (declared #{len}, parsed #{dec.pos - start})"
             end
             Record.new(offset: base_offset + off_delta, timestamp: log_append_time || base_ts + ts_delta, key: key, value: value, headers: headers.freeze)
-          end.freeze
+          end
+          # Kafka rejects a batch whose declared count is smaller than the records it carries.
+          raise Protocol::DecodeError, "records still remaining after the declared #{count}" unless dec.eof?
+          records.freeze
         end
 
         def read_nullable(dec)
