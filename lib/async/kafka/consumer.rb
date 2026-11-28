@@ -42,6 +42,7 @@ module Async
       ISOLATION_LEVELS = %i[read_uncommitted read_committed].freeze
       OFFSET_RESETS = %i[earliest latest none].freeze
       MIB = 1024 * 1024
+      MAX_OFFSET = 2**63 - 1 # offsets travel as signed int64
       TOPIC_NAME = /\A[a-zA-Z0-9._-]{1,249}\z/
 
       OffsetAndTimestamp = Offsets::OffsetAndTimestamp
@@ -291,8 +292,8 @@ module Async
       end
 
       def validate_offset(offset)
-        raise ArgumentError, "offset must be a non-negative Integer (got #{offset.inspect})" unless
-          offset.is_a?(Integer) && offset >= 0
+        raise ArgumentError, "offset must be an Integer between 0 and #{MAX_OFFSET} (got #{offset.inspect})" unless
+          offset.is_a?(Integer) && offset >= 0 && offset <= MAX_OFFSET
         offset
       end
 
