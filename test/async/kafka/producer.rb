@@ -771,6 +771,60 @@ describe "Async::Kafka::Producer refresh requests" do
       expect(broker.requests_for(3).size).to be == before + 1
     end
   end
+
+  # Makes the producer's forced metadata refreshes fail (after `gate`, when given) and counts them.
+  def failing_refreshes(producer, gate: nil)
+    state = {calls: 0, failing: true}
+    cluster = producer.instance_variable_get(:@cluster)
+    cluster.singleton_class.prepend(Module.new do
+      define_method(:refresh_metadata!) do |*args, **kwargs|
+        next super(*args, **kwargs) unless state[:failing]
+        state[:calls] += 1
+        sleep 0.001 # a real refresh does I/O: it never fails before the dispatcher has stored its task
+        gate&.wait
+        raise PK::ConnectionError, "refresh failed"
+      end
+    end)
+    state
+  end
+
+  it "does not let a failed refresh cover an older failure: a later request for the topic refreshes again" do
+    clock = RefreshClock.new(100.0)
+    pt_run(topics: {"a" => 1}, clock: clock, retry_backoff: 0.01, retry_backoff_max: 0.01) do |producer, broker|
+      producer.produce("a", "x")
+      sent_at = clock.now
+      clock.now = 101.0
+      state = failing_refreshes(producer)
+      producer.request_refresh(["a"])
+      expect(pt_until {state[:calls] == 1 && producer.instance_variable_get(:@refresh_task).nil?}).to be == true
+      state[:failing] = false
+      before = broker.requests_for(3).size
+      producer.request_refresh(["a"], sent_at: sent_at) # sent before the failed refresh began: no metadata came of it
+      expect(pt_until {broker.requests_for(3).size == before + 1}).to be == true
+    end
+  end
+
+  it "asks again, after the retry backoff, for a request that was folded into a refresh that then failed" do
+    clock = RefreshClock.new(100.0)
+    pt_run(topics: {"a" => 1}, clock: clock, retry_backoff: 0.01, retry_backoff_max: 0.01) do |producer, broker|
+      producer.produce("a", "x")
+      sent_at = clock.now
+      clock.now = 101.0
+      gate = Async::Condition.new
+      state = failing_refreshes(producer, gate: gate)
+      producer.request_refresh(["a"])
+      expect(pt_until {state[:calls] == 1}).to be == true
+      producer.request_refresh(["a"], sent_at: sent_at) # covered by the refresh in flight, as far as anyone knows
+      state[:failing] = false
+      before = broker.requests_for(3).size
+      gate.signal # the refresh fails; its backoff is measured on the (frozen) producer clock
+      expect(pt_until {producer.instance_variable_get(:@refresh_task).nil?}).to be == true
+      sleep 0.1
+      expect(broker.requests_for(3).size).to be == before # gated by the retry backoff
+      clock.now = 102.0
+      expect(pt_until {broker.requests_for(3).size == before + 1}).to be == true
+    end
+  end
 end
 
 describe "Async::Kafka::Producer after its reactor stopped" do
