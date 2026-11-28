@@ -148,6 +148,21 @@ describe "Async::Kafka::Consumer positions" do
       end
     end
 
+    it "leaves every partition alone when seek_to_end / seek_to_beginning names an unassigned one" do
+      ct_run(topics: {"t" => 1}, auto_offset_reset: :earliest) do |consumer, broker|
+        ct_log(broker).append(%w[a b c])
+        consumer.assign([["t", 0]], offsets: {["t", 0] => 2})
+        state = consumer.fetcher.positions[["t", 0]]
+        expect(state.position).to be == 2
+        expect {consumer.seek_to_end(["t", 0], ["t", 9])}.to raise_exception(ArgumentError)
+        expect {consumer.seek_to_beginning(["t", 9], ["t", 0])}.to raise_exception(ArgumentError)
+        expect(state.position).to be == 2
+        expect(state.reset_strategy).not.to be == :latest
+        expect(state.reset_strategy).not.to be == :earliest
+        expect(ct_values(consumer.poll(max_records: 1))).to be == %w[c]
+      end
+    end
+
     it "ignores an answer to a fetch that was in flight when the partition was sought" do
       ct_run do |consumer, broker|
         ct_log(broker).append(Array.new(10) {|i| "v#{i}"})

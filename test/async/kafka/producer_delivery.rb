@@ -633,4 +633,32 @@ describe "Async::Kafka::Producer delivery_timeout for batches in flight" do
       end
     end
   end
+
+  # Nothing was written (the request waits for the connection's write lock), so running out of budget is not an
+  # ambiguous outcome: the expired batch is a plain delivery timeout, the younger one is retried and delivered.
+  it "retries the younger batch and marks nothing ambiguous when the budget runs out before any byte is written" do
+    pt_run(topics: {"t" => 2}, idempotent: false, retry_ambiguous: false, linger: 0.3, request_timeout: 0.3,
+      delivery_timeout: 0.6, request_timeout_overhead: 5) do |producer, broker, task|
+      producer.produce("t", "warm", partition: 0)
+      producer.flush(timeout: 3)
+      conn = producer.cluster.connection(broker.node_id, purpose: :produce)
+      mutex = conn.instance_variable_get(:@write_mutex)
+      held = Thread::Queue.new
+      holder = task.async {mutex.synchronize {held << 1; sleep 5}}
+      held.pop
+      old = producer.produce("t", "old", partition: 0)
+      sleep 0.2
+      young = producer.produce("t", "young", partition: 1)
+      begin
+        producer.flush(timeout: 0.01) # seals both batches so that one request carries them
+      rescue PK::WaitTimeoutError
+        nil
+      end
+      old_result = pt_outcome {old.wait(timeout: 3)}
+      expect(old_result).to be_a(PK::DeliveryTimeoutError)
+      holder.stop # the write lock frees up
+      expect(pt_outcome {young.wait(timeout: 3)}).to be_a(PK::DeliveryReport)
+      expect(pt_values(broker)).to be == ["warm", "young"]
+    end
+  end
 end
