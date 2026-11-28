@@ -9,7 +9,9 @@ module Async
     # `partition_count` is the TOTAL number of partitions of the topic; `available_partitions` lists the
     # partitions that currently have a leader. If the object also answers `batch_sealed(topic, partition)` it
     # is told when a batch for that partition was sealed (sent or flushed), which sticky partitioners use to
-    # rotate. An explicit `partition:` given to Producer#produce always wins and bypasses the partitioner.
+    # rotate. An error raised by `batch_sealed` is logged and ignored (the batch is already sealed and its
+    # records stay queued), so it never fails `produce`. An explicit `partition:` given to Producer#produce
+    # always wins and bypasses the partitioner.
     module Partitioner
       # Java-compatible murmur2 hashing of the key bytes (org.apache.kafka.common.utils.Utils.murmur2).
       module Murmur2
