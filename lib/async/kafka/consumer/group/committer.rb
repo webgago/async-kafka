@@ -251,7 +251,7 @@ module Async
               topics = tps.group_by(&:first).map do |name, list|
                 FETCH::OffsetFetchRequestTopic.new(name: name, partition_indexes: list.map(&:last))
               end
-              FETCH.new(group_id: group_id, topics: topics, require_stable: true)
+              FETCH.new(group_id: group_id, topics: topics, require_stable: version >= 7)
             end
           end
         end

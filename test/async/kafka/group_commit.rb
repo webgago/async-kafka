@@ -268,6 +268,21 @@ describe "Async::Kafka::Consumer groups: offsets" do
     end
   end
 
+  it "fetches committed offsets from a broker that has no OffsetFetch v7 (no require_stable to encode)" do
+    ranges = Async::Kafka::Protocol::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+    ranges[9] = (1..6)
+    FakeBroker.run(topics: {"t" => 1}, ranges: ranges) do |broker, task|
+      events = []
+      coordinator = FakeGroupCoordinator.new([broker], parent: task, log: events, initial_delay: 0.05)
+      consumer = gt_consumer(broker, "c1")
+      consumer.assign([["t", 0]])
+      expect(consumer.committed([["t", 0]])).to be == {["t", 0] => nil}
+      expect(broker.requests_for(9).map(&:version).max).to be <= 6
+      consumer.close
+      coordinator.stop
+    end
+  end
+
   describe "retried commits" do
     COORDINATOR_LOAD_IN_PROGRESS = 14 unless defined?(COORDINATOR_LOAD_IN_PROGRESS)
 
