@@ -502,14 +502,18 @@ module Async
 
       def launch(lane, record)
         started = false
+      # The claim is released by `execute` once the block ran. When the spawn hook fails before it handed the block
+      # over, nothing will ever run it, so the claim is given back here. A hook that merely schedules the block and
+      # returns keeps the claim until the block has run (a hook that drops a block on the floor is a hook bug).
         @spawn.call do
           started = true
           execute(lane, record)
         end
-      ensure
+      rescue Exception # rubocop:disable Lint/RescueException
         release(lane) unless started
       end
 
+        raise
       # Runs in the task the spawn hook provides.
       def execute(lane, record)
         part = lane.partition
