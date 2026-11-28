@@ -425,23 +425,26 @@ module Async
             p = tagged_pred(f)
             return e.line("false") if p == :never
             e.line("next false unless #{p}") unless p == :always
-            read_value(e, "sub", "obj.#{f.ruby_name} =", f, :always, pred(f.nullable_versions))
+            read_value(e, "sub", "obj.#{f.ruby_name} =", f, :always, pred(f.nullable_versions), tagged: true)
             e.line("true")
           end
 
-          def read_value(e, dec, target, f, flex, nul)
+          def read_value(e, dec, target, f, flex, nul, tagged: false)
             if f.array
               e.line("n = #{dec}.array_size(#{flex_ref(flex)}, #{cond(nul)})")
               e.line("#{target} n && Array.new(n) { #{read_scalar(dec, f, flex, :never)} }")
             else
-              e.line("#{target} #{read_scalar(dec, f, flex, nul)}")
+              e.line("#{target} #{read_scalar(dec, f, flex, nul, tagged: tagged)}")
             end
           end
 
-          def read_scalar(dec, f, flex, nul)
+          # A tagged nullable struct carries its marker as an unsigned varint where 0 (or less) means null,
+          # as Kafka's generated readers do; an ordinary one is an int8 where -1 means null.
+          def read_scalar(dec, f, flex, nul, tagged: false)
             if f.struct
               inner = "#{f.struct.name}.read(#{dec}, version)"
-              nul == :never ? inner : "(#{cond(nul)} && #{dec}.int8 == -1) ? nil : #{inner}"
+              marker = tagged ? "#{dec}.uvarint <= 0" : "#{dec}.int8 == -1"
+              nul == :never ? inner : "(#{cond(nul)} && #{marker}) ? nil : #{inner}"
             elsif %w[string bytes records].include?(f.type)
               call(dec, f.type, nil, flex, nul)
             else
