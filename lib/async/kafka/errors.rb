@@ -45,6 +45,14 @@ module Async
       def request_sent? = @request_sent
       def retriable? = !@request_sent
       def maybe_delivered? = @request_sent
+
+      # A copy of this error carrying its own `request_sent?` verdict. Used when one failure is fanned out to
+      # several requests whose write state differs.
+      def with_request_sent(flag)
+        copy = dup
+        copy.instance_variable_set(:@request_sent, flag ? true : false)
+        copy
+      end
     end
 
     # TCP connect (or the socket factory) failed: refused, unreachable, DNS failure, ...
