@@ -40,6 +40,8 @@ module Async
 
             def write(enc, version)
               flexible = version >= 4
+              raise EncodeError, "DeleteTopicState.name is not supported by version #{version}" if version < 6 && !@name.nil?
+              raise EncodeError, "DeleteTopicState.topic_id is not supported by version #{version}" if version < 6 && @topic_id != ZERO_UUID
               if version >= 6
                 flexible ? (version >= 6) ? enc.compact_nullable_string(@name) : enc.compact_string(@name) : (version >= 6) ? enc.nullable_string(@name) : enc.string(@name)
               end
@@ -83,6 +85,7 @@ module Async
 
           def write(enc, version)
             flexible = version >= 4
+            raise EncodeError, "DeleteTopicsRequest.topics is not supported by version #{version}" if version < 6 && !@topics.to_a.empty?
             if version >= 6
               list = @topics
               if enc.array_header(list, flexible, false)

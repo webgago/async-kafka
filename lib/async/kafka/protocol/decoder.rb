@@ -82,12 +82,12 @@ module Async
         def compact_string
           n = uvarint
           raise DecodeError, "null given for non-nullable compact string" if n.zero?
-          text(n - 1)
+          compact_text(n - 1)
         end
 
         def compact_nullable_string
           n = uvarint
-          n.zero? ? nil : text(n - 1)
+          n.zero? ? nil : compact_text(n - 1)
         end
 
         def bytes
@@ -133,8 +133,11 @@ module Async
         # Reads the tagged-field section. Yields (tag, sub_decoder); the block returns true when it
         # consumed the field, otherwise the raw bytes are stored in `unknown_tags`.
         def tagged_fields(unknown_tags)
+          previous = -1
           uvarint.times do
             tag = uvarint
+            raise DecodeError, "invalid or out-of-order tagged field #{tag} after #{previous}" unless tag > previous
+            previous = tag
             raw = take(uvarint)
             sub = Decoder.new(raw)
             if block_given? && yield(tag, sub)
@@ -159,6 +162,12 @@ module Async
 
         def text(len)
           take(len).force_encoding(UTF_8)
+        end
+
+        # Kafka limits every string, flexible or not, to 32767 bytes.
+        def compact_text(len)
+          raise DecodeError, "string length #{len} exceeds 32767" if len > 0x7fff
+          text(len)
         end
 
         def need(n)

@@ -135,6 +135,7 @@ module Async
 
           def write(enc, version)
             flexible = version >= 8
+            raise EncodeError, "OffsetCommitRequest.group_instance_id is not supported by version #{version}" if version < 7 && !@group_instance_id.nil?
             flexible ? enc.compact_string(@group_id) : enc.string(@group_id)
             enc.int32(@generation_id_or_member_epoch)
             flexible ? enc.compact_string(@member_id) : enc.string(@member_id)

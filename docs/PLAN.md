@@ -105,6 +105,10 @@ Milestones 2 and 3 are independent and can run in parallel.
   bootstrap addresses, which are never shared. A bootstrap connection is closed once it has delivered metadata (and
   dialed again only if every known broker is unreachable). If a refresh shows a node at a new host:port (or gone),
   that node's connections are closed and reopened lazily.
+- A caller cancelled while its request is in flight terminates that connection (like a timeout does): the response
+  would otherwise arrive unclaimed while the in-flight permit is already free. Callers sharing the connection get
+  `ConnectionClosedError` (`request_sent: true`) and reconnect on their next request.
+- Metadata needs v4+ (`allow_auto_topic_creation`); a broker that offers less raises `UnsupportedVersionError`.
 - `Retry.run(idempotent: true)` also retries errors that may have reached the broker (`maybe_delivered?`).
 - Error table generated from `Errors.java` 4.0.0; retriable = exception class descends from `RetriableException`.
 - Verified live against Kafka 4.0.0 (`rake test:integration`).

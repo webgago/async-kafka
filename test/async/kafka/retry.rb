@@ -86,6 +86,36 @@ describe "Async::Kafka::Retry" do
     expect(attempts).to be == 4
   end
 
+  it "does not start another attempt when on_retry used up the deadline" do
+    attempts = 0
+    callback = ->(_error, _attempt, _delay) {time.sleeper.call(2)} # a slow callback, e.g. a metadata refresh
+    error = begin
+      run(retries: 5, initial_backoff: 0.1, deadline: 1, on_retry: callback) {attempts += 1; raise retriable}
+    rescue AKR::KafkaError => e
+      e
+    end
+    expect(error).to be_a(AKR::KafkaError)
+    expect(error.retry_attempts).to be == 1
+    expect(attempts).to be == 1
+    expect(time.sleeps).to be == [2] # and it did not sleep on top of that
+  end
+
+  it "does not start another attempt when the sleep overran the deadline" do
+    now = 0.0
+    attempts = 0
+    late_sleeper = ->(_seconds) {now += 5} # a delayed wake-up
+    error = begin
+      AKR::Retry.run(retries: 5, initial_backoff: 0.1, jitter: 0, deadline: 1, clock: -> {now}, sleeper: late_sleeper) do
+        attempts += 1
+        raise retriable
+      end
+    rescue AKR::KafkaError => e
+      e
+    end
+    expect(error).to be_a(AKR::KafkaError)
+    expect(attempts).to be == 1
+  end
+
   it "does not retry non-retriable Kafka errors" do
     attempts = 0
     expect do

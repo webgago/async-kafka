@@ -85,6 +85,7 @@ module Async
 
           def write(enc, version)
             flexible = version >= 4
+            raise EncodeError, "DescribeConfigsRequest.include_documentation is not supported by version #{version}" if version < 3 && @include_documentation != false
             list = @resources
             if enc.array_header(list, flexible, false)
               list.each do |item|

@@ -300,6 +300,33 @@ describe "Async::Kafka::Connection" do
     end
   end
 
+  it "terminates the connection when a caller is cancelled while waiting for its response" do
+    FakeBroker.run do |broker, parent|
+      broker.on(3) {FakeBroker::Hang.new}
+      conn = connection_to(broker, max_in_flight: 1).connect
+      waiter = parent.async {conn.request(MetadataRequestFor.call)}
+      sent = 1000.times.any? {parent.yield; conn.in_flight >= 1}
+      expect(sent).to be == true
+      waiter.stop
+      waiter.wait
+      # The abandoned request must not stay registered while its permit is released for the next caller.
+      expect(conn.closed?).to be == true
+      expect(conn.in_flight).to be == 0
+      expect(outcome {conn.request(MetadataRequestFor.call)}).to be_a(AKC::ConnectionClosedError)
+    end
+  end
+
+  it "keeps the connection when a request finished before the caller was cancelled" do
+    FakeBroker.run(topics: {"a" => 1}) do |broker, parent|
+      conn = connection_to(broker).connect
+      waiter = parent.async {conn.request(MetadataRequestFor.call("a"))}
+      waiter.wait
+      expect(conn.connected?).to be == true
+      expect(conn.in_flight).to be == 0
+      conn.close
+    end
+  end
+
   it "fails a one-way request on a closed connection without sending anything" do
     FakeBroker.run do |broker|
       conn = connection_to(broker).connect
@@ -308,6 +335,29 @@ describe "Async::Kafka::Connection" do
       error = outcome {conn.request(produce, response: false)}
       expect(error).to be_a(AKC::ConnectionClosedError)
       expect(error.request_sent?).to be == false
+    end
+  end
+
+  it "closes the socket and starts no reader when close runs while the socket is being opened" do
+    FakeBroker.run do |broker, parent|
+      entered = Thread::Queue.new
+      gate = Thread::Queue.new
+      dialed = []
+      factory = lambda do |host, port, **|
+        entered << true
+        gate.pop
+        TCPSocket.new(host, port).tap {|socket| dialed << socket}
+      end
+      conn = connection_to(broker, socket_factory: factory)
+      connecting = parent.async {outcome {conn.connect}}
+      entered.pop
+      conn.close
+      gate << true
+      expect(connecting.wait).to be_a(AKC::ConnectionClosedError)
+      expect(dialed.size).to be == 1
+      expect(dialed.first.closed?).to be == true
+      expect(reader_tasks).to be(:empty?)
+      expect(broker.requests).to be(:empty?) # no ApiVersions was attempted on the closed connection
     end
   end
 end
