@@ -475,6 +475,36 @@ describe "Async::Kafka::Cluster" do
     end
   end
 
+  describe "a refresh that wakes a waiter" do
+    # The waiter starts the next flight before the first refresh unwinds on some schedulers; the finished
+    # refresh must then leave that newer flight in place so later callers join it.
+    it "does not let a finished refresh clear the flight a woken waiter started" do
+      FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker, task|
+        arrived = Async::Queue.new
+        release = Async::Queue.new
+        broker.on(3) do |_request|
+          arrived.enqueue(true)
+          release.dequeue
+          FakeBroker::Delay.new(0, nil)
+        end
+        cluster = cluster_for(broker)
+        first = task.async {cluster.refresh_metadata!(topics: ["a"], force: true)}
+        arrived.dequeue
+        woken = task.async {cluster.refresh_metadata!(topics: ["b"], force: true)} # joins, is not covered, waits
+        release.enqueue(true) # the request for "a" finishes; the waiter wakes and starts the "b" refresh
+        first.wait
+        arrived.dequeue # the "b" request is now in flight
+        late = task.async {cluster.refresh_metadata!(topics: ["b"])} # must join the "b" flight
+        release.enqueue(true)
+        release.enqueue(true) # would serve a duplicate "b" request
+        woken.wait
+        late.wait
+        expect(broker.requests_for(3).map {|r| r.message.topics.map(&:name)}).to be == [["a"], ["b"]]
+        cluster.close
+      end
+    end
+  end
+
   it "does a full refresh after metadata_max_age even while one topic is refreshed often" do
     FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker|
       clock = TestClock.new

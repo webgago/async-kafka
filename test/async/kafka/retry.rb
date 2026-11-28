@@ -100,6 +100,24 @@ describe "Async::Kafka::Retry" do
     expect(time.sleeps).to be == [2] # and it did not sleep on top of that
   end
 
+  it "does not sleep past the deadline when on_retry left too little time for the backoff" do
+    now = 0.0
+    sleeps = []
+    attempts = 0
+    callback = ->(_error, _attempt, _delay) {now += 0.9}
+    sleeper = ->(seconds) {sleeps << seconds; now += seconds}
+    error = begin
+      AKR::Retry.run(retries: 5, initial_backoff: 0.25, jitter: 0, deadline: 1, clock: -> {now}, sleeper: sleeper,
+        on_retry: callback) {attempts += 1; raise retriable}
+    rescue AKR::KafkaError => e
+      e
+    end
+    expect(error).to be_a(AKR::KafkaError)
+    expect(attempts).to be == 1
+    expect(sleeps).to be == [] # sleeping 0.25s from t=0.9 would end at 1.15, after the deadline
+    expect(now).to be <= 1.0
+  end
+
   it "does not start another attempt when the sleep overran the deadline" do
     now = 0.0
     attempts = 0

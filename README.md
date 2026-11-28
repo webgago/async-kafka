@@ -47,7 +47,9 @@ mismatch and enforces a decompressed-size limit (256 MiB by default).
 
 ## Connection, cluster and retries
 
-Everything runs inside an Async task (`Sync { ... }`).
+Everything runs inside an Async task (`Sync { ... }`). The supported range is `async ~> 2.46` (the version the
+test suite runs against; older 2.x releases wake `Async::Condition` waiters synchronously, which the metadata
+refresh does not support).
 
 ```ruby
 require "async/kafka"
