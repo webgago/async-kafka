@@ -604,7 +604,7 @@ module Async
         @refresh_topics.clear
         topics.each {|topic| @refresh_started[topic] = now}
         @refresh_task = @root.async(annotation: "kafka metadata refresh") do
-          @cluster.refresh_metadata!(topics: topics, force: true)
+          fail_topics_with_errors(@cluster.refresh_metadata!(topics: topics, force: true), topics)
         rescue StandardError => e
           Console.debug(self, "metadata refresh failed", e)
           fail_leaderless(topics, e) unless transient?(e)
@@ -619,6 +619,17 @@ module Async
       # (authentication, TLS, authorization) would only repeat.
       def transient?(error)
         error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || error.retriable?
+      end
+
+      # A refresh that succeeded can still say that a topic is not usable: its batches that wait for a leader fail
+      # with that error (TOPIC_AUTHORIZATION_FAILED, INVALID_TOPIC_EXCEPTION, ...) instead of timing out. Retriable
+      # codes (UNKNOWN_TOPIC_OR_PARTITION, LEADER_NOT_AVAILABLE) keep waiting for the topic to appear.
+      def fail_topics_with_errors(snapshot, topics)
+        topics.each do |topic|
+          code = snapshot.topics[topic]&.error_code
+          next if code.nil? || code.zero? || Errors.for_code(code).retriable?
+          fail_leaderless([topic], Errors.exception_for(code, "metadata for topic #{topic.inspect}"))
+        end
       end
 
       # Batches that wait for a leader whose metadata cannot be fetched fail with the reason instead of
