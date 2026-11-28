@@ -46,3 +46,25 @@ describe "Async::Kafka::Producer input edge cases" do
   end
 end
 
+describe "Async::Kafka::Producer close during produce" do
+  it "does not append to a producer that was closed while the partitioner was suspended" do
+    entered = Async::Condition.new
+    gate = Async::Condition.new
+    partitioner = lambda do |topic:, key:, value:, partition_count:, available_partitions:|
+      entered.signal
+      gate.wait
+      0
+    end
+    pt_run(topics: {"t" => 1}, idempotent: false, partitioner: partitioner) do |producer, broker, task|
+      late = task.async {pt_outcome {producer.produce("t", "late")}}
+      entered.wait
+      producer.close(flush: false)
+      gate.signal
+      result = late.wait
+      settled = result.is_a?(StandardError) ? result : pt_outcome {result.wait(timeout: 0.5)}
+      expect(settled).to be_a(PK::ProducerClosedError)
+      expect(producer.buffered_records).to be == 0
+    end
+  end
+end
+

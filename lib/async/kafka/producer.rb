@@ -217,6 +217,9 @@ module Async
         @accumulator.reserve(size, max_block: @max_block) {check_open!}
         begin
           partition = choose_partition(topic, key, value, info, partition)
+          # A partitioner may suspend this fiber while the producer is closed and its buffer failed: appending
+          # now would leave a handle that never settles. Nothing suspends between this check and the append.
+          check_open!
           handle = DeliveryHandle.new(topic, partition)
           record = Record.new(key: key, value: value, headers: pairs, timestamp: timestamp)
           @accumulator.append(Entry.new(nil, topic, partition, record, size, handle, callback))
