@@ -337,4 +337,41 @@ describe "Async::Kafka::Cluster" do
       expect {cluster.connection(1)}.to raise_exception(AKCL::ConnectionClosedError)
     end
   end
+
+  # Makes the first request of `api_key` stop inside the broker until the returned `release` queue is pushed to;
+  # `started` receives a value once that request has arrived.
+  def gate_first(broker, api_key)
+    started = Async::Queue.new
+    release = Async::Queue.new
+    gated = true
+    broker.on(api_key) do |_request|
+      if gated
+        gated = false
+        started.push(true)
+        release.pop
+      end
+      FakeBroker::Delay.new(0, nil)
+    end
+    [started, release]
+  end
+
+  def wait_for_broker_to_drop_connections(broker)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+    sleep 0.005 until broker.open_connections.zero? || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+  end
+
+  it "leaves no open socket when the cluster is closed during a dial" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+      cluster = cluster_for(broker)
+      cluster.metadata # the bootstrap connection is closed again after this
+      started, release = gate_first(broker, 18) # the next dial stalls in ApiVersions
+      dial = task.async {outcome_of {cluster.connection(1, purpose: :fetch)}}
+      started.pop
+      cluster.close # runs while the dial is inside connect
+      release.push(true)
+      expect(dial.wait).to be_a(AKCL::ConnectionClosedError)
+      wait_for_broker_to_drop_connections(broker)
+      expect(broker.open_connections).to be == 0
+    end
+  end
 end
