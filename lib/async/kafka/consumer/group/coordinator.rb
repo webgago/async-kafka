@@ -109,7 +109,12 @@ module Async
             @cluster.close_owner_connections(self)
           end
 
-          def version_for(request_class) = connection.version_for(request_class)
+          # The version the coordinator's broker speaks for `request_class`. The checkout (dial, ApiVersions) is
+          # bounded by `budget` seconds when given.
+          def version_for(request_class, budget: nil)
+            Deadline.within(budget, "negotiating the version with the coordinator of group #{@group_id.inspect} " \
+              "exceeded #{budget}s") {connection.version_for(request_class)}
+          end
 
           # Sends `message` to the coordinator (which must be known). Transport failures forget the coordinator.
           # `budget` caps the whole call: the connection checkout (dial, handshake) and the request, transport
@@ -198,7 +203,9 @@ module Async
             failures = []
             brokers.each do |broker|
               conn = Deadline.within(left(limit), "connecting to #{broker.address} for the coordinator lookup") do
-                @cluster.connection(broker.node_id, purpose: :normal)
+                # Owned, like every other connection of this coordinator: abandoning the lookup (the consumer
+                # closes) closes this socket only, never a connection other users of the cluster share.
+                @cluster.connection(broker.node_id, purpose: :group, owner: self)
               end
               version = conn.version_for(FIND)
               # v4+ carries the keys in coordinator_keys, older versions in key (the codec refuses the other one).

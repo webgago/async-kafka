@@ -44,7 +44,12 @@ module Async
     # * Without idempotence at most one request per partition is in flight, so retries keep the order, but a
     #   request whose outcome is unknown (the connection broke after it was sent) may be applied twice if it is
     #   retried: `retry_ambiguous: true` (default) retries it anyway (at least once); `false` fails those records
-    #   with the ConnectionError instead (at most once).
+    #   with the ConnectionError instead (at most once). Ambiguous outcomes are a connection that broke after the
+    #   request was sent, a request abandoned at its delivery budget, and the broker answers that come after the
+    #   batch may already have been appended: NOT_ENOUGH_REPLICAS_AFTER_APPEND (20) and REQUEST_TIMED_OUT (7);
+    #   with `retry_ambiguous: false` these fail with the matching error instead of being resent. (Java retries
+    #   those two whenever `retries > 0`; this is a deliberately stricter at-most-once mode.) Errors the broker
+    #   returns before appending anything (e.g. NOT_ENOUGH_REPLICAS, 19) are always retried.
     #
     # Strings are sent as their raw bytes. Delivery reports carry millisecond timestamps.
     class Producer
@@ -173,6 +178,8 @@ module Async
         @refresh_started = {} # topic => when the latest refresh that covered it began
         @leaderless_attempts = 0
         @leaderless_refresh_at = 0
+        @refresh_failures = 0
+        @refresh_retry_at = 0
         @closing = false
         @closed = false
         @close_done = false
@@ -461,7 +468,10 @@ module Async
 
       def topic_info(topic)
         info = @cluster.cached_metadata&.topics&.[](topic)
-        return info if usable?(info)
+        if usable?(info)
+          @known_topics << topic # also topics served from (shared) cached metadata get renewed periodically
+          return info
+        end
         wait_for_topic(topic)
       end
 
@@ -618,7 +628,13 @@ module Async
 
         age = @cluster.metadata_age
         if age && age >= @cluster.metadata_max_age
-          @known_topics.each {|topic| @refresh_topics << topic}
+          # A failed refresh leaves the metadata old, so without a gate the next pass would redial at once: wait
+          # for the (jittered) retry backoff before an age-triggered refresh is allowed again.
+          if now >= @refresh_retry_at
+            @known_topics.each {|topic| @refresh_topics << topic}
+          elsif !@known_topics.empty?
+            deadline = [deadline, @refresh_retry_at].compact.min
+          end
         elsif age && !@known_topics.empty?
           renew = now + (@cluster.metadata_max_age - age)
           deadline = [deadline, renew].compact.min
@@ -630,7 +646,11 @@ module Async
         topics.each {|topic| @refresh_started[topic] = now}
         @refresh_task = @root.async(annotation: "kafka metadata refresh") do
           @cluster.refresh_metadata!(topics: topics, force: true)
+          @refresh_failures = 0
+          @refresh_retry_at = 0
         rescue StandardError => e
+          @refresh_failures += 1
+          @refresh_retry_at = @clock.call + Retry.backoff(@refresh_failures, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
           Console.debug(self, "metadata refresh failed", e)
         ensure
           @refresh_task = nil

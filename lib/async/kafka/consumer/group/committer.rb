@@ -4,6 +4,7 @@ require "async"
 
 require_relative "../../errors"
 require_relative "../../retry"
+require_relative "../../deadline"
 require_relative "coordinator"
 
 module Async
@@ -217,9 +218,11 @@ module Async
           end
 
           def attempt_fetch(tps, left)
-            version = @coordinator.version_for(FETCH)
+            # the version lookup (connection checkout, ApiVersions) is part of the same budget as the request
+            limit = Deadline::CLOCK.call + left
+            version = @coordinator.version_for(FETCH, budget: left)
             response = @coordinator.request(fetch_request(tps, version), timeout: @settings.request_timeout,
-              version: version, budget: [left, MIN_BUDGET].max)
+              version: version, budget: [limit - Deadline::CLOCK.call, MIN_BUDGET].max)
             results = {}
             code = nil
             if version >= 8

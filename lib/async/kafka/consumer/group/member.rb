@@ -58,8 +58,14 @@ module Async
           end
           private_constant :Rejoin
 
+          # The outer deadline of close/unsubscribe (close_timeout).
           class CallbackTimeout < StandardError; end
           private_constant :CallbackTimeout
+
+          # The timer of ONE callback (rebalance_timeout). Distinct from CallbackTimeout so that the rescue around a
+          # callback never swallows the outer deadline that fires while the callback runs.
+          class CallbackDeadline < StandardError; end
+          private_constant :CallbackDeadline
 
           attr_reader :state, :generation, :member_id, :protocol_name, :settings, :mode
 
@@ -82,6 +88,7 @@ module Async
             @topics = nil
             @callbacks = {}
             @rejoin_reason = nil
+            @lost = false
             @idle = false
             @last_poll_at = @clock.call
             @wakeup = Wakeup.new
@@ -146,7 +153,7 @@ module Async
           # The identity commits are made under, or CommitFailedError when this member cannot commit now.
           def commit_identity
             return ANONYMOUS if @mode != :subscribed
-            if COMMIT_STATES.include?(@state) && @generation >= 0
+            if !@lost && COMMIT_STATES.include?(@state) && @generation >= 0
               return identity
             end
             raise CommitFailedError.new(
@@ -351,7 +358,17 @@ module Async
           def request_rejoin(reason)
             # :lost is the strongest reason and must not be hidden by a later :rebalance.
             @rejoin_reason = reason unless @rejoin_reason == :lost
+            mark_lost if reason == :lost
             @wakeup.set
+          end
+
+          # The membership is gone: take effect NOW, even while the member fiber is busy (a slow commit, a callback).
+          # The old identity can no longer commit, and the assigned partitions deliver nothing more; the fiber
+          # then runs on_lost and rejoins.
+          def mark_lost
+            @lost = true
+            partitions = @fetcher.positions.assignment
+            @fetcher.hold(partitions) unless partitions.empty?
           end
 
           # The poll interval passed without a poll call: give the partitions up and leave; the next poll joins again.
@@ -410,6 +427,7 @@ module Async
           end
 
           def reset_identity
+            @lost = false
             @member_id = ""
             @generation = -1
             @leader = false
@@ -471,6 +489,7 @@ module Async
             when 0
               @member_id = response.member_id
               @generation = response.generation_id
+              @lost = false # a loss reported for the previous generation does not apply to this one
               @leader = response.leader == @member_id
               @protocol_name = response.protocol_name
               @joins += 1
@@ -593,18 +612,24 @@ module Async
               raise Rejoin.new("fetching committed offsets failed: #{e.message}", backoff: true)
             end
             stop_if_failed # the heartbeat may have ended the membership while the offsets were fetched
+            return if membership_lost? # an expired generation's assignment is never installed
             known = committed.compact
             @committer.seed(partitions, known)
             @fetcher.assign(partitions, known, hold: true)
             record_snapshot
             stop_if_failed
+            # Lost while the metadata was refreshed: leave the partitions held (the next rebalance gives them up).
+            return if membership_lost?
             @state = :stable
             now = @clock.call
             @next_commit_at = now + @group.auto_commit_interval
             @next_check_at = now + @group.metadata_check_interval
             run_callback(:on_assigned, partitions)
+            return if membership_lost? # lost during on_assigned: stay held, the rebalance runs on_lost
             @fetcher.release(partitions)
           end
+
+          def membership_lost? = @lost || @rejoin_reason == :lost
 
           # :failed is terminal: never overwrite it with :stable, never run on_assigned or release partitions of a
           # consumer whose fetcher is fatal.
@@ -648,10 +673,12 @@ module Async
             return unless callback
             @in_callback = true
             begin
-              Async::Task.current.with_timeout(@group.rebalance_timeout, CallbackTimeout) {callback.call(partitions.dup)}
-            rescue CallbackTimeout
+              Async::Task.current.with_timeout(@group.rebalance_timeout, CallbackDeadline) {callback.call(partitions.dup)}
+            rescue CallbackDeadline
               Console.warn(self, "#{name} callback of group #{@group.group_id.inspect} took longer than " \
                 "rebalance_timeout (#{@group.rebalance_timeout}s); continuing without it")
+            rescue CallbackTimeout
+              raise # the outer close_timeout deadline, not this callback's own
             rescue StandardError => e
               Console.warn(self, "#{name} callback of group #{@group.group_id.inspect} raised #{e.class}: #{e.message}", e)
             ensure
@@ -718,9 +745,11 @@ module Async
           def run_callback_for_close(partitions)
             callback = @callbacks[:on_revoked] or return
             @in_callback = true # the callback must not unsubscribe (that would run it again)
-            Async::Task.current.with_timeout(@group.rebalance_timeout, CallbackTimeout) {callback.call(partitions.dup)}
-          rescue CallbackTimeout
+            Async::Task.current.with_timeout(@group.rebalance_timeout, CallbackDeadline) {callback.call(partitions.dup)}
+          rescue CallbackDeadline
             Console.warn(self, "on_revoked callback took longer than rebalance_timeout during close")
+          rescue CallbackTimeout
+            raise # the outer close_timeout deadline, not this callback's own
           rescue StandardError => e
             Console.warn(self, "on_revoked callback raised #{e.class}: #{e.message}", e)
           ensure

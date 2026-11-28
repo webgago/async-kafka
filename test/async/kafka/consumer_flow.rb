@@ -262,4 +262,44 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
       end
     end
   end
+
+  describe "fetch throttling" do
+    def throttle_first_fetch(broker, ms)
+      fired = false
+      broker.fetch_hook = lambda do |_call|
+        next nil if fired
+        fired = true
+        CK::Protocol::Messages::FetchResponse.new(throttle_time_ms: ms, responses: [])
+      end
+    end
+
+    it "delays the next Fetch to the same broker by throttle_time_ms" do
+      ct_run do |consumer, broker|
+        throttle_first_fetch(broker, 300)
+        consumer.assign([["t", 0]])
+        expect(ct_until(3) {broker.fetch_calls.size >= 2}).to be == true
+        expect(broker.fetch_calls[1].at - broker.fetch_calls[0].at).to be >= 0.28
+      end
+    end
+
+    it "does not delay Fetch requests when the broker reports no throttle" do
+      ct_run do |consumer, broker|
+        consumer.assign([["t", 0]])
+        expect(ct_until(3) {broker.fetch_calls.size >= 2}).to be == true
+        expect(broker.fetch_calls[1].at - broker.fetch_calls[0].at).to be < 0.25
+      end
+    end
+
+    it "close interrupts a throttle wait promptly" do
+      ct_run do |consumer, broker|
+        throttle_first_fetch(broker, 30_000)
+        consumer.assign([["t", 0]])
+        expect(ct_until(3) {broker.fetch_calls.size >= 1}).to be == true
+        sleep 0.05
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        consumer.close
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2
+      end
+    end
+  end
 end
