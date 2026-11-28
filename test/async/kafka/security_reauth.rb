@@ -97,6 +97,32 @@ describe "Async::Kafka re-authentication (KIP-368)" do
     end
   end
 
+  it "counts the time parked behind a re-authentication drain against the request's budget" do
+    reauth_broker(lifetime_ms: 500, enforce: false) do |broker|
+      slow_seen = false
+      broker.on(3) do |request|
+        if request.message.topics.to_a.map(&:name) == ["slow"] && !slow_seen
+          slow_seen = true
+          next FakeBroker::Delay.new(1.5, nil) # the drain waits for this request
+        end
+        broker.send(:metadata, request)
+      end
+      conn = reauth_connection(broker, mechanism: :plain).connect
+      slow = Async::Task.current.async {conn.request(sec_metadata_request("slow"))}
+      expect(sec_until(3) {conn.reauthenticating?}).to be == true
+      started = sec_now
+      outcome = sec_outcome {conn.request(sec_metadata_request("p"), budget: 0.1)}
+      expect(outcome).to be_a(AKS::RequestTimeoutError)
+      expect(outcome.request_sent?).to be == false
+      expect(sec_now - started).to be < 0.6
+      expect(conn.closed?).to be == false # nothing was sent: the connection is left alone
+      expect(slow.wait.topics.size).to be == 1 # the drained request still completes
+      expect(sec_outcome {conn.request(sec_metadata_request("q"), budget: 2)}).to be_a(AKS::Protocol::Messages::MetadataResponse)
+      expect(broker.requests_for(3).map {|r| r.message.topics.first.name}).not.to be(:include?, "p")
+      conn.close
+    end
+  end
+
   it "keeps arrival order for requests that arrive while the replay is running" do
     reauth_broker(lifetime_ms: 300) do |broker|
       conn = reauth_connection(broker, mechanism: :plain).connect
