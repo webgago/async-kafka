@@ -91,7 +91,10 @@ module Async
         if sasl.nil?
           raise ConfigError, "security_protocol #{@protocol.inspect} needs sasl: {mechanism:, ...}"
         end
-        Sasl::Config.new(**symbolize(:sasl, sasl))
+        options = symbolize(:sasl, sasl)
+        unknown = options.keys - Sasl::KEYS
+        raise ConfigError, "unknown sasl: option(s) #{unknown.map(&:inspect).join(", ")}" unless unknown.empty?
+        Sasl::Config.new(**options)
       end
 
       def reject(name, value, needs)

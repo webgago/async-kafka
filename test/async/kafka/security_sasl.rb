@@ -1,0 +1,231 @@
+# frozen_string_literal: true
+
+require_relative "security_support"
+
+describe "Async::Kafka SASL" do
+  def sasl_broker(sasl: FakeSasl.new(users: sec_users, **{}), **options, &block)
+    FakeBroker.run(topics: {"a" => 1}, sasl: sasl, **options, &block)
+  end
+
+  def plain_security(**sasl) = AKS::Security.new(protocol: :sasl_plaintext, sasl: sec_sasl(mechanism: :plain, **sasl))
+
+  def security_for(mechanism, **sasl)
+    AKS::Security.new(protocol: :sasl_plaintext, sasl: sec_sasl(mechanism: mechanism, **sasl))
+  end
+
+  %i[plain scram_sha_256 scram_sha_512].each do |mechanism|
+    it "authenticates with #{mechanism} after ApiVersions and before any other request" do
+      sasl_broker do |broker|
+        conn = sec_connection(broker, security: security_for(mechanism))
+        response = conn.request(sec_metadata_request("a"))
+        expect(response.topics.size).to be == 1
+        keys = broker.requests.map(&:api_key)
+        rounds = mechanism == :plain ? 1 : 2
+        expect(keys).to be == [18, 17] + [36] * rounds + [3]
+        auth = broker.sasl.authentications.last
+        expect([auth.mechanism, auth.user, auth.reauth]).to be == [AKS::Security::Sasl::MECHANISMS.fetch(mechanism), "alice", false]
+        expect(conn.authenticated?).to be == true
+        conn.close
+      end
+    end
+
+    it "fails #{mechanism} with a wrong password: AuthenticationError, one attempt, no secret in the message" do
+      sasl_broker do |broker|
+        conn = sec_connection(broker, security: security_for(mechanism, password: "wrong-password-xyz"))
+        error = sec_outcome {conn.request(sec_metadata_request("a"))}
+        expect(error).to be_a(AKS::AuthenticationError)
+        expect(error.retriable?).to be == false
+        expect(error.mechanism).to be == AKS::Security::Sasl::MECHANISMS.fetch(mechanism)
+        expect(error.code).to be == 58
+        expect(error.message).to be(:include?, "127.0.0.1:#{broker.port}")
+        expect(error.message).to be(:include?, error.mechanism)
+        expect(error.message).not.to be(:include?, "wrong-password-xyz")
+        expect(error.message).not.to be(:include?, "alice-secret-pw")
+        expect(conn.closed?).to be == true
+        expect(broker.requests_for(3)).to be == []
+        expect(broker.sasl.authentications).to be == []
+      end
+    end
+  end
+
+  it "reports an unknown user the same way" do
+    sasl_broker do |broker|
+      conn = sec_connection(broker, security: security_for(:scram_sha_512, username: "mallory"))
+      expect(sec_outcome {conn.connect}).to be_a(AKS::AuthenticationError)
+    end
+  end
+
+  it "lists the broker's enabled mechanisms when the mechanism is not supported" do
+    sasl_broker(sasl: FakeSasl.new(users: sec_users, mechanisms: %w[PLAIN SCRAM-SHA-512])) do |broker|
+      conn = sec_connection(broker, security: security_for(:scram_sha_256))
+      error = sec_outcome {conn.connect}
+      expect(error).to be_a(AKS::AuthenticationError)
+      expect(error.code).to be == 33
+      expect(error.message).to be(:include?, "PLAIN, SCRAM-SHA-512")
+      expect(error.message).to be(:include?, "SCRAM-SHA-256")
+    end
+  end
+
+  it "surfaces a scripted broker failure with the broker's message" do
+    sasl = FakeSasl.new(users: sec_users)
+    sasl.fail_next(code: 58, message: "Authentication failed: token expired")
+    sasl_broker(sasl: sasl) do |broker|
+      error = sec_outcome {sec_connection(broker, security: plain_security).connect}
+      expect(error).to be_a(AKS::AuthenticationError)
+      expect(error.server_message).to be == "Authentication failed: token expired"
+      expect(error.message).to be(:include?, "SASL_AUTHENTICATION_FAILED")
+    end
+  end
+
+  it "fails a SCRAM exchange whose server nonce does not extend ours, or whose signature is wrong" do
+    {nonce: "nonce", server_signature: "signature"}.each do |tamper, word|
+      sasl_broker(sasl: FakeSasl.new(users: sec_users, scram_tamper: tamper)) do |broker|
+        error = sec_outcome {sec_connection(broker, security: security_for(:scram_sha_256)).connect}
+        expect(error).to be_a(AKS::AuthenticationError)
+        expect(error.message).to be(:include?, word)
+      end
+    end
+  end
+
+  it "refuses a SCRAM server that announces a low iteration count" do
+    sasl_broker(sasl: FakeSasl.new(users: sec_users, advertised_iterations: 100)) do |broker|
+      error = sec_outcome {sec_connection(broker, security: security_for(:scram_sha_256)).connect}
+      expect(error).to be_a(AKS::AuthenticationError)
+      expect(error.message).to be(:include?, "100 PBKDF2 iterations")
+      lowered = sec_connection(broker, security: security_for(:scram_sha_256, scram_min_iterations: 100))
+      # the fake still derives with its real count, so the proof is wrong; the point is that the floor check passed
+      error = sec_outcome {lowered.connect}
+      expect(error.message).not.to be(:include?, "PBKDF2 iterations")
+    end
+  end
+
+  it "authenticates with OAUTHBEARER, sending extensions, and calls the token callable per authentication" do
+    calls = 0
+    token = -> {calls += 1; "jwt-token-#{calls}"}
+    sasl = FakeSasl.new(tokens: ->(value, _ext) {value.start_with?("jwt-token-")})
+    sasl_broker(sasl: sasl) do |broker|
+      security = AKS::Security.new(protocol: :sasl_plaintext,
+        sasl: {mechanism: :oauthbearer, token: token, extensions: {"traceId" => "abc"}})
+      2.times do
+        conn = sec_connection(broker, security: security).connect
+        conn.close
+      end
+      expect(calls).to be == 2
+      expect(sasl.authentications.map(&:mechanism)).to be == %w[OAUTHBEARER OAUTHBEARER]
+      expect(sasl.authentications.last.extensions).to be == {"traceId" => "abc"}
+    end
+  end
+
+  it "accepts a Token with its own extensions" do
+    sasl = FakeSasl.new(tokens: ["tok"])
+    sasl_broker(sasl: sasl) do |broker|
+      token = AKS::Security::Sasl::Token.new(value: "tok", extensions: {"k" => "v"})
+      security = AKS::Security.new(protocol: :sasl_plaintext, sasl: {mechanism: :oauthbearer, token: -> {token}})
+      sec_connection(broker, security: security).connect.close
+      expect(sasl.authentications.last.extensions).to be == {"k" => "v"}
+    end
+  end
+
+  it "turns an OAUTHBEARER error challenge into an AuthenticationError with the server status" do
+    sasl_broker(sasl: FakeSasl.new(tokens: ["good"])) do |broker|
+      security = AKS::Security.new(protocol: :sasl_plaintext, sasl: {mechanism: :oauthbearer, token: -> {"expired-jwt-value"}})
+      error = sec_outcome {sec_connection(broker, security: security).connect}
+      expect(error).to be_a(AKS::AuthenticationError)
+      expect(error.message).to be(:include?, "invalid_token")
+      expect(error.message).not.to be(:include?, "expired-jwt-value")
+      expect(broker.requests_for(36).size).to be == 2 # the token, then the single \x01 acknowledgement
+    end
+  end
+
+  it "resolves password callables on every authentication" do
+    calls = 0
+    sasl_broker do |broker|
+      security = AKS::Security.new(protocol: :sasl_plaintext,
+        sasl: {mechanism: :scram_sha_256, username: "alice", password: -> {calls += 1; "alice-secret-pw"}})
+      3.times {sec_connection(broker, security: security).connect.close}
+      expect(calls).to be == 3
+    end
+  end
+
+  it "wraps a failing credentials callable in an AuthenticationError (class name only)" do
+    sasl_broker do |broker|
+      security = AKS::Security.new(protocol: :sasl_plaintext,
+        sasl: {mechanism: :plain, username: "alice", password: -> {raise "vault said hunter2"}})
+      error = sec_outcome {sec_connection(broker, security: security).connect}
+      expect(error).to be_a(AKS::AuthenticationError)
+      expect(error.message).to be(:include?, "RuntimeError")
+      expect(error.message).not.to be(:include?, "hunter2")
+    end
+  end
+
+  it "shares one authentication between concurrent first requests (single flight)" do
+    sasl_broker do |broker|
+      conn = sec_connection(broker, security: security_for(:scram_sha_512))
+      tasks = Array.new(20) {Async::Task.current.async {conn.request(sec_metadata_request("a")).topics.size}}
+      expect(tasks.map(&:wait).uniq).to be == [1]
+      expect(broker.requests_for(17).size).to be == 1
+      expect(broker.requests_for(36).size).to be == 2
+      expect(broker.connections_accepted).to be == 1
+      conn.close
+    end
+  end
+
+  it "does not hand a connection out before it is authenticated, and closes it when authentication fails" do
+    sasl_broker do |broker|
+      conn = sec_connection(broker, security: security_for(:plain, password: "nope"))
+      results = Array.new(5) {Async::Task.current.async {sec_outcome {conn.request(sec_metadata_request("a"))}}}.map(&:wait)
+      expect(results.all? {|r| r.is_a?(AKS::Error)}).to be == true
+      expect(results.first).to be_a(AKS::AuthenticationError)
+      expect(results.all? {|r| r.message.include?("SASL_AUTHENTICATION_FAILED")}).to be == true
+      expect(broker.requests_for(3)).to be == []
+      expect(conn.closed?).to be == true
+      expect(sec_until {broker.open_connections.zero?}).to be == true
+    end
+  end
+
+  it "runs SASL over TLS (sasl_ssl)" do
+    FakeBroker.run(topics: {"a" => 1}, tls: TestPki.server_context, sasl: FakeSasl.new(users: sec_users)) do |broker|
+      security = sec_tls(protocol: :sasl_ssl, sasl: sec_sasl(mechanism: :scram_sha_256))
+      conn = sec_connection(broker, security: security)
+      expect(conn.request(sec_metadata_request("a")).topics.size).to be == 1
+      expect(broker.requests.map(&:api_key).first(4)).to be == [18, 17, 36, 36]
+      conn.close
+    end
+  end
+
+  it "a client without SASL against a SASL listener fails at the first non-SASL request" do
+    sasl_broker do |broker|
+      conn = AKS::Connection.new("127.0.0.1", broker.port, connect_timeout: 3, request_timeout_overhead: 1)
+      error = sec_outcome {conn.request(sec_metadata_request("a"))}
+      expect(error).to be_a(AKS::ConnectionError)
+      expect(broker.sasl.events.first.first).to be == :rejected
+    end
+  end
+
+  it "uses SASL on every connection the cluster opens: bootstrap and each purpose" do
+    FakeBroker.run(topics: {"a" => 1}, sasl: FakeSasl.new(users: sec_users)) do |broker, task|
+      cluster = AKS::Cluster.new(bootstrap_servers: broker.address, security_protocol: :sasl_plaintext,
+        sasl: sec_sasl(mechanism: :plain), request_timeout_overhead: 2, parent: task)
+      cluster.metadata
+      AKS::ConnectionPool::PURPOSES.each {|purpose| cluster.connection(1, purpose: purpose)}
+      by_connection = broker.requests.group_by(&:connection)
+      expect(by_connection.size).to be >= 5 # bootstrap + normal/fetch/produce/group
+      by_connection.each_value do |requests|
+        expect(requests.first(3).map(&:api_key)).to be == [18, 17, 36]
+      end
+      expect(broker.sasl.authentications.size).to be == by_connection.size
+      cluster.close
+    end
+  end
+
+  it "keeps a bad-password failure out of the NoBrokerAvailable retry path" do
+    sasl_broker do |broker, task|
+      cluster = AKS::Cluster.new(bootstrap_servers: broker.address, security_protocol: :sasl_plaintext,
+        sasl: sec_sasl(mechanism: :plain, password: "wrong"), request_timeout_overhead: 2, parent: task)
+      error = sec_outcome {cluster.metadata}
+      expect(error).to be_a(AKS::AuthenticationError)
+      expect(broker.sasl.authentications).to be == []
+      cluster.close
+    end
+  end
+end

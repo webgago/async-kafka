@@ -1,14 +1,18 @@
 # frozen_string_literal: true
 
 require "socket"
+require "openssl"
 require "async"
 require "async/kafka"
 require_relative "fake_logs"
+require_relative "fake_sasl"
 
 # A tiny in-process Kafka broker for unit tests: framing + the generated messages, with scriptable
 # behaviours. A handler returns a response message, or one of the action structs below.
 class FakeBroker
-  Request = Struct.new(:api_key, :version, :correlation_id, :client_id, :message, :connection, keyword_init: true)
+  # `arrived_pending` is how many requests of the connection were unanswered when this one arrived (itself included).
+  Request = Struct.new(:api_key, :version, :correlation_id, :client_id, :message, :connection, :arrived_pending,
+    :received_at, keyword_init: true)
 
   # Delay with a nil response answers with the broker's default response after the pause.
   Delay = Struct.new(:seconds, :response)
@@ -102,11 +106,16 @@ class FakeBroker
   Protocol = Async::Kafka::Protocol
 
   attr_reader :port, :requests, :max_pending, :connections_accepted, :node_id, :directory, :produce_calls,
-    :fetch_calls, :list_offsets_calls
+    :fetch_calls, :list_offsets_calls, :sasl, :tls_failures, :tls_handshakes
+  attr_accessor :tls
   attr_accessor :produce_hook, :fetch_hook, :throttle_ms
 
   # topics: {"name" => partition_count}; api_versions_max: highest ApiVersions version it understands.
-  def initialize(node_id: 1, topics: {}, api_versions_max: 3, ranges: nil, directory: nil)
+  # tls: a server-side OpenSSL::SSL::SSLContext (the listener speaks TLS); sasl: a FakeSasl (the listener demands
+  # SASL authentication before any request but ApiVersions); max_frame: requests larger than this close the
+  # connection, as a real broker's socket.request.max.bytes does.
+  def initialize(node_id: 1, topics: {}, api_versions_max: 3, ranges: nil, directory: nil, tls: nil, sasl: nil,
+    max_frame: 100 * 1024 * 1024)
     @node_id = node_id
     @directory = directory || Directory.new(topics)
     @directory.add(self)
@@ -121,6 +130,12 @@ class FakeBroker
     @max_pending = 0
     @connections_accepted = 0
     @clients = []
+    @tls = tls
+    @sasl = sasl
+    @max_frame = max_frame
+    @connection_pending = Hash.new(0)
+    @tls_failures = []
+    @tls_handshakes = []
   end
 
   # Runs the block inside a reactor with a started broker; always stops the broker.
@@ -172,39 +187,63 @@ class FakeBroker
   private
 
   # Requests are read eagerly (so pipelining is visible in max_pending) and answered in order.
-  def serve(client)
+  def serve(raw)
+    client = wrap_tls(raw) or return
     queue = Thread::Queue.new
     worker = Async::Task.current.async {process(client, queue)}
     loop do
       prefix = client.read(4) or break
-      payload = client.read(prefix.unpack1("l>")) or break
+      length = prefix.unpack1("l>")
+      break if length.negative? || length > @max_frame
+      payload = client.read(length) or break
       @pending += 1
       @max_pending = [@max_pending, @pending].max
-      queue << payload
+      @connection_pending[client] += 1
+      queue << [payload, @connection_pending[client]]
     end
-  rescue IOError, SystemCallError
+  rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
     nil
   ensure
     worker&.stop
-    client.close unless client.closed?
+    @sasl&.forget(client) if client
+    @connection_pending.delete(client)
+    client.close if client && !client.closed?
+    raw.close unless raw.closed?
+  end
+
+  # nil (and the socket closed) when the handshake fails.
+  def wrap_tls(raw)
+    return raw unless @tls
+    ssl = OpenSSL::SSL::SSLSocket.new(raw, @tls)
+    ssl.sync = true
+    ssl.sync_close = true
+    ssl.accept
+    @tls_handshakes << {version: ssl.ssl_version, peer_cert: ssl.peer_cert}
+    ssl
+  rescue OpenSSL::SSL::SSLError, IOError, SystemCallError => e
+    @tls_failures << e.message
+    raw.close unless raw.closed?
+    nil
   end
 
   def process(client, queue)
     loop do
-      request = parse(queue.pop, client)
+      payload, arrived = queue.pop
+      request = parse(payload, client, arrived)
       @requests << request
       reply = handle(request)
       begin
         deliver(client, request, reply)
       ensure
         @pending -= 1
+        @connection_pending[client] -= 1
       end
     end
-  rescue IOError, SystemCallError
+  rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
     nil
   end
 
-  def parse(payload, client)
+  def parse(payload, client, arrived = 1)
     api_key = payload.byteslice(0, 2).unpack1("s>")
     version = payload.byteslice(2, 2).unpack1("s>")
     dec = Protocol::Decoder.new(payload)
@@ -212,10 +251,14 @@ class FakeBroker
     klass = Messages::REGISTRY.fetch(api_key)[:request]
     message = klass.decode(payload.byteslice(dec.pos..), version)
     Request.new(api_key: api_key, version: version, correlation_id: header.correlation_id,
-      client_id: header.client_id, message: message, connection: client)
+      client_id: header.client_id, message: message, connection: client, arrived_pending: arrived,
+      received_at: Process.clock_gettime(Process::CLOCK_MONOTONIC))
   end
 
   def handle(request)
+    if @sasl && (reply = @sasl.intercept(request, disconnect: Disconnect))
+      return reply
+    end
     handler = @handlers[request.api_key]
     handler ? handler.call(request) : default_response(request)
   end
@@ -228,6 +271,7 @@ class FakeBroker
     when 1 then fetch(request, hook: hook)
     when 2 then list_offsets(request)
     when 22 then init_producer_id(request)
+    when 17, 36 then raise "SASL request without a FakeSasl on the broker"
     else raise "FakeBroker has no handler for api_key #{request.api_key}"
     end
   end

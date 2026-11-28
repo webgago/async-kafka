@@ -2,7 +2,6 @@
 
 require "openssl"
 require "securerandom"
-require "base64"
 
 module Async
   module Kafka
@@ -74,8 +73,8 @@ module Async
               raise Failure, "the SCRAM server asked for #{iterations} PBKDF2 iterations, below the minimum of " \
                 "#{@min_iterations} (sasl: scram_min_iterations)"
             end
-            salt = Base64.strict_decode64(salt_b64)
-            without_proof = "c=#{Base64.strict_encode64(@gs2_header)},r=#{nonce}"
+            salt = salt_b64.unpack1("m0")
+            without_proof = "c=#{[@gs2_header].pack("m0")},r=#{nonce}"
             auth_message = "#{@client_first_bare},#{server_first},#{without_proof}"
 
             salted = OpenSSL::PKCS5.pbkdf2_hmac(@password, salt, iterations, digest_length, @digest_name)
@@ -85,7 +84,7 @@ module Async
             proof = client_key.bytes.zip(signature.bytes).map {|a, b| a ^ b}.pack("C*")
             @server_signature = hmac(hmac(salted, "Server Key"), auth_message)
             @state = :sent_final
-            "#{without_proof},p=#{Base64.strict_encode64(proof)}".b
+            "#{without_proof},p=#{[proof].pack("m0")}".b
           rescue ArgumentError => e
             raise Failure, "the SCRAM server-first message is malformed (#{e.message})"
           end
@@ -94,7 +93,7 @@ module Async
             fields = parse(server_final)
             fail_with_server_error(fields)
             verifier = fields["v"] or raise Failure, "the SCRAM server-final message has no signature (v=)"
-            received = Base64.strict_decode64(verifier)
+            received = verifier.unpack1("m0")
             unless received.bytesize == @server_signature.bytesize &&
                 OpenSSL.fixed_length_secure_compare(received, @server_signature)
               raise Failure, "the SCRAM server signature does not match: the server does not know the password"
