@@ -214,10 +214,11 @@ module Async
             begin
               Async::Task.current.with_timeout(@group.close_timeout, CallbackTimeout) do
                 partitions = @fetcher.positions.assignment
+                close_callback = membership_lost? ? :on_lost : :on_revoked
                 joined = mode == :manual || (COMMIT_STATES.include?(@state) && @generation >= 0)
                 unless partitions.empty?
                   @fetcher.hold(partitions)
-                  run_callback_for_close(partitions) if mode == :subscribed && joined && @state != :rebalancing
+                  run_callback_for_close(partitions, close_callback) if mode == :subscribed && joined && @state != :rebalancing
                   commit_on_revoke if joined
                   @fetcher.revoke(partitions)
                   @committer.forget(partitions)
@@ -746,7 +747,8 @@ module Async
                 # (a rebalance in progress already ran on_revoked)
                 if joined && !partitions.empty? && !@in_callback && @state != :rebalancing
                   @fetcher.hold(partitions)
-                  run_callback_for_close(partitions)
+                  # membership already lost (e.g. heartbeat loss while housekeeping): the partitions are no longer ours
+                  run_callback_for_close(partitions, membership_lost? ? :on_lost : :on_revoked)
                 end
                 commit_now if commit && joined
                 leave_group("the consumer is closing", closing: true) unless @member_id.empty?
@@ -760,16 +762,16 @@ module Async
               "(#{@group.close_timeout}s); giving up")
           end
 
-          def run_callback_for_close(partitions)
-            callback = @callbacks[:on_revoked] or return
+          def run_callback_for_close(partitions, name = :on_revoked)
+            callback = @callbacks[name] or return
             @in_callback = true # the callback must not unsubscribe (that would run it again)
             Async::Task.current.with_timeout(@group.rebalance_timeout, CallbackDeadline) {callback.call(partitions.dup)}
           rescue CallbackDeadline
-            Console.warn(self, "on_revoked callback took longer than rebalance_timeout during close")
+            Console.warn(self, "#{name} callback took longer than rebalance_timeout during close")
           rescue CallbackTimeout
             raise # the outer close_timeout deadline, not this callback's own
           rescue StandardError => e
-            Console.warn(self, "on_revoked callback raised #{e.class}: #{e.message}", e)
+            Console.warn(self, "#{name} callback raised #{e.class}: #{e.message}", e)
           ensure
             @in_callback = false
           end
