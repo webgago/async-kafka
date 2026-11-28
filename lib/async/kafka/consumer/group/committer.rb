@@ -86,6 +86,11 @@ module Async
               raise last_error if left <= 0 && last_error
               error = begin
                 @coordinator.ensure!(deadline: [left, 0].max)
+                # The lookup (or joining another fiber's lookup) can suspend this fiber for a long time, long enough
+                # for a newer commit of the same partition to complete: check again right before every send,
+                # the first one included, with nothing that suspends in between.
+                drop_superseded(pending, issued_over)
+                return stored if pending.empty?
                 left = timeout - (@settings.clock.call - started) # the lookup used part of it
                 retriable, final = attempt_commit(pending, identity, stored, left)
                 raise final if final
@@ -109,7 +114,7 @@ module Async
               current = @identity.call
               raise identity_changed(identity, current) unless current == identity
               # a later commit of the same partition was stored while this one was waiting: it wins, never overwrite it
-              pending.delete_if {|tp, _| @revisions[tp] != issued_over[tp]}
+              drop_superseded(pending, issued_over)
               return stored if pending.empty?
             end
           end
@@ -140,6 +145,12 @@ module Async
           end
 
           private
+
+          # Removes from `pending` the partitions whose committed state was written by anything else since this commit
+          # was issued (`issued_over`: their revisions then): that write wins, an older offset is never sent.
+          def drop_superseded(pending, issued_over)
+            pending.delete_if {|tp, _| @revisions[tp] != issued_over[tp]}
+          end
 
           # The only writer of @committed (nil forgets the partition).
           def store(tp, offset)
