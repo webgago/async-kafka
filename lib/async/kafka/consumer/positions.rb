@@ -20,7 +20,7 @@ module Async
         attr_reader :topic, :partition, :buffer, :tp
         attr_accessor :position, :fetch_offset, :reset_strategy, :token, :paused, :leader, :leader_epoch,
           :backoff_until, :error_count, :error, :halted, :deferred, :await_seq, :fetch_size, :unavailable_since,
-          :reset_inflight, :revoked, :high_watermark
+          :reset_inflight, :revoked, :high_watermark, :held, :committable
 
         def initialize(topic, partition, fetch_size:, on_change: nil)
           @topic = topic
@@ -35,6 +35,8 @@ module Async
           @error_count = 0
           @halted = false
           @revoked = false
+          @held = false
+          @committable = false
         end
 
         def to_s = "#{topic}-#{partition}"
@@ -87,7 +89,10 @@ module Async
           reset_fetch_size
         end
 
-        def fetchable?(now) = !@revoked && !@paused && !@halted && @deferred.nil? && !@position.nil? && !@leader.nil? &&
+        # `held`: assigned but not fetched yet (a group member's on_assigned callback runs first).
+        # `committable`: the position was set by the application (seek) or moved by poll, so an automatic commit may
+        # store it; a position that only came from the committed offset or auto_offset_reset is not stored back.
+        def fetchable?(now) = !@revoked && !@held && !@paused && !@halted && @deferred.nil? && !@position.nil? && !@leader.nil? &&
           @await_seq.nil? && @backoff_until <= now
       end
 
@@ -160,6 +165,7 @@ module Async
             records, position = state.buffer.take(max_records - out.size)
             next if position.nil?
             state.position = position
+            state.committable = true
             touched << state
             unless records.empty?
               out.concat(records)

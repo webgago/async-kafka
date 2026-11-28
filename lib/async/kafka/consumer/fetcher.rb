@@ -52,6 +52,7 @@ module Async
             retry_backoff_max: settings.retry_backoff_max, api_timeout: settings.api_timeout, clock: @clock,
             random: settings.random)
           @events = Notifier.new
+          @assignment_version = 0
           @wakeup = Wakeup.new
           @brokers = {}
           @refresh_topics = Set.new
@@ -74,26 +75,53 @@ module Async
 
         # ---- assignment and positions (called from any fiber) ----
 
-        def assign(tps, offsets = {})
-          @positions.assign(tps, offsets)
+        # `hold: true` keeps the newly added partitions from being fetched until `release` (the group member runs
+        # its on_assigned callback in between, which may seek).
+        def assign(tps, offsets = {}, hold: false)
+          added, = @positions.assign(tps, offsets)
+          added.each {|state| state.held = true} if hold
+          assignment_changed
+          kick
+        end
+
+        def release(tps)
+          tps.each {|tp| @positions[tp]&.held = false}
           kick
         end
 
         def revoke(tps)
           dropped = @positions.revoke(tps)
+          assignment_changed
           kick
           dropped
         end
 
         def seek(tp, offset)
-          state_for(tp).seek(offset)
+          state = state_for(tp)
+          state.seek(offset)
+          state.committable = true
           kick
         end
 
         # seek_to_beginning / seek_to_end: lazy, resolved by the next fetch (strategy :earliest / :latest).
         def reset(tps, strategy)
-          tps.each {|tp| state_for(tp).reset_to(strategy)}
+          tps.each do |tp|
+            state = state_for(tp)
+            state.reset_to(strategy)
+            state.committable = true
+          end
           kick
+        end
+
+        # {tp => position} of the partitions an automatic commit may store (see PartitionState#committable).
+        def committable_positions
+          @positions.states.each_with_object({}) {|s, acc| acc[s.tp] = s.position if s.committable && s.position}
+        end
+
+        # Wakes (and ends) the polls that were waiting before the assignment changed.
+        def assignment_changed
+          @assignment_version += 1
+          @events.notify
         end
 
         def pause(tps)
@@ -137,8 +165,10 @@ module Async
 
         # ---- poll ----
 
+        # Returns [] early when the assignment changes while it waits (a rebalance); the caller just polls again.
         def poll(timeout, max_records)
           deadline = clock + timeout
+          assignment = @assignment_version
           loop do
             check_open!
             seen = @events.version
@@ -146,6 +176,7 @@ module Async
             raise error if error
             records = take(max_records)
             return records unless records.empty?
+            return records if @assignment_version != assignment
             remaining = deadline - clock
             if remaining <= 0
               Async::Task.current.yield
@@ -157,8 +188,12 @@ module Async
 
         def check_open!
           raise ConsumerClosedError, "the consumer is closed" if @closed
-          raise @fatal if @fatal
+          raise surface_fatal if @fatal
         end
+
+        # The fatal error (if any) and whether it was ever raised to the application.
+        attr_reader :fatal
+        def fatal_surfaced? = @fatal_surfaced
 
         def close
           return if @closed
@@ -217,15 +252,23 @@ module Async
 
         def wake_brokers = @brokers.each_value(&:wake)
 
-        def fatal!(error)
+        def fatal!(error, message: nil)
           return if @fatal || @closed
-          @fatal = ConsumerFatalError.new("consumer failed: #{error.class}: #{error.message}")
-          @fatal.set_backtrace(error.backtrace)
+          begin
+            raise ConsumerFatalError, message || "consumer failed: #{error.class}: #{error.message}", cause: error
+          rescue ConsumerFatalError => e
+            @fatal = e
+          end
           Console.warn(self, "consumer failed", error)
           @events.notify
         end
 
         private
+
+        def surface_fatal
+          @fatal_surfaced = true
+          @fatal
+        end
 
         def state_for(tp)
           @positions[tp] or raise ArgumentError, "partition #{tp.join("-")} is not assigned to this consumer"
@@ -497,7 +540,7 @@ module Async
           soonest = nil
           @positions.states.each do |state|
             next unless state.position.nil? && %i[earliest latest].include?(state.reset_strategy)
-            next if state.halted || state.paused || state.reset_inflight || state.leader.nil? || state.await_seq
+            next if state.halted || state.paused || state.held || state.reset_inflight || state.leader.nil? || state.await_seq
             if state.backoff_until > now
               soonest = state.backoff_until if soonest.nil? || state.backoff_until < soonest
               next
