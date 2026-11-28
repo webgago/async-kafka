@@ -98,7 +98,7 @@ module Async
                 drop_superseded(pending, issued_over)
                 return stored if pending.empty?
                 left = timeout - (@settings.clock.call - started) # the lookup used part of it
-                retriable, final = attempt_commit(pending, identity, stored, left)
+                retriable, final = attempt_commit(pending, identity, stored, left, issued_over)
                 raise final if final
                 retriable
               rescue ConnectionError, NoBrokerAvailableError => e
@@ -177,11 +177,12 @@ module Async
             offset
           end
 
-          # One OffsetCommit. Moves committed partitions out of `pending` into `stored`. Returns
+          # One OffsetCommit. Moves committed partitions out of `pending` into `stored` (unless the partition's cache was
+          # written meanwhile, see `issued_over`). Returns
           # [retriable error that is left or nil, error to raise or nil].
           # `left` is what remains of the caller's api_timeout: the request (transport overhead included) never
           # outlives it.
-          def attempt_commit(pending, identity, stored, left)
+          def attempt_commit(pending, identity, stored, left, issued_over)
             message = commit_request(pending, identity)
             response = @coordinator.request(message, timeout: @settings.request_timeout, budget: [left, MIN_BUDGET].max)
             @commits += 1
@@ -193,7 +194,10 @@ module Async
                 next unless pending.key?(tp)
                 code = part.error_code
                 if code.zero?
-                  stored[tp] = store(tp, pending.delete(tp))
+                  offset = pending.delete(tp)
+                  # the response can arrive after a rebalance re-seeded the partition (or another commit wrote it):
+                  # the cache then keeps what that write said, a late answer must not resurrect an offset
+                  stored[tp] = store(tp, offset) if @revisions[tp] == issued_over[tp]
                 elsif Codes::MEMBERSHIP.include?(code)
                   fatal ||= membership_failure(code, identity)
                 elsif RETRIABLE_COMMIT.include?(code)

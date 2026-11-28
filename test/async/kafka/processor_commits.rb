@@ -265,6 +265,61 @@ describe "Async::Kafka::Processor: commits" do
     end
   end
 
+  describe "a commit response that arrives after the partition was reassigned" do
+    # late: the response of the commit of 5 is held on the client until the partition was assigned again.
+    def late_response_scenario(late:)
+      tp = ["t", 0]
+      result = {}
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+        pt_fill(broker, {0 => 5})
+        gate = {open: !late, hit: false}
+        handler_gate = {open: true}
+        assigned = 0
+        processor = pt_processor(broker, "p1", commit: :batch, commit_interval: 0.05, on_assigned: ->(_) {assigned += 1})
+        task = pt_start(processor) {|_m| sleep 0.01 until handler_gate[:open]}
+        sleep 0.001 until processor.consumer.member
+        client = processor.consumer.member.instance_variable_get(:@committer).instance_variable_get(:@coordinator)
+        original = client.method(:request)
+        client.define_singleton_method(:request) do |message, **kw|
+          response = original.call(message, **kw)
+          if message.is_a?(Async::Kafka::Protocol::Messages::OffsetCommitRequest) && !gate[:open]
+            gate[:hit] = true
+            sleep 0.01 until gate[:open]
+          end
+          response
+        end
+        expect(ct_until(5) {pt_offsets(coordinator)[tp] == 5 && (!late || gate[:hit])}).to be == true
+        expect(ct_until(5) {processor.committed_offsets[tp] == 5}).to be == true unless late
+        coordinator.group("g").offsets[tp] = 2 # another member lowered the group's offset
+        handler_gate[:open] = false
+        processor.consumer.member.lost!(:test)
+        expect(ct_until(10) {assigned == 2}).to be == true
+        gate[:open] = true # now the late response arrives
+        sleep 0.3
+        result[:committed_after_assign] = processor.committed_offsets[tp]
+        handler_gate[:open] = true # the replay of 2..4 finishes: the watermark is 5 again
+        expect(ct_until(5) {processor.watermarks[tp] == 5 || processor.stats.processed >= 8}).to be == true
+        sleep 1.0
+        result[:broker_before_stop] = pt_offsets(coordinator)[tp]
+        processor.stop
+        task.wait
+        result[:broker_after_stop] = pt_offsets(coordinator)[tp]
+      end
+      result
+    end
+
+    it "control: a commit that finished before the reassignment, the replayed watermark is committed again" do
+      expect(late_response_scenario(late: false)[:broker_after_stop]).to be == 5
+    end
+
+    it "does not leave the replayed watermark uncommitted" do
+      r = late_response_scenario(late: true)
+      expect(r[:committed_after_assign]).to be == nil
+      expect(r[:broker_before_stop]).to be == 5
+      expect(r[:broker_after_stop]).to be == 5
+    end
+  end
+
   describe "shutdown" do
     it "lets slow in-flight handlers finish within shutdown_timeout, then commits them" do
       gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
