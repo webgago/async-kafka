@@ -278,3 +278,20 @@ describe "Async::Kafka::Consumer" do
     end
   end
 end
+
+describe "Async::Kafka::Consumer closing" do
+  it "releases the partition buffers it still holds" do
+    ct_run do |consumer, broker|
+      ct_log(broker).append(Array.new(20) {|i| "v" * 1000 + i.to_s})
+      consumer.assign([["t", 0]])
+      expect(ct_until(3) {consumer.fetcher.positions.buffered_bytes > 0}).to be == true
+      states = consumer.fetcher.positions.states
+      expect(states.sum {|s| s.buffer.bytes}).to be > 0
+      consumer.close
+      expect(states.sum {|s| s.buffer.bytes}).to be == 0
+      expect(states.sum {|s| s.buffer.record_count}).to be == 0
+      expect(consumer.fetcher.positions.buffered_bytes).to be == 0
+      expect(ct_outcome {consumer.poll(timeout: 0)}).to be_a(CK::ConsumerClosedError)
+    end
+  end
+end
