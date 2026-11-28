@@ -32,17 +32,24 @@ module Async
           @producer = producer
           @node_id = node_id
           @wakeup = Wakeup.new
+          @hooks = Wakeup.new
           @requests = 0
           @throttled_until = 0
         end
 
         def start(parent)
           @task = parent.async(annotation: "kafka sender #{@node_id}") {run}
+          # The batch_sealed hooks run on a fiber of their own: a hook may suspend (or call Producer#close, which
+          # flushes and so needs this sender to keep sending) and must never hold up the sender loop.
+          @notifier = parent.async(annotation: "kafka batch_sealed #{@node_id}") {notify}
           self
         end
 
         def wake = @wakeup.set
-        def stop = @task&.stop
+        def stop
+          @task&.stop
+          @notifier&.stop
+        end
         def inflight_requests = @requests
 
         private
@@ -56,7 +63,7 @@ module Async
             end
             batches = next_batches
             if batches.empty?
-              @producer.accumulator.deliver_sealed
+              @hooks.set
               @wakeup.wait
               next
             end
@@ -68,7 +75,15 @@ module Async
               @wakeup.set
               @producer.wake
             end
-            # Only now, with the batches handed over: a partitioner hook may suspend this fiber.
+            @hooks.set # batches this drain sealed (linger) are announced by the notifier fiber
+          end
+        rescue StandardError => e
+          @producer.fatal!(e)
+        end
+
+        def notify
+          loop do
+            @hooks.wait
             @producer.accumulator.deliver_sealed
           end
         rescue StandardError => e

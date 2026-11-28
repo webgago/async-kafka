@@ -522,7 +522,7 @@ module Async
           seq = @started_seq
           @last_refresh_started = now
           @last_refresh_topics = topics
-          @refresh_task = @root.async(annotation: "kafka consumer metadata refresh") do
+          task = @root.async(annotation: "kafka consumer metadata refresh") do
             @cluster.refresh_metadata!(topics: topics, force: true)
             refresh_done(seq, topics)
           rescue StandardError => e
@@ -535,6 +535,9 @@ module Async
             @refresh_task = nil
             @wakeup.set
           end
+          # Async runs a child eagerly up to its first suspension: one that already finished (and cleared the slot
+          # in its ensure) must not be stored, or a dead task would suppress every later refresh.
+          @refresh_task = task if task.alive?
           nil
         end
 
