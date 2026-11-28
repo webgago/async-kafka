@@ -19,4 +19,21 @@ describe "Async::Kafka::Consumer review fixes" do
       end
     end
   end
+
+  describe "fatal errors" do
+    it "keeps the original error as the cause of the ConsumerFatalError" do
+      ct_run do |consumer|
+        consumer.assign([["t", 0]])
+        original = RuntimeError.new("boom")
+        consumer.fetcher.fatal!(original)
+        raised = begin
+          consumer.poll(timeout: 0.1)
+        rescue StandardError => e
+          e
+        end
+        expect(raised).to be_a(CK::ConsumerFatalError)
+        expect(raised.cause).to be_equal(original)
+      end
+    end
+  end
 end

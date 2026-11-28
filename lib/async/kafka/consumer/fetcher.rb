@@ -223,8 +223,11 @@ module Async
 
         def fatal!(error)
           return if @fatal || @closed
-          @fatal = ConsumerFatalError.new("consumer failed: #{error.class}: #{error.message}")
-          @fatal.set_backtrace(error.backtrace)
+          begin
+            raise ConsumerFatalError, "consumer failed: #{error.class}: #{error.message}", cause: error
+          rescue ConsumerFatalError => e
+            @fatal = e
+          end
           Console.warn(self, "consumer failed", error)
           @events.notify
         end
