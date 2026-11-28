@@ -1,0 +1,229 @@
+# frozen_string_literal: true
+
+require_relative "consumer_support"
+
+describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
+  describe "backpressure" do
+    [
+      ["max_buffered_records", {max_buffered_records: 8}],
+      ["max_buffered_bytes", {max_buffered_bytes: 2000}]
+    ].each do |name, limit|
+      it "issues no new Fetch while the buffered data is over #{name}, and resumes after poll" do
+        ct_run(**limit) do |consumer, broker|
+          ct_log(broker).append(Array.new(40) {|i| "value-#{i}-" + "x" * 50})
+          consumer.assign([["t", 0]])
+          expect(ct_until {consumer.fetcher.positions.buffered_records == 40}).to be == true
+          calls = broker.fetch_calls.size
+          sleep 0.3 # many long polls would have been issued in this time
+          expect(broker.fetch_calls.size).to be == calls
+          expect(consumer.poll(max_records: 5).size).to be == 5
+          sleep 0.1
+          expect(broker.fetch_calls.size).to be == calls
+          expect(consumer.poll(max_records: 30).size).to be == 30
+          expect(ct_until {broker.fetch_calls.size > calls}).to be == true
+          expect(ct_values(ct_collect(consumer, 5)).size).to be == 5
+        end
+      end
+    end
+
+    it "keeps the buffer bounded with a slow poller and still delivers everything in order" do
+      ct_run(max_buffered_records: 20, max_partition_fetch_bytes: 500) do |consumer, broker|
+        3.times do |p|
+          100.times {|b| ct_log(broker, "t", p).append(Array.new(5) {|i| "p#{p}-#{b * 5 + i}"})}
+        end
+        consumer.assign([["t", 0], ["t", 1], ["t", 2]])
+        got = []
+        peak = 0
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 8
+        while got.size < 1500 && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+          sleep 0.002
+          peak = [peak, consumer.fetcher.positions.buffered_records].max
+          got.concat(consumer.poll(timeout: 0.2, max_records: 10))
+        end
+        expect(got.size).to be == 1500
+        3.times do |p|
+          expect(got.select {|r| r.partition == p}.map(&:offset)).to be == (0...500).to_a
+        end
+        expect(peak).to be < 20 + 3 * 25 # the limit plus the response that was already on its way
+      end
+    end
+
+    it "does not starve a partition whose own buffer is full" do
+      ct_run(max_partition_fetch_bytes: 2000, max_buffered_records: 100_000) do |consumer, broker|
+        ct_log(broker, "t", 0).append(Array.new(2000) {|i| "a#{i}"})
+        ct_log(broker, "t", 1).append(%w[b0 b1])
+        consumer.assign([["t", 0], ["t", 1]])
+        seen = ct_collect(consumer, 3, max_records: 1)
+        expect(seen.map(&:partition)).to be(:include?, 1)
+      end
+    end
+  end
+
+  describe "ListOffsets helpers" do
+    it "returns beginning and end offsets (and the last stable offset under read_committed)" do
+      ct_run do |consumer, broker|
+        log = ct_log(broker, "t", 0)
+        log.append(%w[a b c d])
+        log.delete_before(2)
+        ct_log(broker, "t", 1).append(%w[x])
+        log.append(%w[open], producer_id: 3, transactional: true)
+        tps = [["t", 0], ["t", 1], ["t", 2]]
+        expect(consumer.beginning_offsets(tps)).to be == {["t", 0] => 2, ["t", 1] => 0, ["t", 2] => 0}
+        expect(consumer.end_offsets(tps)).to be == {["t", 0] => 5, ["t", 1] => 1, ["t", 2] => 0}
+      end
+      ct_run(isolation_level: :read_committed) do |consumer, broker|
+        log = ct_log(broker, "t", 0)
+        log.append(%w[a b c d])
+        log.append(%w[open], producer_id: 3, transactional: true)
+        expect(consumer.end_offsets([["t", 0]])).to be == {["t", 0] => 4}
+        log.append_control(:commit, producer_id: 3)
+        expect(consumer.end_offsets([["t", 0]])).to be == {["t", 0] => 6}
+      end
+    end
+
+    it "finds offsets for timestamps, nil when no record is that new" do
+      ct_run do |consumer, broker|
+        log = ct_log(broker)
+        log.append([{value: "a", timestamp: 1000}, {value: "b", timestamp: 2000}, {value: "c", timestamp: 3000}])
+        found = consumer.offsets_for_times({["t", 0] => 1500, ["t", 1] => 0})
+        expect(found[["t", 0]]).to be_a(CK::Consumer::OffsetAndTimestamp)
+        expect(found[["t", 0]].offset).to be == 1
+        expect(found[["t", 0]].timestamp).to be == 2000
+        expect(found[["t", 1]]).to be == nil
+        expect(consumer.offsets_for_times({["t", 0] => 9999})[["t", 0]]).to be == nil
+        expect(consumer.offsets_for_times({["t", 0] => 0})[["t", 0]].offset).to be == 0
+      end
+    end
+
+    it "routes to the leaders and retries after a leader change with a metadata refresh" do
+      directory = FakeBroker::Directory.new({"t" => [1, 2]})
+      FakeBroker.run(directory: directory, node_id: 1) do |one, task|
+        two = FakeBroker.new(node_id: 2, directory: directory).start(task)
+        consumer = CK::Consumer.new(bootstrap_servers: one.address, **ct_options)
+        begin
+          directory.log("t", 0).append(%w[a b])
+          directory.log("t", 1).append(%w[x])
+          expect(consumer.end_offsets([["t", 0], ["t", 1]])).to be == {["t", 0] => 2, ["t", 1] => 1}
+          directory.move_leader("t", 1, 1)
+          directory.move_leader("t", 0, 2)
+          expect(consumer.end_offsets([["t", 0], ["t", 1]])).to be == {["t", 0] => 2, ["t", 1] => 1}
+        ensure
+          consumer.close
+          two.stop
+        end
+      end
+    end
+
+    it "gives up with the broker's error after api_timeout for a topic that does not exist" do
+      ct_run(api_timeout: 0.3) do |consumer|
+        error = ct_outcome {consumer.end_offsets([["nope", 0]])}
+        expect(error).to be_a(CK::Errors::UnknownTopicOrPartition)
+      end
+    end
+  end
+
+  describe "close" do
+    it "is idempotent, stops the fibers and makes poll raise ConsumerClosedError" do
+      ct_run do |consumer, broker|
+        ct_log(broker).append(%w[a])
+        consumer.assign([["t", 0]])
+        expect(ct_collect(consumer, 1).size).to be == 1
+        consumer.close
+        consumer.close
+        expect(consumer).to be(:closed?)
+        expect(ct_outcome {consumer.poll(timeout: 0)}).to be_a(CK::ConsumerClosedError)
+        expect(ct_outcome {consumer.assign([["t", 1]])}).to be_a(CK::ConsumerClosedError)
+        expect(ct_outcome {consumer.position("t", 0)}).to be_a(CK::ConsumerClosedError)
+        calls = broker.fetch_calls.size
+        sleep 0.15
+        expect(broker.fetch_calls.size).to be == calls
+      end
+    end
+
+    it "wakes a blocked poll with ConsumerClosedError" do
+      ct_run do |consumer, _broker, task|
+        consumer.assign([["t", 0]])
+        result = nil
+        poller = task.async {result = ct_outcome {consumer.poll(timeout: 30)}}
+        sleep 0.05
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        consumer.close
+        poller.wait
+        expect(result).to be_a(CK::ConsumerClosedError)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+      end
+    end
+
+    it "wakes several blocked pollers" do
+      ct_run do |consumer, _broker, task|
+        consumer.assign([["t", 0]])
+        results = []
+        pollers = 3.times.map {task.async {results << ct_outcome {consumer.poll(timeout: 30)}}}
+        sleep 0.05
+        consumer.close
+        pollers.each(&:wait)
+        expect(results.map(&:class)).to be == [CK::ConsumerClosedError] * 3
+      end
+    end
+
+    it "can be called from inside each_record, which then ends" do
+      ct_run do |consumer, broker|
+        ct_log(broker).append(Array.new(10) {|i| "v#{i}"})
+        consumer.assign([["t", 0]])
+        seen = []
+        consumer.each_record(timeout: 0.1) do |record|
+          seen << record.value
+          consumer.close if seen.size == 3
+        end
+        expect(seen).to be == %w[v0 v1 v2]
+        expect(consumer).to be(:closed?)
+      end
+    end
+
+    it "ends each_batch when another fiber closes the consumer" do
+      ct_run do |consumer, broker, task|
+        ct_log(broker).append(%w[a b])
+        consumer.assign([["t", 0]])
+        task.async {sleep 0.15; consumer.close}
+        batches = []
+        consumer.each_batch(timeout: 5) {|records| batches << ct_values(records)}
+        expect(batches.flatten).to be == %w[a b]
+      end
+    end
+
+    it "closes the connections it opened and leaves no fiber of its own running" do
+      FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+        consumer = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options)
+        broker.directory.log("t", 0).append(%w[a])
+        consumer.assign([["t", 0]])
+        ct_collect(consumer, 1)
+        consumer.close
+        expect(consumer.cluster).to be(:closed?)
+        names = []
+        task.children.each {|child| names << child.annotation.to_s}
+        expect(names.grep(/consumer|fetch|kafka/)).to be == []
+      end
+    end
+
+    it "stops with the reactor and never leaves unhandled task errors" do
+      Sync do |task|
+        FakeBroker.run(topics: {"t" => 1}) do |broker|
+          consumer = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options)
+          consumer.assign([["t", 0]])
+          waiter = task.async {consumer.poll(timeout: 30)}
+          sleep 0.05
+          waiter.stop
+          consumer.close
+        end
+      end
+    end
+
+    it "Consumer.open closes at the end of the block" do
+      FakeBroker.run(topics: {"t" => 1}) do |broker|
+        kept = nil
+        CK::Consumer.open(bootstrap_servers: broker.address, **ct_options) {|consumer| kept = consumer}
+        expect(kept).to be(:closed?)
+      end
+    end
+  end
+end

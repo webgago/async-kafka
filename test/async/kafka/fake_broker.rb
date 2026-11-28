@@ -24,7 +24,7 @@ class FakeBroker
   Fail = Struct.new(:codes)
   ApplyThenDisconnect = Class.new
   # Fetch hook results: per-partition error codes ({[topic, partition] => code}) and/or bytes to cut off the end of
-  # a partition's records ({[topic, partition] => count}, a truncated trailing batch).
+  # a partition's records ({[topic, partition] => count or ->(part, size) {count}}, a truncated trailing batch).
   FetchFault = Struct.new(:codes, :cut, keyword_init: true)
   # What the broker received in one Fetch / ListOffsets request.
   FetchCall = Struct.new(:request, :broker, :partitions, :at, keyword_init: true)
@@ -342,12 +342,12 @@ class FakeBroker
     end
     call = FetchCall.new(request: request, broker: self, partitions: parts, at: Process.clock_gettime(Process::CLOCK_MONOTONIC))
     @fetch_calls << call if hook
-    action = hook && @fetch_hook&.call(call)
+    action = hook ? @fetch_hook&.call(call) : nil
     return action if action && !action.is_a?(FetchFault)
 
     deadline = call.at + message.max_wait_ms / 1000.0
     loop do
-      response, bytes, errors = build_fetch_response(message, parts, action)
+      response, bytes, errors = build_fetch_response(message, parts, action.is_a?(FetchFault) ? action : nil)
       done = errors || bytes >= [message.min_bytes, 1].max || message.max_wait_ms.zero? ||
         Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
       return response if done
@@ -376,7 +376,8 @@ class FakeBroker
         unless code
           code, bytes, aborted = log.read(part.offset, part.max_bytes, read_committed: read_committed)
           cut = fault&.cut&.[](tp)
-          bytes = bytes.byteslice(0, bytes.bytesize - cut) if cut
+          cut = cut.call(part, bytes.bytesize) if cut.respond_to?(:call)
+          bytes = bytes.byteslice(0, bytes.bytesize - cut) if cut&.positive?
         end
         errors ||= code != 0
         total += bytes.bytesize

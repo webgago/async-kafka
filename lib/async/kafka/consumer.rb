@@ -216,7 +216,12 @@ module Async
 
       def each_record(**options)
         return enum_for(:each_record, **options) unless block_given?
-        each_batch(**options) {|records| records.each {|record| yield record}}
+        each_batch(**options) do |records|
+          records.each do |record|
+            break if @closed
+            yield record
+          end
+        end
       end
 
       # {[topic, partition] => offset} of the first available offset / the offset after the last record (the
