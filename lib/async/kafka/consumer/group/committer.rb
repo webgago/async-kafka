@@ -78,8 +78,11 @@ module Async
             # Every attempt of this commit is made under the identity it was issued with: a retry must never be
             # accepted under a newer generation after a rebalance.
             identity = @identity.call
+            last_error = nil
             loop do
               left = timeout - (@settings.clock.call - started)
+              # the backoff sleep overran the deadline: report what the last attempt said, do not start another
+              raise last_error if left <= 0 && last_error
               error = begin
                 @coordinator.ensure!(deadline: [left, 0].max)
                 left = timeout - (@settings.clock.call - started) # the lookup used part of it
@@ -95,6 +98,7 @@ module Async
                 e
               end
               return stored if pending.empty?
+              last_error = error
               attempt += 1
               delay = Retry.backoff(attempt, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2, @settings.random)
               if @settings.clock.call - started + delay > timeout
@@ -115,14 +119,17 @@ module Async
             return {} if tps.empty?
             started = @settings.clock.call
             attempt = 0
+            last_error = nil
             loop do
               left = timeout - (@settings.clock.call - started)
+              raise last_error if left <= 0 && last_error # the backoff sleep overran the deadline
               begin
                 @coordinator.ensure!(deadline: [left, 0].max)
                 left = timeout - (@settings.clock.call - started) # the lookup used part of it
                 return attempt_fetch(tps, left)
               rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
                 raise unless e.retriable? || e.is_a?(ConnectionError)
+                last_error = e
                 attempt += 1
                 delay = Retry.backoff(attempt, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2, @settings.random)
                 raise e if @settings.clock.call - started + delay > timeout
