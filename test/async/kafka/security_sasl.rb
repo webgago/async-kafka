@@ -285,4 +285,39 @@ describe "Async::Kafka SASL" do
       cluster.close
     end
   end
+
+  describe "OAUTHBEARER extensions and tokens" do
+    def oauth_config(**options) = AKS::Security::Sasl::Config.new(mechanism: :oauthbearer, **options)
+
+    def token_frame(token)
+      config = oauth_config(token: -> {token})
+      AKS::Security::Sasl::OAuthBearer.new(config).initial_response
+    end
+
+    it "validates the extensions of a returned Token like the configured ones" do
+      token = AKS::Security::Sasl::Token.new(value: "tok", extensions: {"auth" => "Bearer evil"})
+      expect(sec_outcome {token_frame(token)}).to be_a(AKS::ConfigError)
+      token = AKS::Security::Sasl::Token.new(value: "tok", extensions: {"k" => "v\x01injected=1"})
+      expect(sec_outcome {token_frame(token)}).to be_a(AKS::ConfigError)
+      token = AKS::Security::Sasl::Token.new(value: "tok", extensions: {"k" => "v"})
+      expect(token_frame(token)).to be == "n,,\x01auth=Bearer tok\x01k=v\x01\x01".b
+    end
+
+    it "rejects a token value with control characters" do
+      expect(sec_outcome {token_frame("tok\x01injected=1")}).to be_a(AKS::ConfigError)
+      expect(sec_outcome {token_frame("tok\r\nx")}).to be_a(AKS::ConfigError)
+    end
+
+    it "keeps its own frozen copy of the extensions" do
+      value = +"abc"
+      config = oauth_config(token: "t", extensions: {"k" => value})
+      value << "\x01auth=x"
+      frame = AKS::Security::Sasl::OAuthBearer.new(config).initial_response
+      expect(frame).not.to be(:include?, "\x01auth=x".b)
+      expect(config.extensions).to be(:frozen?)
+      expect(config.extensions["k"]).to be == "abc"
+      expect(sec_outcome {config.extensions["k2"] = "v2"}).to be_a(FrozenError)
+      expect(sec_outcome {config.extensions["k"] << "x"}).to be_a(FrozenError)
+    end
+  end
 end

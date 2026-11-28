@@ -98,13 +98,14 @@ module Async
 
           def validate_extensions(extensions)
             raise ConfigError, "sasl: extensions must be a Hash" unless extensions.is_a?(Hash)
+            # the configuration keeps its own frozen copies: neither the caller's strings nor the reader can change it
             extensions.to_h do |key, value|
               key = key.to_s
               unless key.match?(/\A[A-Za-z]+\z/) && !%w[auth].include?(key) && value.to_s.match?(/\A[\x21-\x7E \t\r\n]*\z/)
                 raise ConfigError, "sasl: invalid OAUTHBEARER extension #{key.inspect}"
               end
-              [key, value.to_s]
-            end
+              [key.dup.freeze, value.to_s.dup.freeze]
+            end.freeze
           end
 
           def validate
@@ -125,10 +126,6 @@ module Async
             unless @scram_min_iterations.is_a?(Integer) && @scram_min_iterations.positive?
               raise ConfigError, "sasl: scram_min_iterations must be a positive Integer"
             end
-          end
-        end
-      end
-    end
             if !scram? && @scram_max_iterations != DEFAULT_SCRAM_MAX_ITERATIONS
               raise ConfigError, "sasl: scram_max_iterations only applies to the SCRAM mechanisms"
             end
@@ -140,5 +137,9 @@ module Async
               raise ConfigError, "sasl: scram_min_iterations (#{@scram_min_iterations}) must not exceed " \
                 "scram_max_iterations (#{@scram_max_iterations})"
             end
+          end
+        end
+      end
+    end
   end
 end
