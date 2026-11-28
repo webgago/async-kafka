@@ -484,6 +484,13 @@ module Async
       ensure
         @senders.each_value(&:stop)
         @accumulator.fail_all(@fatal || ProducerClosedError.new("the producer was stopped before the record was delivered"))
+        # Stopped from outside (the reactor ended) rather than by #close or a fatal error: nothing will ever send
+        # again, so refuse new records and release later closers instead of handing out handles that never settle.
+        unless @closed || @fatal
+          @closing = @closed = @close_done = true
+          @accumulator.wake_waiters
+          @close_signal.signal
+        end
       end
 
       def schedule

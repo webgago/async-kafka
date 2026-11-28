@@ -772,3 +772,30 @@ describe "Async::Kafka::Producer refresh requests" do
     end
   end
 end
+
+describe "Async::Kafka::Producer after its reactor stopped" do
+  it "refuses new records and lets close return instead of accepting handles that never settle" do
+    producer = nil
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      producer = PK::Producer.new(bootstrap_servers: broker.address, **pt_options)
+      producer.produce("t", "first").wait(timeout: 3)
+    end
+    Sync do |task|
+      expect(producer.closed?).to be == true
+      expect {producer.produce("t", "second")}.to raise_exception(PK::ProducerClosedError)
+      task.with_timeout(2) {producer.close} # must not wait for a shutdown nobody will run
+    end
+  end
+
+  it "fails the records that were still buffered when the reactor stopped" do
+    producer = nil
+    handle = nil
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      producer = PK::Producer.new(bootstrap_servers: broker.address, **pt_options(linger: 3600, delivery_timeout: 7200))
+      handle = producer.produce("t", "pending")
+    end
+    Sync do
+      expect(pt_outcome {handle.wait(timeout: 1)}).to be_a(PK::ProducerClosedError)
+    end
+  end
+end
