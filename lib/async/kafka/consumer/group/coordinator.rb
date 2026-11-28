@@ -1,0 +1,241 @@
+# frozen_string_literal: true
+
+require "async"
+require "async/condition"
+
+require_relative "../../errors"
+require_relative "../../retry"
+require_relative "../../deadline"
+
+module Async
+  module Kafka
+    class Consumer
+      module Group
+        # Protocol error codes the group code reacts to.
+        module Codes
+          REQUEST_TIMED_OUT = 7
+          COORDINATOR_LOAD_IN_PROGRESS = 14
+          COORDINATOR_NOT_AVAILABLE = 15
+          NOT_COORDINATOR = 16
+          ILLEGAL_GENERATION = 22
+          INCONSISTENT_GROUP_PROTOCOL = 23
+          INVALID_TOPIC_EXCEPTION = 17
+          TOPIC_AUTHORIZATION_FAILED = 29
+          UNKNOWN_MEMBER_ID = 25
+          REBALANCE_IN_PROGRESS = 27
+          UNSTABLE_OFFSET_COMMIT = 88
+          FENCED_INSTANCE_ID = 82
+          MEMBER_ID_REQUIRED = 79
+
+          def self.fence_message(group_id, instance_id)
+            "group #{group_id.inspect}: the group instance id #{instance_id.inspect} is used by another consumer, " \
+              "so this one was fenced and cannot continue"
+          end
+
+          # The coordinator moved or is not ready: look it up again, then retry.
+          COORDINATOR_TROUBLE = [COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR, COORDINATOR_LOAD_IN_PROGRESS].freeze
+          # The member's place in the group is gone (or the group is moving on without it).
+          MEMBERSHIP = [ILLEGAL_GENERATION, UNKNOWN_MEMBER_ID, REBALANCE_IN_PROGRESS, FENCED_INSTANCE_ID].freeze
+        end
+
+        # Finds and remembers the group coordinator (FindCoordinator) and talks to it over the `:group` connection
+        # of its node. Lookups are single-flight: while one runs, every other caller waits for its result. A lookup
+        # retries retriable failures with jittered backoff and never spins; anything else (authorization, ...)
+        # is raised.
+        class Coordinator
+          FIND = Protocol::Messages::FindCoordinatorRequest
+          GROUP_KEY = 0
+
+          # One lookup in progress; waiters block in #wait.
+          class Flight
+            class Expired < StandardError; end
+
+            def initialize
+              @condition = Async::Condition.new
+              @done = false
+            end
+
+            def wait
+              @condition.wait until @done
+              raise @error if @error
+              @value
+            end
+
+            def finish(value: nil, error: nil)
+              return if @done
+              @value = value
+              @error = error
+              @done = true
+              @condition.signal
+            end
+          end
+          private_constant :Flight
+
+          attr_reader :group_id, :node_id
+
+          def initialize(cluster:, group_id:, settings:)
+            @cluster = cluster
+            @group_id = group_id
+            @settings = settings
+            @node_id = nil
+            @connection = nil
+            @flight = nil
+            @lookups = 0
+          end
+
+          # How many FindCoordinator lookups completed (for tests and diagnostics).
+          attr_reader :lookups
+
+          def known? = !@node_id.nil?
+
+          # The coordinator's node id, looking it up if needed. `attempts` (nil: until it works) and `deadline`
+          # (seconds) bound the lookup.
+          def ensure!(attempts: nil, deadline: nil)
+            return @node_id if @node_id
+            return wait_for(@flight, deadline) if @flight
+            lookup(attempts, deadline)
+          end
+
+          # Forget the coordinator (if it is still `node_id`) so the next call looks it up again.
+          def invalidate!(node_id = @node_id)
+            @node_id = nil if node_id && node_id == @node_id
+          end
+
+          # Closes this coordinator's connection, failing whatever is in flight on it (a JoinGroup that nobody
+          # waits for any more would otherwise hold up the requests behind it). The connection belongs to this
+          # coordinator alone, so other consumers of the same cluster are not affected; the next request dials again.
+          def drop_connection!
+            @connection = nil
+            @cluster.close_owner_connections(self)
+          end
+
+          # The version the coordinator's broker speaks for `request_class`. The checkout (dial, ApiVersions) is
+          # bounded by `budget` seconds when given.
+          def version_for(request_class, budget: nil)
+            Deadline.within(budget, "negotiating the version with the coordinator of group #{@group_id.inspect} " \
+              "exceeded #{budget}s") {connection.version_for(request_class)}
+          end
+
+          # Sends `message` to the coordinator (which must be known). Transport failures forget the coordinator.
+          # `budget` caps the whole call: the connection checkout (dial, handshake) and the request, transport
+          # overhead included (see Connection#request).
+          def request(message, timeout: nil, version: nil, budget: nil)
+            node = @node_id or raise Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE,
+              "the coordinator of group #{@group_id.inspect} is not known (it moved while the request was prepared)")
+            limit = budget && Deadline::CLOCK.call + budget
+            conn = Deadline.within(budget, "connecting to the coordinator of group #{@group_id.inspect} exceeded #{budget}s") do
+              connection(node)
+            end
+            conn.request(message, version: version, timeout: timeout, budget: limit && limit - Deadline::CLOCK.call)
+          rescue ConnectionError, NoBrokerAvailableError
+            invalidate!(node)
+            raise
+          end
+
+          # The broker answered with `code` that means "ask someone else": forget the coordinator.
+          def error_seen(code)
+            invalidate! if [Codes::NOT_COORDINATOR, Codes::COORDINATOR_NOT_AVAILABLE].include?(code)
+          end
+
+          private
+
+          # Joins a lookup another fiber started (which may retry for much longer than `deadline` allows).
+          def wait_for(flight, deadline)
+            return flight.wait if deadline.nil?
+            expired = Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE,
+              "still looking up the coordinator of group #{@group_id.inspect} after #{deadline}s")
+            raise expired if deadline <= 0
+            Async::Task.current.with_timeout(deadline, Flight::Expired) {flight.wait}
+          rescue Flight::Expired
+            raise expired
+          end
+
+          def connection(node = @node_id)
+            @connection = begin
+              @cluster.connection(node, purpose: :group, owner: self)
+            rescue KafkaError => e
+              raise unless e.code == 8 # the node is not in the metadata we have: refresh once
+              @cluster.refresh_metadata!(force: true)
+              @cluster.connection(node, purpose: :group, owner: self)
+            end
+          end
+
+          def lookup(attempts, deadline)
+            flight = @flight = Flight.new
+            done = false
+            limit = deadline && Deadline::CLOCK.call + deadline
+            begin
+              node = Retry.run(retries: attempts ? attempts - 1 : Float::INFINITY, deadline: deadline,
+                initial_backoff: @settings.retry_backoff, max_backoff: @settings.retry_backoff_max, jitter: 0.2,
+                idempotent: true, clock: @settings.clock, random: @settings.random,
+                on_retry: ->(error, attempt, delay) {lookup_retry(error, attempt, delay, limit)}) {find_once(limit)}
+              @node_id = node
+              @lookups += 1
+              done = true
+              flight.finish(value: node)
+              node
+            rescue StandardError => e
+              done = true
+              flight.finish(error: e)
+              raise
+            ensure
+              flight.finish(error: Error.new("looking up the coordinator of group #{@group_id.inspect} was interrupted")) unless done
+              @flight = nil
+            end
+          end
+
+          # The refresh between two attempts counts against the lookup's deadline (`limit`) like the attempts do.
+          def lookup_retry(error, _attempt, _delay, limit = nil)
+            Console.debug(self, "coordinator lookup for group #{@group_id.inspect} failed: #{error.class}: #{error.message}")
+            return unless error.is_a?(NoBrokerAvailableError)
+            begin
+              Deadline.within(left(limit), "refreshing the metadata for the coordinator lookup of group #{@group_id.inspect}") do
+                @cluster.refresh_metadata!(force: true)
+              end
+            rescue ConnectionError, NoBrokerAvailableError
+              nil # includes Deadline::Exceeded: Retry.run sees the spent deadline and stops
+            end
+          end
+
+          # `limit` (a Deadline::CLOCK reading, or nil) is the end of the caller's deadline: the checkout and the
+          # request of every broker tried stay inside it.
+          def find_once(limit = nil)
+            brokers = Deadline.within(left(limit), "looking up the coordinator of group #{@group_id.inspect}: metadata") do
+              @cluster.brokers
+            end
+            failures = []
+            brokers.each do |broker|
+              conn = Deadline.within(left(limit), "connecting to #{broker.address} for the coordinator lookup") do
+                # Owned, like every other connection of this coordinator: abandoning the lookup (the consumer
+                # closes) closes this socket only, never a connection other users of the cluster share.
+                @cluster.connection(broker.node_id, purpose: :group, owner: self)
+              end
+              version = conn.version_for(FIND)
+              # v4+ carries the keys in coordinator_keys, older versions in key (the codec refuses the other one).
+              request = if version >= 4
+                FIND.new(key_type: GROUP_KEY, coordinator_keys: [@group_id])
+              else
+                FIND.new(key: @group_id, key_type: GROUP_KEY)
+              end
+              response = conn.request(request, version: version, budget: left(limit))
+              return coordinator_from(response, version)
+            rescue ConnectionError => e
+              failures << [broker.address, e]
+            end
+            raise NoBrokerAvailableError.new(failures)
+          end
+
+          def left(limit) = limit && limit - Deadline::CLOCK.call
+
+          def coordinator_from(response, version)
+            entry = version >= 4 ? response.coordinators.find {|c| c.key == @group_id} : response
+            raise Errors.exception_for(15, "FindCoordinator for group #{@group_id.inspect}: no answer for the group") unless entry
+            code = entry.error_code
+            Errors.raise_for(code, "FindCoordinator for group #{@group_id.inspect}")
+            entry.node_id
+          end
+        end
+      end
+    end
+  end
+end

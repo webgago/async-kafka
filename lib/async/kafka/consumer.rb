@@ -3,15 +3,18 @@
 require "async"
 
 require_relative "errors"
+require_relative "owner_watch"
 require_relative "cluster"
 require_relative "record_batch"
 require_relative "consumer/record"
 require_relative "consumer/fetcher"
+require_relative "consumer/assignors"
+require_relative "consumer/group"
 
 module Async
   module Kafka
-    # A fiber-based Kafka consumer with manual partition assignment. It must be created and used inside an Async
-    # reactor (`Sync { ... }`).
+    # A fiber-based Kafka consumer: manual partition assignment (`assign`) or consumer groups (`subscribe`). It must
+    # be created and used inside an Async reactor (`Sync { ... }`).
     #
     #   Sync do
     #     consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", auto_offset_reset: :earliest)
@@ -37,6 +40,26 @@ module Async
     # Fetcher). Leader changes are handled by refreshing the metadata (once for many partitions) and rerouting.
     # `close` is idempotent, wakes blocked `poll` callers with ConsumerClosedError and may be called from any
     # fiber, including from inside `each_record`.
+    #
+    # Consumer groups (`group_id:` + `subscribe`): the classic protocol with eager rebalancing, range and roundrobin
+    # assignors, static membership, offset commit/fetch (see Consumer::Group). Membership runs in fibers of its own
+    # (a member fiber and a heartbeat fiber), never in `poll`:
+    #
+    #   consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", group_id: "billing")
+    #   consumer.subscribe(["orders"], on_revoked: ->(partitions) {flush(partitions)})
+    #   consumer.each_record {|record| handle(record)}
+    #
+    # The heartbeat keeps the session alive while a handler runs, however long it takes, as long as the process is
+    # healthy. That differs from the Java client, where the application thread must call `poll` within
+    # max.poll.interval.ms or the member is dropped: here a member only leaves on its own when `poll` was not
+    # called at all for `max_poll_interval` seconds (and rejoins with the next `poll`).
+    #
+    # Commits store "the next offset to read". Automatic commits (enable_auto_commit) store the positions the
+    # application has been handed (polled records or a seek), every auto_commit_interval, before every rebalance and
+    # on close: a record returned by `poll` counts as consumed even while it is still being processed. Use
+    # `commit(offsets)` to commit what is really done. A commit made after the member lost its partitions raises
+    # CommitFailedError; records returned by earlier polls and not yet committed are then processed again by the new
+    # owner.
     class Consumer
       MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
       ISOLATION_LEVELS = %i[read_uncommitted read_committed].freeze
@@ -46,9 +69,10 @@ module Async
       TOPIC_NAME = /\A[a-zA-Z0-9._-]{1,249}\z/
 
       OffsetAndTimestamp = Offsets::OffsetAndTimestamp
+      DEFAULT_ASSIGNORS = %i[range roundrobin].freeze
 
       # @api private -- for the group coordinator of milestone 6b (assign/revoke hooks, committable offsets).
-      attr_reader :fetcher, :cluster
+      attr_reader :fetcher, :cluster, :coordinator, :committer, :member
 
       def self.open(**options)
         consumer = new(**options)
@@ -83,11 +107,36 @@ module Async
       # retry_backoff, retry_backoff_max::  jittered exponential backoff of failed fetches and lookups
       # metadata_wait::             seconds a partition may stay without a leader (or its topic be unknown) before
       #                             poll raises UnknownTopicOrPartition / LeaderNotAvailable for it
+      #
+      # Groups:
+      # group_id::                  enables `subscribe`, and `commit` / `committed` (also with `assign`)
+      # group_instance_id::         static membership: restarting with the same id within session_timeout keeps the
+      #                             partitions without a rebalance (and the member does not send LeaveGroup on close
+      #                             unless leave_on_close is true)
+      # session_timeout::           seconds without a heartbeat after which the broker drops the member
+      # heartbeat_interval::        seconds between heartbeats (must be below session_timeout)
+      # rebalance_timeout::         most seconds the member may take, after a rebalance started, to finish its
+      #                             on_revoked callback and rejoin (like Java's max.poll.interval.ms for that purpose);
+      #                             also bounds every callback
+      # max_poll_interval::         seconds without any `poll` call after which the member leaves the group on its own
+      #                             (default: rebalance_timeout; nil turns it off)
+      # partition_assignors::       :range, :roundrobin or objects with #name and #assign, in order of preference
+      #                             (see Consumer::Assignors)
+      # enable_auto_commit, auto_commit_interval::  see above
+      # leave_on_close::            send LeaveGroup on close (default: true, false for static members)
+      # close_timeout::             seconds `close` may spend on callbacks, the final commit and LeaveGroup
+      # owner_check_interval::      seconds between checks that the task that created the consumer is still alive; when
+      #                             it was stopped (or ended) without `close` the consumer stops all its fibers and
+      #                             connections by itself (a group member without LeaveGroup)
       def initialize(bootstrap_servers: nil, cluster: nil, client_id: "async-kafka-consumer",
         isolation_level: :read_uncommitted, auto_offset_reset: :latest, fetch_min_bytes: 1, fetch_max_wait: 0.5,
         fetch_max_bytes: 50 * MIB, max_partition_fetch_bytes: MIB, max_buffered_bytes: 64 * MIB,
         max_buffered_records: 50_000, request_timeout: 30, api_timeout: 30, retry_backoff: 0.1,
-        retry_backoff_max: 1.0, metadata_wait: 60, clock: MONOTONIC_CLOCK, random: Random, **cluster_options)
+        retry_backoff_max: 1.0, metadata_wait: 60, clock: MONOTONIC_CLOCK, random: Random, group_id: nil,
+        group_instance_id: nil, session_timeout: 45, heartbeat_interval: 3, rebalance_timeout: 300,
+        max_poll_interval: :default, partition_assignors: DEFAULT_ASSIGNORS, enable_auto_commit: true,
+        auto_commit_interval: 5, leave_on_close: nil, close_timeout: 10, owner_check_interval: 1.0,
+        **cluster_options)
         unless Async::Task.current?
           raise ReactorRequiredError, "Async::Kafka::Consumer must be created inside an Async reactor (Sync { ... })"
         end
@@ -117,6 +166,7 @@ module Async
         positive!(:retry_backoff, retry_backoff)
         positive!(:retry_backoff_max, retry_backoff_max)
         positive!(:metadata_wait, metadata_wait, allow_zero: true)
+        positive!(:owner_check_interval, owner_check_interval)
         if fetch_max_wait >= request_timeout
           raise ConfigError, "fetch_max_wait (#{fetch_max_wait}) must be shorter than request_timeout (#{request_timeout})"
         end
@@ -128,28 +178,153 @@ module Async
           request_timeout: request_timeout, retry_backoff: retry_backoff, retry_backoff_max: retry_backoff_max,
           metadata_wait: metadata_wait, api_timeout: api_timeout, clock: clock, random: random)
 
+        group = build_group_settings(group_id: group_id, group_instance_id: group_instance_id,
+          session_timeout: session_timeout, heartbeat_interval: heartbeat_interval,
+          rebalance_timeout: rebalance_timeout, max_poll_interval: max_poll_interval,
+          partition_assignors: partition_assignors, enable_auto_commit: enable_auto_commit,
+          auto_commit_interval: auto_commit_interval, leave_on_close: leave_on_close, close_timeout: close_timeout,
+          metadata_check_interval: cluster ? cluster.metadata_max_age : cluster_options.fetch(:metadata_max_age, 300))
+
         @owns_cluster = cluster.nil?
         @cluster = cluster || Cluster.new(bootstrap_servers: bootstrap_servers, client_id: client_id, **cluster_options)
         @closed = false
-        @fetcher = Fetcher.new(cluster: @cluster, settings: settings, parent: Async::Task.current)
+        @closing = false # close is running its revoke callback and final commit: only `commit` still works
+        @async_commits = {} # running task => CommitHandle of the commits made with sync: false
+        @parent = Async::Task.current
+        @mode = nil
+        @group = group
+        @settings = settings
+        @fetcher = Fetcher.new(cluster: @cluster, settings: settings, parent: @parent)
+        @watch = OwnerWatch.start(@parent, interval: owner_check_interval, annotation: "kafka consumer owner") do
+          @member ? @member.orphaned! : abandon
+        end
+        if group
+          @coordinator = Group::Coordinator.new(cluster: @cluster, group_id: group.group_id, settings: settings)
+          @committer = Group::Committer.new(coordinator: @coordinator, settings: settings,
+            identity: -> {@member ? @member.commit_identity : Group::ANONYMOUS},
+            on_membership_error: ->(code, identity) {@member&.membership_error(code, identity)},
+            closed: -> {@closed})
+        end
       end
 
-      def closed? = @closed
+      # True from the moment `close` starts.
+      def closed? = @closed || @closing
 
       # Replaces the assignment with `partitions` ([["topic", 0], ...]). Partitions that stay keep their position
       # and buffered records; new ones start at their entry in `offsets:` ({["topic", 0] => 42}) or where
       # auto_offset_reset says (resolved lazily); removed ones are dropped. Callable at any time, from any fiber.
+      # Not allowed on a consumer that subscribed (StateError): the group decides the assignment then.
       def assign(partitions, offsets: nil)
         check_open!
+        if @mode == :subscribed
+          raise StateError, "assign cannot be used on a consumer that subscribed to topics (group #{@group.group_id.inspect}): " \
+            "the group assigns the partitions; use a separate consumer for manual assignment"
+        end
         tps = normalize_all(partitions)
         offsets = (offsets || {}).to_h do |tp, offset|
           tp = normalize_tp(tp)
           raise ArgumentError, "offset for #{tp.join("-")} is not in the assignment" unless tps.include?(tp)
           [tp, validate_offset(offset)]
         end
+        @mode = :manual
+        group_member.manual! if @group && !@member&.mode.equal?(:manual)
         @fetcher.assign(tps, offsets)
         self
       end
+
+      # Joins the consumer group (`group_id:` is required) for `topics`, an Array of names; the broker-chosen
+      # leader assigns the partitions. Can be called again to change the topics (a rebalance follows).
+      # Callbacks run in the group's member fiber, one at a time, each bounded by rebalance_timeout; an exception
+      # is logged and does not stop the member:
+      #   on_revoked(partitions)   before the partitions are given up for a rebalance (and on close); the delivered
+      #                            positions are committed right after it
+      #   on_assigned(partitions)  after the new assignment (positions known), before fetching starts
+      #   on_lost(partitions)      the membership was lost (session expired, unknown member): nothing is committed
+      # `poll` returns [] whenever the assignment changes, so loops notice. Not allowed after `assign` (StateError).
+      def subscribe(topics, on_assigned: nil, on_revoked: nil, on_lost: nil)
+        check_open!
+        raise ConfigError, "subscribe needs a group_id (Consumer.new(group_id: ...))" unless @group
+        if @mode == :manual
+          raise StateError, "subscribe cannot be used on a consumer with manually assigned partitions (assign was called)"
+        end
+        topics = Array(topics)
+        raise ArgumentError, "subscribe needs at least one topic" if topics.empty?
+        topics = topics.map do |topic|
+          unless topic.is_a?(String) && TOPIC_NAME.match?(topic)
+            raise ArgumentError, "invalid topic name #{topic.inspect}"
+          end
+          topic.dup.freeze
+        end.uniq.freeze
+        callbacks = {on_assigned: on_assigned, on_revoked: on_revoked, on_lost: on_lost}.compact
+        callbacks.each do |name, callback|
+          raise ArgumentError, "#{name} must respond to #call" unless callback.respond_to?(:call)
+        end
+        @mode = :subscribed
+        group_member.subscribe(topics, callbacks)
+        self
+      end
+
+      # Gives the assignment up and goes back to having none: a group member runs on_revoked, commits (with
+      # enable_auto_commit) and sends LeaveGroup (by the rules of `close`: not for a static member unless
+      # leave_on_close is true); a consumer with manual assignment just drops its partitions. Buffered records are
+      # discarded, so `poll` returns [] until the next `subscribe` or `assign`. Idempotent. Not callable from a
+      # rebalance callback (StateError).
+      def unsubscribe
+        check_open!
+        @member&.unsubscribe
+        @fetcher.revoke(@fetcher.positions.assignment)
+        @mode = nil
+        self
+      end
+
+      # Stores offsets for the group: {[topic, partition] => next offset to read}. Without `offsets` it stores the
+      # positions the application has been handed (what auto-commit stores). Offsets equal to what this consumer
+      # already committed are skipped. With `sync: true` (default) it waits for the broker and returns the stored
+      # offsets; retriable coordinator errors are retried for up to api_timeout seconds; CommitFailedError says the
+      # member is no longer in the generation (or not in the group right now). With `sync: false` it returns a
+      # CommitHandle at once and never raises; use `handle.wait`. Works with `subscribe` and with `assign` (then
+      # without a membership, like Java).
+      def commit(offsets = nil, sync: true)
+        check_open!(closing_ok: true)
+        require_group!("commit")
+        offsets = offsets.nil? ? @fetcher.committable_positions : normalize_offsets(offsets)
+        return @committer.commit(offsets) if sync
+        handle = Group::CommitHandle.new
+        task = @parent.async(transient: true, annotation: "kafka async commit") do
+          handle.finish(offsets: @committer.commit(offsets))
+        rescue StandardError => e
+          Console.debug(self, "asynchronous commit failed: #{e.class}: #{e.message}")
+          handle.finish(error: e)
+        ensure
+          @async_commits.delete(Async::Task.current)
+        end
+        @async_commits[task] = handle unless handle.done?
+        handle
+      end
+
+      # {[topic, partition] => committed offset, or nil when the group has none}, read from the coordinator.
+      def committed(partitions)
+        check_open!
+        require_group!("committed")
+        @committer.fetch(normalize_all(partitions))
+      end
+
+      # The group generation the member belongs to (-1 when it is not in one).
+      def generation = @member ? @member.generation : -1
+
+      # The member id the coordinator gave this consumer (nil when it has none).
+      def member_id
+        id = @member&.member_id
+        id.nil? || id.empty? ? nil : id
+      end
+
+      # :unjoined, :joining, :syncing, :stable, :rebalancing, :failed or :closed; nil without a group_id.
+      def group_state
+        return nil unless @group
+        @member ? @member.state : :unjoined
+      end
+
+      def group_leader? = @member ? @member.leader? : false
 
       # The assigned [topic, partition] pairs, in assignment order.
       def assignment = @fetcher.positions.assignment
@@ -202,17 +377,18 @@ module Async
         raise ArgumentError, "max_records must be a positive Integer (got #{max_records.inspect})" unless
           max_records.is_a?(Integer) && max_records.positive?
         check_open!
+        @member&.polled!
         @fetcher.poll(timeout, max_records)
       end
 
       # Yields each non-empty poll result (an Array of records) until the consumer is closed.
       def each_batch(timeout: 1.0, max_records: 500)
         return enum_for(:each_batch, timeout: timeout, max_records: max_records) unless block_given?
-        until @closed
+        until closed?
           records = begin
             poll(timeout: timeout, max_records: max_records)
           rescue ConsumerClosedError
-            break if @closed
+            break if closed?
             raise
           end
           yield records unless records.empty?
@@ -224,7 +400,7 @@ module Async
         return enum_for(:each_record, **options) unless block_given?
         each_batch(**options) do |records|
           records.each do |record|
-            break if @closed
+            break if closed?
             yield record
           end
         end
@@ -251,20 +427,138 @@ module Async
         end
       end
 
-      # Idempotent; callable from any fiber (also from inside each_record). Stops every consumer fiber, wakes
-      # `poll` callers with ConsumerClosedError and closes the connections it opened.
-      def close
-        return self if @closed
-        @closed = true
-        @fetcher.close
-        @cluster.close if @owns_cluster
+      # Idempotent; callable from any fiber (also from inside each_record or a rebalance callback). A group member
+      # runs on_revoked, commits (`commit: true`; nil, the default, commits when enable_auto_commit is on) and
+      # leaves the group (see leave_on_close), all within close_timeout; then every consumer fiber stops, `poll`
+      # callers wake with ConsumerClosedError and the connections it opened are closed. Raises the
+      # ConsumerFatalError of a group failure (a fenced instance id, ...) that `poll` never reported. `closed?` is
+      # true as soon as close starts; only `commit` (from on_revoked) still works until the revoke step is over.
+      def close(commit: nil)
+        return self if closed?
+        @closing = true
+        @watch&.stop
+        begin
+          # Like Java, give the commits that are still running a chance to finish (they carry what the application
+          # asked for, and must not land after the final commit); whatever is left is cancelled.
+          # One absolute deadline for both steps: close_timeout is the bound of the whole close, like Java's close(Timer).
+          deadline = MONOTONIC_CLOCK.call + @group.close_timeout if @group
+          settle_async_commits(wait: true, deadline: deadline)
+          @member&.close(commit: commit, deadline: deadline)
+        ensure
+          @closed = true
+          @closing = false
+          # A close that was cut short (its task was cancelled while it settled the commits) must still stop
+          # the membership; after a graceful member close this does nothing.
+          @member&.abandon!
+          settle_async_commits(wait: false)
+          @fetcher.close
+          @coordinator&.drop_connection!
+          @cluster.close if @owns_cluster
+        end
+        failure = @fetcher.fatal
+        raise failure if failure && !@fetcher.fatal_surfaced?
         self
       end
 
       private
 
-      def check_open!
-        raise ConsumerClosedError, "the consumer is closed" if @closed
+      # The task that owns the consumer ended without close (see Group::Member#orphaned!): no group traffic any more.
+      def abandon
+        return if closed?
+        @closed = true
+        @watch&.stop unless @watch&.equal?(Async::Task.current?)
+        settle_async_commits(wait: false)
+        @fetcher.close
+        @coordinator&.drop_connection!
+        @cluster.close if @owns_cluster
+      end
+
+      # Waits (until `deadline`, a MONOTONIC_CLOCK reading; default close_timeout from now, when `wait`) for the
+      # asynchronous commits that are still running, then stops the rest and finishes their handles with
+      # ConsumerClosedError, so nothing of a closed consumer keeps retrying or writes offsets later.
+      def settle_async_commits(wait:, deadline: nil)
+        return if @async_commits.empty?
+        pending = @async_commits.dup
+        if wait
+          deadline ||= MONOTONIC_CLOCK.call + @group.close_timeout
+          pending.each_value do |handle|
+            left = deadline - MONOTONIC_CLOCK.call
+            break if left <= 0
+            begin
+              handle.wait(left)
+            rescue StandardError
+              nil # the failure is in the handle for whoever holds it
+            end
+          end
+        end
+        pending.each do |task, handle|
+          next if handle.done?
+          task.stop
+          handle.finish(error: ConsumerClosedError.new("the consumer was closed before the commit finished"))
+        end
+        @async_commits.clear
+      end
+
+      def require_group!(what)
+        raise ConfigError, "#{what} needs a group_id (Consumer.new(group_id: ...))" unless @group
+      end
+
+      def group_member
+        @member ||= Group::Member.new(fetcher: @fetcher, cluster: @cluster, coordinator: @coordinator,
+          committer: @committer, settings: @settings, group: @group, parent: @parent, on_abandon: method(:abandon))
+      end
+
+      def normalize_offsets(offsets)
+        raise ArgumentError, "offsets must be a Hash of [topic, partition] => offset" unless offsets.is_a?(Hash)
+        offsets.to_h do |tp, offset|
+          [normalize_tp(tp), validate_offset(offset)]
+        end
+      end
+
+      def build_group_settings(group_id:, group_instance_id:, session_timeout:, heartbeat_interval:,
+        rebalance_timeout:, max_poll_interval:, partition_assignors:, enable_auto_commit:, auto_commit_interval:,
+        leave_on_close:, close_timeout:, metadata_check_interval:)
+        if group_id.nil?
+          raise ConfigError, "group_instance_id needs a group_id" unless group_instance_id.nil?
+          return nil
+        end
+        unless group_id.is_a?(String) && !group_id.empty?
+          raise ConfigError, "group_id must be a non-empty String (got #{group_id.inspect})"
+        end
+        unless group_instance_id.nil? || (group_instance_id.is_a?(String) && !group_instance_id.empty?)
+          raise ConfigError, "group_instance_id must be a non-empty String or nil (got #{group_instance_id.inspect})"
+        end
+        positive!(:session_timeout, session_timeout)
+        positive!(:heartbeat_interval, heartbeat_interval)
+        positive!(:rebalance_timeout, rebalance_timeout)
+        positive!(:auto_commit_interval, auto_commit_interval)
+        positive!(:close_timeout, close_timeout)
+        if heartbeat_interval >= session_timeout
+          raise ConfigError, "heartbeat_interval (#{heartbeat_interval}) must be shorter than session_timeout (#{session_timeout})"
+        end
+        max_poll_interval = rebalance_timeout if max_poll_interval == :default
+        max_poll_interval = nil if max_poll_interval == false
+        positive!(:max_poll_interval, max_poll_interval) unless max_poll_interval.nil?
+        unless [true, false].include?(enable_auto_commit)
+          raise ConfigError, "enable_auto_commit must be true or false (got #{enable_auto_commit.inspect})"
+        end
+        specs = Array(partition_assignors)
+        raise ConfigError, "partition_assignors must not be empty" if specs.empty?
+        assignors = specs.map {|spec| Assignors.resolve(spec)}
+        names = assignors.map(&:name)
+        raise ConfigError, "partition_assignors has duplicate names #{names.inspect}" if names.uniq.size != names.size
+        leave_on_close = group_instance_id.nil? if leave_on_close.nil?
+        Group::Settings.new(group_id: group_id.dup.freeze, group_instance_id: group_instance_id&.dup&.freeze,
+          session_timeout: session_timeout, heartbeat_interval: heartbeat_interval,
+          rebalance_timeout: rebalance_timeout, max_poll_interval: max_poll_interval, assignors: assignors.freeze,
+          enable_auto_commit: enable_auto_commit, auto_commit_interval: auto_commit_interval,
+          leave_on_close: leave_on_close, close_timeout: close_timeout,
+          metadata_check_interval: [metadata_check_interval, 0.01].max)
+      end
+
+      # `closing_ok`: `commit` is still allowed while `close` runs on_revoked and the final commit.
+      def check_open!(closing_ok: false)
+        raise ConsumerClosedError, "the consumer is closed" if @closed || (@closing && !closing_ok)
         @fetcher.check_open!
       end
 

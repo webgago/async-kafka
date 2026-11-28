@@ -134,6 +134,26 @@ module Async
     # The consumer hit an internal failure it cannot recover from; `cause` holds the original error.
     class ConsumerFatalError < Error; end
 
+    # An operation that is not allowed in the consumer's current mode: `assign` on a subscribed consumer, `subscribe`
+    # on one with manual assignment, ...
+    class StateError < Error; end
+
+    # An offset commit was refused because the member is no longer part of the group generation it joined (the
+    # group rebalanced, the session expired, or the static instance id was taken over), or it is not a member
+    # right now. The records returned by earlier polls may be (or will be) processed again by the member that gets
+    # their partitions. `code` is the broker's error code when there was one.
+    class CommitFailedError < Error
+      attr_reader :group_id, :member_id, :generation, :code
+
+      def initialize(message, group_id: nil, member_id: nil, generation: nil, code: nil)
+        @group_id = group_id
+        @member_id = member_id
+        @generation = generation
+        @code = code
+        super(message)
+      end
+    end
+
     # A partition has no position (nothing was assigned with an offset or sought to) and
     # auto_offset_reset is :none.
     class NoOffsetError < Error

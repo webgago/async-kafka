@@ -93,7 +93,7 @@ module Async
           SUPPORTED_TOP = %w[apiKey type name validVersions flexibleVersions fields commonStructs listeners
             latestVersionUnstable deprecatedVersions].freeze
           SUPPORTED_FIELD = %w[name type versions nullableVersions default flexibleVersions tag taggedVersions
-            ignorable mapKey entityType about fields].freeze
+            ignorable mapKey entityType about fields zeroCopy].freeze
 
           def self.parse(text, source: "<schema>")
             new(JSON.parse(Codegen.strip_comments(text)), source).message
@@ -108,7 +108,8 @@ module Async
             unsupported = json.keys - SUPPORTED_TOP
             fail!("unsupported top-level keys #{unsupported.inspect}") unless unsupported.empty?
             kind = json.fetch("type")
-            fail!("unsupported type #{kind.inspect}") unless %w[request response].include?(kind)
+            fail!("unsupported type #{kind.inspect}") unless %w[request response data].include?(kind)
+            fail!("#{kind} messages need an apiKey") if kind != "data" && !json.key?("apiKey")
             if json.key?("headerVersions")
               fail!("headerVersions is not supported (absent from Kafka 4.0.0 definitions)")
             end
@@ -119,7 +120,7 @@ module Async
             fields = json.fetch("fields").map {|f| build_field(f)}
             check_unique!(fields.map(&:ruby_name), json.fetch("name"))
             @message = MessageDef.new(
-              api_key: json.fetch("apiKey"), kind: kind.to_sym, name: json.fetch("name"), valid_versions: valid,
+              api_key: json["apiKey"], kind: kind.to_sym, name: json.fetch("name"), valid_versions: valid,
               flexible_versions: Codegen.parse_versions(json["flexibleVersions"]), fields: fields,
               structs: @structs.values
             )

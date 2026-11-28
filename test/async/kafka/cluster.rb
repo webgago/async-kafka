@@ -185,6 +185,39 @@ describe "Async::Kafka::Cluster" do
     end
   end
 
+  it "keeps a refresh running when its caller is cancelled, so an unrelated request on the shared connection survives" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+      cluster = cluster_for(broker)
+      cluster.refresh_metadata!(force: true)
+      node = cluster.metadata.brokers.keys.first
+      before = cluster.cached_metadata
+      calls = 0
+      answered = false
+      broker.on(3) do |request|
+        calls += 1
+        sleep(0.2) if calls == 1 # the refresh stalls; later Metadata requests are quick
+        broker.send(:default_response, request, hook: false).tap {answered = true if calls == 1}
+      end
+      refresher = task.async {cluster.refresh_metadata!(topics: ["t"], force: true)}
+      sleep 0.05
+      other = task.async do
+        cluster.request(node, AKCL::Protocol::Messages::MetadataRequest.new(topics: nil, allow_auto_topic_creation: false))
+        :ok
+      rescue => e
+        e.class
+      end
+      sleep 0.05
+      refresher.stop # a closing group member / unsubscribe cancels its task mid-refresh
+      expect(other.wait).to be == :ok
+      100.times {answered ? break : sleep(0.01)} # the refresh the caller stopped waiting for finishes on its own
+      expect(answered).to be == true
+      sleep 0.02
+      expect(cluster.cached_metadata).not.to be_equal(before)
+      expect(calls).to be == 2
+      cluster.close
+    end
+  end
+
   it "applies the min-age floor, bypassed by force" do
     FakeBroker.run(topics: {"t" => 1}) do |broker|
       clock = TestClock.new

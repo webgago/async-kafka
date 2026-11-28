@@ -275,7 +275,8 @@ if ENV["KAFKA_BOOTSTRAP"]
 
     it "beginning_offsets, end_offsets and offsets_for_times match kafka-get-offsets.sh" do
       next unless IC_CONTAINER
-      topic = ic_topic("m6a-offsets", 3)
+      # the records carry 2023 timestamps: keep the broker's retention check (time based) from deleting them
+      topic = ic_topic("m6a-offsets", 3, "retention.ms" => -1)
       Sync do
         producer = IT::Producer.new(bootstrap_servers: IT_BOOTSTRAP, linger: 0.005)
         stamps = {}

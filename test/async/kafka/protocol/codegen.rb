@@ -66,8 +66,8 @@ describe Codegen do
     it "rejects unknown types, unsupported keys and headerVersions" do
       bad_type = '{"apiKey":1,"type":"request","name":"X","validVersions":"0","fields":[{"name":"A","type":"Nope","versions":"0+"}]}'
       expect {Codegen::Schema.parse(bad_type)}.to raise_exception(Codegen::SchemaError, message: be =~ /unknown type Nope/)
-      bad_key = '{"apiKey":1,"type":"request","name":"X","validVersions":"0","fields":[{"name":"A","type":"int8","versions":"0+","zeroCopy":true}]}'
-      expect {Codegen::Schema.parse(bad_key)}.to raise_exception(Codegen::SchemaError, message: be =~ /zeroCopy/)
+      bad_key = '{"apiKey":1,"type":"request","name":"X","validVersions":"0","fields":[{"name":"A","type":"int8","versions":"0+","bogusKey":true}]}'
+      expect {Codegen::Schema.parse(bad_key)}.to raise_exception(Codegen::SchemaError, message: be =~ /bogusKey/)
       hv = '{"apiKey":1,"type":"request","name":"X","validVersions":"0","headerVersions":"1","fields":[]}'
       expect {Codegen::Schema.parse(hv)}.to raise_exception(Codegen::SchemaError, message: be =~ /headerVersions/)
     end
@@ -289,6 +289,18 @@ describe Codegen do
   describe "committed generated code" do
     cache = File.expand_path("../../../../tmp/kafka-schemas/#{ENV.fetch("KAFKA_TAG", Codegen::DEFAULT_TAG)}", __dir__)
     committed = File.expand_path("../../../../lib/async/kafka/protocol/messages", __dir__)
+
+    it "generates the API-less consumer protocol messages outside the registry" do
+      [M::ConsumerProtocolSubscription, M::ConsumerProtocolAssignment].each do |klass|
+        expect(klass::KIND).to be == :data
+        expect(klass::VALID_VERSIONS).to be == (0..3)
+        expect(klass.const_defined?(:API_KEY)).to be == false
+        expect(klass).not.to be(:respond_to?, :header_version)
+      end
+      expect(Codegen::DATA_MESSAGES).to be == %w[ConsumerProtocolSubscription ConsumerProtocolAssignment]
+      expect(Codegen.schema_files).to be(:include?, "ConsumerProtocolSubscription.json")
+      expect(M::REGISTRY.values.map {|e| e[:request]}).not.to be(:include?, M::ConsumerProtocolSubscription)
+    end
 
     it "lists exactly the APIs the registry exposes" do
       expect(M::REGISTRY.keys).to be == Codegen::APIS.values.sort
