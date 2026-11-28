@@ -692,3 +692,33 @@ describe "Async::Kafka::Producer InitProducerId failures" do
     end
   end
 end
+
+describe "Async::Kafka::Producer throttling" do
+  Throttled = Struct.new(:responses, :throttle_time_ms) unless defined?(Throttled)
+
+  def sender_of(producer) = producer.instance_variable_get(:@senders).values.first
+  def throttle!(sender, ms) = sender.send(:handle_response, [], Throttled.new([], ms))
+  def throttled_until(sender) = sender.instance_variable_get(:@throttled_until)
+
+  it "keeps the later deadline when a later response reports a shorter throttle" do
+    pt_run(topics: {"t" => 1}) do |producer, _broker|
+      producer.produce_sync("t", "warm", timeout: 3)
+      sender = sender_of(producer)
+      throttle!(sender, 2000)
+      deadline = throttled_until(sender)
+      throttle!(sender, 100) # another in-flight request's answer, handled a moment later
+      expect(throttled_until(sender)).to be >= deadline
+    end
+  end
+
+  it "still extends the pause when a later response asks for longer" do
+    pt_run(topics: {"t" => 1}) do |producer, _broker|
+      producer.produce_sync("t", "warm", timeout: 3)
+      sender = sender_of(producer)
+      throttle!(sender, 100)
+      before = throttled_until(sender)
+      throttle!(sender, 2000)
+      expect(throttled_until(sender)).to be > before
+    end
+  end
+end

@@ -191,7 +191,9 @@ module Async
             end
           end
           throttle = response.throttle_time_ms
-          @throttled_until = clock + throttle / 1000.0 if throttle.positive?
+          # Never shorten a pause another response already asked for: with several requests in flight the answers
+          # arrive in any order, and a short throttle must not undo a long one.
+          @throttled_until = [@throttled_until, clock + throttle / 1000.0].max if throttle.positive?
         end
 
         def handle_partition(batch, result)
