@@ -370,6 +370,24 @@ describe "Async::Kafka::RecordBatch" do
     end
   end
 
+  describe "records beyond the declared count" do
+    # Kafka: "Incorrect declared batch size, records still remaining in file"
+    def two_records_declared_as_one
+      bytes = RB.build([Rec.new(key: "a", value: "1", timestamp: 1), Rec.new(key: "b", value: "2", timestamp: 2)])
+      bytes[57, 4] = [1].pack("N")
+      bytes[17, 4] = [Async::Kafka::CRC32C.checksum(bytes.byteslice(21..))].pack("N") # keep the CRC valid
+      bytes
+    end
+
+    it "rejects a CRC-valid batch whose count is below the records it holds" do
+      expect {RB.decode(two_records_declared_as_one)}.to raise_exception(Proto::DecodeError, message: be =~ /still remaining/)
+    end
+
+    it "does not let decode_all skip the extra record" do
+      expect {RB.decode_all(two_records_declared_as_one)}.to raise_exception(Proto::DecodeError, message: be =~ /still remaining/)
+    end
+  end
+
   describe "decode_all" do
     it "returns an empty list for an empty buffer" do
       expect(RB.decode_all("".b)).to be == {batches: [], partial: false}
