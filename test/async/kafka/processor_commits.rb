@@ -98,9 +98,11 @@ describe "Async::Kafka::Processor: commits" do
         expect(commits.size).to be < 40
         expect(commits).to be == commits.sort
         expect(commits.uniq).to be == commits
-        expect(processor.stats.commits).to be == commits.size
         processor.stop
         task.wait
+        # The broker logs a request when it receives it, the processor counts it when the answer arrives: compare
+        # only once the shutdown (which waits for the commit in flight) is over.
+        expect(processor.stats.commits).to be == offsets_committed_for(events).size
       end
     end
 
@@ -157,7 +159,9 @@ describe "Async::Kafka::Processor: commits" do
         joins_before = events.count {|e| e[0] == :join && e[1] == "p1"}
         other = gt_consumer(broker, "p2")
         gt_subscribe(other, "p2", events)
-        expect(ct_until(5) {other.poll(timeout: 0.01); events.any? {|e| e[0] == :user_revoked}}).to be == true
+        # the callback returns first and the rejoin follows: wait for the JoinGroup before comparing positions
+        rejoined = -> {events.any? {|e| e[0] == :user_revoked} && events.count {|e| e[0] == :join && e[1] == "p1"} > joins_before}
+        expect(ct_until(5) {other.poll(timeout: 0.01); rejoined.call}).to be == true
         done_two = events.each_index.select {|i| events[i][0] == :handler_done && events[i][2] == 2}
         expect(done_two.size).to be == 2
         revoked_at = events.index {|e| e[0] == :user_revoked}
