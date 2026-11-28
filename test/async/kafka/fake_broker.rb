@@ -3,6 +3,7 @@
 require "socket"
 require "async"
 require "async/kafka"
+require_relative "fake_logs"
 
 # A tiny in-process Kafka broker for unit tests: framing + the generated messages, with scriptable
 # behaviours. A handler returns a response message, or one of the action structs below.
@@ -22,6 +23,12 @@ class FakeBroker
   # normally); or append everything and then drop the connection without answering (an ambiguous failure).
   Fail = Struct.new(:codes)
   ApplyThenDisconnect = Class.new
+  # Fetch hook results: per-partition error codes ({[topic, partition] => code}) and/or bytes to cut off the end of
+  # a partition's records ({[topic, partition] => count or ->(part, size) {count}}, a truncated trailing batch).
+  FetchFault = Struct.new(:codes, :cut, keyword_init: true)
+  # What the broker received in one Fetch / ListOffsets request.
+  FetchCall = Struct.new(:request, :broker, :partitions, :at, keyword_init: true)
+  FetchPart = Struct.new(:topic, :partition, :offset, :max_bytes, :epoch)
   # What the broker received in one Produce request, with the batches decoded by the project's own codec.
   ProduceCall = Struct.new(:request, :broker, :partitions, keyword_init: true)
   PartitionCall = Struct.new(:topic, :partition, :bytes, :batches, keyword_init: true)
@@ -32,7 +39,7 @@ class FakeBroker
   # State shared by the brokers of one fake cluster: who leads which partition, the partition logs (with a
   # broker-like idempotence check) and producer ids.
   class Directory
-    attr_reader :brokers, :topics, :logs, :batches, :init_requests
+    attr_reader :brokers, :topics, :logs, :batches, :init_requests, :fetch_logs
 
     # topics: {"name" => partition_count | [leader_node_id, ...]} (-1 = no leader). Counts are led by the
     # first broker that joins.
@@ -45,6 +52,16 @@ class FakeBroker
       @producers = {}
       @next_pid = 1000
       @init_requests = []
+      @fetch_logs = Hash.new {|h, k| h[k] = FakeLog.new}
+    end
+
+    # The log Fetch and ListOffsets serve for a partition (see FakeLog).
+    def log(topic, partition) = @fetch_logs[[topic, partition]]
+
+    # Hands leadership to another broker and bumps the leader epoch.
+    def move_leader(topic, partition, node_id)
+      @topics[topic][partition] = node_id
+      log(topic, partition).leader_epoch += 1
     end
 
     def add(broker)
@@ -84,8 +101,9 @@ class FakeBroker
   Messages = Async::Kafka::Protocol::Messages
   Protocol = Async::Kafka::Protocol
 
-  attr_reader :port, :requests, :max_pending, :connections_accepted, :node_id, :directory, :produce_calls
-  attr_accessor :produce_hook, :throttle_ms
+  attr_reader :port, :requests, :max_pending, :connections_accepted, :node_id, :directory, :produce_calls,
+    :fetch_calls, :list_offsets_calls
+  attr_accessor :produce_hook, :fetch_hook, :throttle_ms
 
   # topics: {"name" => partition_count}; api_versions_max: highest ApiVersions version it understands.
   def initialize(node_id: 1, topics: {}, api_versions_max: 3, ranges: nil, directory: nil)
@@ -93,6 +111,8 @@ class FakeBroker
     @directory = directory || Directory.new(topics)
     @directory.add(self)
     @produce_calls = []
+    @fetch_calls = []
+    @list_offsets_calls = []
     @api_versions_max = api_versions_max
     @ranges = ranges || Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
     @handlers = {}
@@ -205,6 +225,8 @@ class FakeBroker
     when 18 then api_versions(request)
     when 3 then metadata(request)
     when 0 then produce(request, hook: hook)
+    when 1 then fetch(request, hook: hook)
+    when 2 then list_offsets(request)
     when 22 then init_producer_id(request)
     else raise "FakeBroker has no handler for api_key #{request.api_key}"
     end
@@ -266,7 +288,7 @@ class FakeBroker
       else
         partitions = leaders.each_with_index.map do |leader, i|
           Messages::MetadataResponse::MetadataResponsePartition.new(partition_index: i, leader_id: leader,
-            error_code: leader.negative? ? 5 : 0, leader_epoch: 0, replica_nodes: [leader], isr_nodes: [leader])
+            error_code: leader.negative? ? 5 : 0, leader_epoch: @directory.log(name, i).leader_epoch, replica_nodes: [leader], isr_nodes: [leader])
         end
         Messages::MetadataResponse::MetadataResponseTopic.new(name: name, topic_id: ("\x01" * 16).b,
           partitions: partitions)
@@ -313,5 +335,93 @@ class FakeBroker
     return Disconnect.new if action.is_a?(ApplyThenDisconnect)
     return NoReply.new if message.acks.zero?
     Messages::ProduceResponse.new(responses: results, throttle_time_ms: @throttle_ms || 0)
+  end
+  def fetch(request, hook:)
+    message = request.message
+    parts = message.topics.flat_map do |topic|
+      topic.partitions.map do |p|
+        FetchPart.new(topic.topic, p.partition, p.fetch_offset, p.partition_max_bytes, p.current_leader_epoch)
+      end
+    end
+    call = FetchCall.new(request: request, broker: self, partitions: parts, at: Process.clock_gettime(Process::CLOCK_MONOTONIC))
+    @fetch_calls << call if hook
+    action = hook ? @fetch_hook&.call(call) : nil
+    return action if action && !action.is_a?(FetchFault)
+
+    deadline = call.at + message.max_wait_ms / 1000.0
+    loop do
+      response, bytes, errors = build_fetch_response(message, parts, action.is_a?(FetchFault) ? action : nil)
+      done = errors || bytes >= [message.min_bytes, 1].max || message.max_wait_ms.zero? ||
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+      return response if done
+      sleep 0.005
+    end
+  end
+
+  # [response, bytes of records, whether any partition carries an error]
+  def build_fetch_response(message, parts, fault)
+    read_committed = message.isolation_level == 1
+    total = 0
+    errors = false
+    topics = parts.group_by(&:topic).map do |name, group|
+      partitions = group.map do |part|
+        tp = [part.topic, part.partition]
+        leader = @directory.leader(*tp)
+        log = @directory.log(*tp)
+        code = fault&.codes&.[](tp)
+        code ||= if leader.nil? then 3
+        elsif leader != @node_id then 6
+        elsif part.epoch >= 0 && part.epoch < log.leader_epoch then 74
+        elsif part.epoch > log.leader_epoch then 75
+        end
+        bytes = "".b
+        aborted = []
+        unless code
+          code, bytes, aborted = log.read(part.offset, part.max_bytes, read_committed: read_committed)
+          cut = fault&.cut&.[](tp)
+          cut = cut.call(part, bytes.bytesize) if cut.respond_to?(:call)
+          bytes = bytes.byteslice(0, bytes.bytesize - cut) if cut&.positive?
+        end
+        errors ||= code != 0
+        total += bytes.bytesize
+        Messages::FetchResponse::PartitionData.new(partition_index: part.partition, error_code: code,
+          high_watermark: log.high_watermark, last_stable_offset: log.last_stable_offset,
+          log_start_offset: log.start_offset, records: bytes,
+          aborted_transactions: aborted.map {|a| Messages::FetchResponse::AbortedTransaction.new(producer_id: a.producer_id, first_offset: a.first_offset)})
+      end
+      Messages::FetchResponse::FetchableTopicResponse.new(topic: name, partitions: partitions)
+    end
+    [Messages::FetchResponse.new(responses: topics), total, errors]
+  end
+
+  def list_offsets(request)
+    message = request.message
+    @list_offsets_calls << request
+    read_committed = message.isolation_level == 1
+    topics = message.topics.map do |topic|
+      partitions = topic.partitions.map do |p|
+        log = @directory.log(topic.name, p.partition_index)
+        leader = @directory.leader(topic.name, p.partition_index)
+        offset = -1
+        timestamp = -1
+        code = if leader.nil? then 3
+        elsif leader != @node_id then 6
+        else 0
+        end
+        if code.zero?
+          case p.timestamp
+          when -2 then offset = log.start_offset
+          when -1 then offset = read_committed ? log.last_stable_offset : log.high_watermark
+          else
+            found = log.offset_for_time(p.timestamp)
+            offset, timestamp = found if found
+          end
+        end
+        Messages::ListOffsetsResponse::ListOffsetsPartitionResponse.new(partition_index: p.partition_index,
+          error_code: code, timestamp: timestamp, offset: offset, leader_epoch: log.leader_epoch)
+      end
+      Messages::ListOffsetsResponse::ListOffsetsTopicResponse.new(name: topic.name, partitions: partitions)
+    end
+    Messages::ListOffsetsResponse.new(topics: topics)
   end
 end

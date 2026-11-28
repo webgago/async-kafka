@@ -145,6 +145,69 @@ Topics are not auto-created: producing to an unknown topic waits up to `metadata
 it to appear (the metadata request itself counts against that time; the first attempt always runs), then raises
 `Errors::UnknownTopicOrPartition`, or `RequestTimeoutError` if the brokers did not answer in time.
 
+## Consumer
+
+A fiber-based low-level consumer with manual partition assignment (consumer groups and offset commits come
+next). Like the producer it must be created and used inside an Async reactor.
+
+```ruby
+require "async/kafka"
+
+Sync do
+  consumer = Async::Kafka::Consumer.new(
+    bootstrap_servers: "localhost:9092",
+    auto_offset_reset: :earliest,        # :earliest, :latest (default) or :none
+    isolation_level: :read_committed     # :read_uncommitted (default)
+  )
+  consumer.assign([["orders", 0], ["orders", 1]])                 # replaces the assignment, any time
+  consumer.assign([["orders", 0]], offsets: {["orders", 0] => 42})  # with starting offsets
+
+  records = consumer.poll(timeout: 1.0, max_records: 500)         # => Array<ConsumerRecord>, [] on timeout
+  records.each {|r| puts "#{r.topic}-#{r.partition}@#{r.offset} #{r.key.inspect} => #{r.value.inspect} #{r.headers}"}
+
+  consumer.seek("orders", 0, 100)
+  consumer.seek_to_beginning(["orders", 0])    # lazy, like seek_to_end: resolved by the next fetch / position
+  consumer.position("orders", 0)               # offset of the next record poll will return
+  consumer.pause(["orders", 0]); consumer.resume(["orders", 0])
+  consumer.beginning_offsets([["orders", 0]])  # => {["orders", 0] => 0}
+  consumer.end_offsets([["orders", 0]])
+  consumer.offsets_for_times({["orders", 0] => 1_700_000_000_000})  # => {tp => OffsetAndTimestamp or nil}
+
+  consumer.each_record {|record| consumer.close if record.value == "stop"}  # also each_batch; ends on close
+  consumer.close                               # idempotent, from any fiber, also inside a loop
+end
+```
+
+`ConsumerRecord(topic:, partition:, offset:, timestamp:, timestamp_type:, key:, value:, headers:, leader_epoch:)`:
+keys and values are binary Strings or nil, headers `[[key, value], ...]`, timestamps milliseconds.
+
+* One fetch fiber per broker (the leader of the assigned partitions it hosts), at most one Fetch outstanding per
+  broker, on its own connection. Fetch v12 (negotiated; v4-v11 brokers work too), no fetch sessions yet
+  (`session_id` 0: every request lists its partitions in full).
+* Backpressure: fetched records wait in per-partition buffers and a broker is not asked for more while the buffers
+  hold `max_buffered_bytes` (default 64 MiB, an estimate) or `max_buffered_records` (50 000), or while one
+  partition alone holds `max_partition_fetch_bytes`. The bound is soft by one response: a Fetch always returns
+  whole record batches. `poll` hands records out in per-partition order and rotates the starting partition so a
+  busy partition cannot starve the others.
+* `position` moves only for records `poll` returned, and past offsets that carry no record (transaction markers,
+  aborted transactions, compacted-away records), so the same offset is never fetched twice. Seek, assign, pause,
+  resume and revoke drop buffered data and make late responses harmless. `pause` drops the partition's buffered
+  records (memory stays bounded); `resume` refetches from the position.
+* `read_committed` skips the data of aborted transactions (the Java client's algorithm) and stops at the last
+  stable offset; control records are never returned in either mode.
+* Errors: OFFSET_OUT_OF_RANGE applies `auto_offset_reset` once what was already buffered has been delivered (`:none`
+  raises `OffsetOutOfRangeError` from `poll` and the partition waits for a seek; a partition without position
+  raises `NoOffsetError`). Leader changes (`NOT_LEADER_OR_FOLLOWER`, fenced/unknown epochs, broker connection
+  errors, ...) unroute the partition, refresh the metadata once for all affected partitions and retry with jittered
+  backoff, never in a hot loop. A topic that does not exist yet is waited for up to `metadata_wait`, then `poll`
+  raises `Errors::UnknownTopicOrPartition` (and keeps waiting). Non-retriable broker errors are raised from `poll`
+  for that partition only and retried after the backoff. Undecodable batches (corrupt, unregistered compression
+  codec) raise `RecordDecodeError` after the records before them; a batch bigger than the largest fetch size raises
+  `RecordTooLargeError` (the partition's fetch size doubles first, up to `max(fetch_max_bytes,
+  max_partition_fetch_bytes)`); those partitions wait for a seek.
+* `close` wakes blocked `poll` callers with `ConsumerClosedError`, stops every fiber and closes the connections
+  the consumer opened. Fibers are children of the task that created the consumer.
+
 ## Tests
 
 ```sh
@@ -161,6 +224,14 @@ docker compose down -v
 
 Any broker works (`KAFKA_BOOTSTRAP=host:port`); the tests create the 3-partition topic `async-kafka-it`
 (`KAFKA_TEST_TOPIC` to rename) themselves and assume the broker advertises `localhost:9092`.
+
+The consumer integration tests (`test/integration/consumer.rb`) compare what the consumer returns with the broker's
+`kafka-console-consumer.sh` and `kafka-get-offsets.sh`, generate transactions with `kafka-producer-perf-test.sh` (one
+run is killed in the middle of a transaction so the broker aborts it), and read a compacted topic. They need the
+same `KAFKA_CONTAINER`; start the broker with a faster transaction and log cleaner cadence for that
+(`KAFKA_TRANSACTION_ABORT_TIMED_OUT_TRANSACTION_CLEANUP_INTERVAL_MS=1000`, `KAFKA_LOG_CLEANER_BACKOFF_MS=200`;
+otherwise those two tests just wait longer, up to 40 s and 45 s, and report if compaction did not finish).
+`KAFKA_RESTART_TEST=1` also restarts the broker in the middle of consuming.
 
 The producer integration tests (`test/integration/producer.rb`) read records back with the broker's own
 `kafka-console-consumer.sh` and `kafka-dump-log.sh`, which run inside its Docker container. Name the container
