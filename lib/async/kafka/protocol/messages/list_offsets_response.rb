@@ -46,6 +46,7 @@ module Async
 
             def write(enc, version)
               flexible = version >= 6
+              raise EncodeError, "ListOffsetsPartitionResponse.leader_epoch is not supported by version #{version}" if version < 4 && @leader_epoch != -1
               enc.int32(@partition_index)
               enc.int16(@error_code)
               enc.int64(@timestamp)

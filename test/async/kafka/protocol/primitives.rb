@@ -125,6 +125,25 @@ describe "Protocol primitives" do
     reads("compact_nullable_string null", "00", nil, &:compact_nullable_string)
     reads("compact_nullable_string empty", "01", "", &:compact_nullable_string)
 
+    describe "the 32767 byte limit of compact strings" do
+      def compact_payload(size) = Protocol::Encoder.new.uvarint(size + 1).raw("a" * size).to_s
+
+      it "rejects longer compact strings on decode" do
+        expect {Protocol::Decoder.new(compact_payload(32_768)).compact_string}.to raise_exception(Protocol::DecodeError, message: be =~ /32767/)
+        expect {Protocol::Decoder.new(compact_payload(32_768)).compact_nullable_string}.to raise_exception(Protocol::DecodeError, message: be =~ /32767/)
+      end
+
+      it "accepts the maximum on decode and encode" do
+        expect(Protocol::Decoder.new(compact_payload(32_767)).compact_string.bytesize).to be == 32_767
+        expect(wire {|e| e.compact_string("a" * 32_767)}.bytesize).to be == 32_767 + 3
+      end
+
+      it "rejects longer compact strings on encode" do
+        expect {Protocol::Encoder.new.compact_string("a" * 32_768)}.to raise_exception(Protocol::EncodeError, message: be =~ /32767/)
+        expect {Protocol::Encoder.new.compact_nullable_string("a" * 32_768)}.to raise_exception(Protocol::EncodeError, message: be =~ /32767/)
+      end
+    end
+
     it "decodes strings as UTF-8" do
       s = dec_of("0002c3a9").string
       expect(s.encoding).to be == Encoding::UTF_8
@@ -266,6 +285,14 @@ describe "Protocol primitives" do
     it "raises on truncated tagged fields" do
       expect {dec_of("01 00 05 0102").tagged_fields({})}.to raise_exception(Protocol::DecodeError)
       expect {dec_of("02 00 00").tagged_fields({})}.to raise_exception(Protocol::DecodeError)
+    end
+
+    it "rejects a duplicated tag" do
+      expect {dec_of("02 05 01 aa  05 01 bb").tagged_fields({})}.to raise_exception(Protocol::DecodeError, message: be =~ /out-of-order/)
+    end
+
+    it "rejects out-of-order tags" do
+      expect {dec_of("02 06 01 aa  05 01 bb").tagged_fields({})}.to raise_exception(Protocol::DecodeError, message: be =~ /out-of-order/)
     end
   end
 
