@@ -665,7 +665,7 @@ module Async
         previous = topics.to_h {|topic| [topic, @refresh_started[topic]]}
         topics.each {|topic| @refresh_started[topic] = now}
         @refresh_inflight.replace(topics)
-        @refresh_task = @root.async(annotation: "kafka metadata refresh") do
+        task = @root.async(annotation: "kafka metadata refresh") do
           @cluster.refresh_metadata!(topics: topics, force: true)
           @refresh_failures = 0
           @refresh_retry_at = 0
@@ -683,6 +683,9 @@ module Async
           @refresh_task = nil
           @wakeup.set
         end
+        # Async runs a child eagerly up to its first suspension: one that already finished (and cleared the slot
+        # in its ensure) must not be stored, or a dead task would suppress every later refresh.
+        @refresh_task = task if task.alive?
         deadline
       end
 
@@ -701,7 +704,7 @@ module Async
       def start_init_producer_id
         return unless @idempotence.needs_init? && @init_task.nil?
         return unless @accumulator.pending? && @accumulator.inflight_batches.zero?
-        @init_task = @root.async(annotation: "kafka init producer id") do
+        task = @root.async(annotation: "kafka init producer id") do
           init_producer_id
         rescue StandardError => e
           fatal!(e)
@@ -709,6 +712,7 @@ module Async
           @init_task = nil
           @wakeup.set
         end
+        @init_task = task if task.alive? # a child that finished eagerly has already cleared the slot
       end
 
       def init_producer_id
