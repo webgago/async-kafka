@@ -256,4 +256,88 @@ describe "Async::Kafka re-authentication (KIP-368)" do
       end
     end
   end
+
+  describe "parked requests" do
+    def slow_broker(lifetime_ms:, enforce: false, &block)
+      sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: lifetime_ms, enforce_expiry: enforce)
+      FakeBroker.run(topics: {"a" => 1, "slow" => 1}, sasl: sasl, &block)
+    end
+
+    def plain_connection(broker, **options)
+      security = AKS::Security.new(protocol: :sasl_plaintext, sasl: sec_sasl(mechanism: :plain))
+      sec_connection(broker, security: security, random: PinnedRandom.new, **options)
+    end
+
+    # Metadata requests for "slow" wait until a token is pushed into the returned queue; all others are answered.
+    def hold_slow_requests(broker)
+      gate = Thread::Queue.new
+      broker.on(3) do |request|
+        gate.pop if request.message.topics.to_a.map(&:name) == ["slow"]
+        broker.send(:metadata, request)
+      end
+      gate
+    end
+
+    def parked_tickets(conn) = conn.instance_variable_get(:@parked)
+
+    it "does not hang the replay when a parked caller is cancelled right after it was released" do
+      slow_broker(lifetime_ms: 100_000) do |broker|
+        gate = hold_slow_requests(broker)
+        conn = plain_connection(broker).connect
+        Async::Task.current.async {sec_outcome {conn.request(sec_metadata_request("slow"))}}
+        expect(sec_until {broker.requests_for(3).size == 1}).to be == true
+        reauth = Async::Task.current.async {conn.send(:reauthenticate)}
+        expect(sec_until {conn.reauthenticating?}).to be == true
+        victim = Async::Task.current.async {sec_outcome {conn.request(sec_metadata_request("a"))}}
+        expect(sec_until {parked_tickets(conn).size == 1}).to be == true
+        # the cancellation arrives between `go << :go` and the caller's resumption
+        parked_tickets(conn).first.go.define_singleton_method(:<<) do |value|
+          Thread::Queue.instance_method(:<<).bind_call(self, value)
+          victim.stop
+          self
+        end
+        gate << :open
+        finished = sec_until(2) {!conn.reauthenticating?}
+        later = Async::Task.current.async {sec_outcome {conn.request(sec_metadata_request("a")).topics.size}}
+        outcome = finished ? later.wait : :never_answered
+        reauth.stop
+        conn.close
+        expect(finished).to be == true
+        expect(outcome).to be == 1
+      end
+    end
+
+    it "re-authenticates again instead of sending parked requests after the session expired" do
+      slow_broker(lifetime_ms: 600, enforce: true) do |broker|
+        gate = hold_slow_requests(broker)
+        slow_seen = false
+        broker.on(3) do |request|
+          if request.message.topics.to_a.map(&:name) == ["slow"] && !slow_seen
+            slow_seen = true
+            gate.pop
+            next broker.send(:metadata, request)
+          end
+          FakeBroker::Delay.new(0.2, nil)
+        end
+        conn = plain_connection(broker, max_in_flight: 1).connect
+        slow = Async::Task.current.async {sec_outcome {conn.request(sec_metadata_request("slow"))}}
+        expect(sec_until {broker.requests_for(3).size == 1}).to be == true
+        expect(sec_until(2) {conn.reauthenticating?}).to be == true # the timer fired at 85% of the lifetime
+        parked = Array.new(5) do |i|
+          task = Async::Task.current.async {sec_outcome {conn.request(sec_metadata_request("p#{i}"))}}
+          sleep 0.002
+          task
+        end
+        expect(sec_until {parked_tickets(conn).size == 5}).to be == true
+        gate << :open
+        outcomes = parked.map(&:wait)
+        slow.wait
+        reauthentications = conn.reauthentications
+        conn.close
+        expect(broker.sasl.events.select {|event| event.first == :expired}).to be == []
+        expect(outcomes.map {|o| o.is_a?(Exception) ? o.class : :ok}).to be == [:ok] * 5
+        expect(reauthentications).to be >= 2 # the replay paused for another authentication
+      end
+    end
+  end
 end

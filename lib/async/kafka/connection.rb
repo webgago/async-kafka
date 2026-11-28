@@ -94,6 +94,7 @@ module Async
         @admitted = 0
         @parked = []
         @drained = Async::Condition.new
+        @slot_freed = Async::Condition.new
       end
 
       def address = "#{@host}:#{@port}"
@@ -340,6 +341,7 @@ module Async
           ticket&.written&.push(true)
           if counted
             @admitted -= 1
+            @slot_freed.signal
             @drained.signal if @admitted.zero?
           end
         end
@@ -494,15 +496,17 @@ module Async
       # requests fail with ConnectionClosedError and their callers reconnect, which authenticates from scratch).
       def reauthenticate
         @reauthenticating = true
-        @drained.wait until @admitted.zero? || @closed
-        return if @closed
-        @session_lifetime_ms = @authenticator.authenticate(@versions) do |message, version|
-          perform(message, version, nil, nil, gated: false)
+        loop do
+          @drained.wait until @admitted.zero? || @closed
+          return if @closed
+          @session_lifetime_ms = @authenticator.authenticate(@versions) do |message, version|
+            perform(message, version, nil, nil, gated: false)
+          end
+          schedule_reauthentication # before the replay: a slow replay must not push the next one past the session
+          @reauthentications += 1
+          @logger.debug("kafka #{address}") {"re-authenticated with SASL #{@authenticator.mechanism_name}"}
+          break if replay_parked
         end
-        schedule_reauthentication # before the replay: a slow replay must not push the next one past the session
-        @reauthentications += 1
-        @logger.debug("kafka #{address}") {"re-authenticated with SASL #{@authenticator.mechanism_name}"}
-        replay_parked
         @reauthenticating = false
       rescue AuthenticationError => e
         @logger.warn("kafka #{address}") {"re-authentication failed, closing the connection: #{e.message}"}
@@ -512,13 +516,22 @@ module Async
       end
 
       # Entries are released one at a time, each only after its frame is on the wire, so requests that arrive
-      # during the replay queue up behind the ones still waiting.
+      # during the replay queue up behind the ones still waiting. A long replay (a big backlog of slow requests) must
+      # not outlast the new session: once the next re-authentication is due the replay stops, and returns false so
+      # that the caller drains what was released, authenticates again and continues with the rest. At least one
+      # entry is released per round, so the replay always makes progress. An entry is only released when a request
+      # slot is free, so that it goes out at once and the deadline is checked against the moment it is sent.
       def replay_parked
+        released = 0
         until @parked.empty?
-          ticket = @parked.shift
+          @slot_freed.wait while @semaphore.blocking? && !@closed
+          return false if released.positive? && monotonic_now >= @reauth_deadline
+          ticket = @parked.shift or break # (a parked caller may have given up while we waited for a slot)
           ticket.go << :go
           ticket.written.pop
+          released += 1
         end
+        true
       end
 
       def close_quietly(io)
