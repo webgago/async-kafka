@@ -45,6 +45,9 @@ module Async
     # * `:message`: a commit is started as soon as a message finished. One commit request is in flight at a time;
     #   messages that finish meanwhile are covered by the next request (latest watermark wins), so under load one
     #   request covers many messages, but nothing waits on a timer. A crash re-delivers at most the running messages.
+    # With `ordering: :key` or `:none` both modes also re-deliver the finished messages that sit behind an unfinished
+    # one in their partition: the committed watermark stops at the oldest unfinished message, so after a crash
+    # everything that finished after it is replayed (at most `max_outstanding_records` of them per partition).
     #
     # Ordering (`ordering:`):
     # * `:partition` (default): one message at a time per partition, in offset order; partitions run concurrently.
@@ -82,7 +85,10 @@ module Async
     # Rebalances (the group callbacks run in the member's fiber): on revoke, queued messages of the revoked
     # partitions are dropped, their running handlers are awaited (at most `revoke_timeout`, default 80% of the
     # consumer's rebalance_timeout; then cancelled), their watermarks committed synchronously, and only then the
-    # callback returns, so the rejoin waits for it. On lost membership nothing is committed: the handlers are
+    # callback returns, so the rejoin waits for it. Nothing below the committed watermark is repeated; with
+    # `ordering: :key` the queued messages of the other lanes are dropped too, so a message that already finished
+    # beyond a dropped queued offset is delivered again to the next owner (at-least-once, as everywhere).
+    # On lost membership nothing is committed: the handlers are
     # cancelled and their results discarded (a handler that cannot be cancelled may still finish, harmlessly).
     # `on_assigned` / `on_revoked` / `on_lost` of the user run after the processor's own work.
     class Processor

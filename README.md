@@ -323,6 +323,10 @@ end
 | A crash repeats | what finished since the last commit, plus what was running | what was running (and at most one commit round trip of finished messages) |
 | Cost | few requests, fast | a request per message under light load, coalesced under load |
 
+With `ordering: :key` or `:none` a crash repeats more than the table says: the committed watermark stops at the
+oldest unfinished message of a partition, so everything that finished after it is replayed too (at most
+`max_outstanding_records` per partition).
+
 **Ordering: `ordering:`.** `:partition` (default) runs one message at a time per partition, in order, partitions in
 parallel. `:key` keeps messages with the same key (within a partition) in order and runs different keys in parallel;
 messages without a key form one serial lane per partition. `:none` runs every message as its own task (unsafe for
@@ -350,7 +354,9 @@ an error: it triggers the same graceful shutdown (drain, commit, LeaveGroup, clo
 
 **Rebalances.** On revoke the queued messages of the revoked partitions are dropped, their running handlers awaited
 (`revoke_timeout`, 80% of `rebalance_timeout`, then cancelled) and their watermarks committed synchronously before the
-callback returns, so the rejoin waits for it: no loss and no duplicates from a clean revoke. On lost membership
+callback returns, so the rejoin waits for it: no loss, and nothing below the committed watermark is repeated. With
+`ordering: :key` the queued messages of other lanes are dropped as well, so a message that already finished beyond a
+dropped queued offset is delivered again to the next owner (at-least-once). On lost membership
 nothing is committed and the handlers are cancelled (their results are discarded). `on_assigned:`, `on_revoked:`
 and `on_lost:` of yours run after the processor's own work. `stats` (delivered, processed, failed, skipped, in_flight,
 queued, commits, committed_offsets, watermarks, paused) is for tests and operators.
