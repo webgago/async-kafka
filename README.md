@@ -100,6 +100,8 @@ end
 
 * `produce` only appends to a bounded in-memory buffer; it waits (the calling fiber, never the reactor) while
   `max_buffered_records`/`max_buffered_bytes` are reached (`max_block:` turns that into `BufferFullError`).
+  A record larger than `max_buffered_bytes` or `max_message_bytes` raises `MessageTooLargeError`; a timestamp
+  outside 0..2**63-1 and a header key that cannot be converted to UTF-8 raise `ArgumentError`.
   Idempotence follows the Java client's rules: if `idempotent:` is not given, an explicit `acks:` other than `:all`
   or `retries: 0` switches it off (one info log line; check `producer.idempotent?`); with `idempotent: true`
   they raise `ConfigError`. `max_in_flight` above 5 raises `ConfigError` whenever idempotence is not
