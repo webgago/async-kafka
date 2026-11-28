@@ -64,7 +64,7 @@ module Async
         # bootstrap_servers:: else kafka_defaults, else ENV["KAFKA_BOOTSTRAP_SERVERS"]
         # commit::            :batch or :message; else ENV["ASYNC_KAFKA_COMMIT"] ("batch"/"message"), else
         #                     kafka_defaults, else :batch
-        # on_error::          default: the job's rescue_from handlers
+        # on_error::          else kafka_defaults, else the job's rescue_from handlers
         def consume(topics, group:, static: false, bootstrap_servers: nil, commit: nil, ordering: nil, on_error: nil,
           **options, &handler)
           raise ArgumentError, "consume needs a block taking the message" unless handler
@@ -76,14 +76,15 @@ module Async
           commit ||= commit_from_env || defaults[:commit] || :batch
           ordering ||= defaults[:ordering] || :partition
           id = "#{group}-#{job_id}"
-          merged = defaults.except(:bootstrap_servers, :commit, :ordering).merge(options)
+          on_error ||= defaults[:on_error] || ->(error, _message) {handle_exception(error)}
+          merged = defaults.except(:bootstrap_servers, :commit, :ordering, :on_error).merge(options)
           merged[:client_id] ||= id
           merged[:group_instance_id] ||= id if static
           merged[:concurrency] ||= self.options[:jobs]
           spawner = method(:async)
           @kafka_processor = Processor.new(topics, bootstrap_servers: bootstrap_servers, group_id: group, commit: commit,
             ordering: ordering, spawn: ->(&block) {spawner.call(&block)}, logger: logger,
-            on_error: on_error || ->(error, _message) {handle_exception(error)}, **merged)
+            on_error: on_error, **merged)
           @kafka_processor.run(&handler)
         ensure
           @kafka_processor = nil
