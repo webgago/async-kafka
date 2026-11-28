@@ -178,6 +178,7 @@ module Async
 
             def write(enc, version)
               flexible = version >= 9
+              raise EncodeError, "MetadataResponseTopic.topic_authorized_operations is not supported by version #{version}" if version < 8 && @topic_authorized_operations != -2147483648
               enc.int16(@error_code)
               flexible ? (version >= 12) ? enc.compact_nullable_string(@name) : enc.compact_string(@name) : (version >= 12) ? enc.nullable_string(@name) : enc.string(@name)
               if version >= 10
@@ -247,6 +248,7 @@ module Async
 
           def write(enc, version)
             flexible = version >= 9
+            raise EncodeError, "MetadataResponse.cluster_authorized_operations is not supported by version #{version}" if (version < 8 || version > 10) && @cluster_authorized_operations != -2147483648
             if version >= 3
               enc.int32(@throttle_time_ms)
             end

@@ -46,6 +46,10 @@ module Async
 
             def write(enc, version)
               flexible = version >= 5
+              raise EncodeError, "CreatableTopicConfigs.name is not supported by version #{version}" if version < 5 && @name != ""
+              raise EncodeError, "CreatableTopicConfigs.value is not supported by version #{version}" if version < 5 && @value != ""
+              raise EncodeError, "CreatableTopicConfigs.read_only is not supported by version #{version}" if version < 5 && @read_only != false
+              raise EncodeError, "CreatableTopicConfigs.is_sensitive is not supported by version #{version}" if version < 5 && @is_sensitive != false
               if version >= 5
                 flexible ? enc.compact_string(@name) : enc.string(@name)
               end
