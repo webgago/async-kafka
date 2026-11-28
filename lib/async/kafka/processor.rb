@@ -675,6 +675,9 @@ module Async
         partitions.each do |tp|
           stale = @partitions.delete(tp)
           discard(stale) if stale
+          # what this processor committed in an earlier assignment says nothing about the group's offset now: another
+          # owner may have lowered it meanwhile, and reaching the same watermark again must be committed
+          @committed.delete(tp)
         end
         @callbacks[:on_assigned]&.call(partitions)
       end

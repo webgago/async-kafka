@@ -352,4 +352,32 @@ describe "Async::Kafka::Processor: commits" do
       end
     end
   end
+
+  with "reassignment" do
+    it "commits a watermark it reaches again after another owner lowered the group's committed offset" do
+      gt_run(topics: {"t" => 2}) do |broker, coordinator, events|
+        pt_fill(broker, {0 => 5, 1 => 5})
+        processor = pt_processor(broker, "p1", commit: :batch, commit_interval: 0.05)
+        processed = []
+        task = pt_start(processor) {|m| processed << [m.partition, m.offset]}
+        expect(ct_until(5) {pt_offsets(coordinator)[["t", 0]] == 5 && pt_offsets(coordinator)[["t", 1]] == 5}).to be == true
+        other = gt_consumer(broker, "p2")
+        gt_subscribe(other, "p2", events)
+        expect(gt_stable(other)).to be == true
+        tp = other.assignment.first
+        expect(tp).not.to be_nil
+        other.commit({tp => 2}, sync: true) # lowers what the group has for a partition p1 gave up
+        expect(pt_offsets(coordinator)[tp]).to be == 2
+        processed.clear
+        other.close(commit: false)
+        # p1 regains the partition, resumes at 2 and finishes 2..4 again: 5 is committed again, though p1 had
+        # committed 5 before
+        expect(ct_until(8) {pt_offsets(coordinator)[tp] == 5}).to be == true
+        expect(processed.count {|p, _| p == tp[1]}).to be >= 3
+        processor.stop
+        task.wait
+        expect(pt_offsets(coordinator)[tp]).to be == 5
+      end
+    end
+  end
 end
