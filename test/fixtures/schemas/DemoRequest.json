@@ -1,0 +1,24 @@
+// Test fixture written for the generator tests; it is not an Apache Kafka file.
+{
+  "apiKey": 99,
+  "type": "request",
+  "name": "DemoRequest",
+  // Version 1 is the first flexible version.
+  "validVersions": "0-2",
+  "flexibleVersions": "1+",
+  "fields": [
+    { "name": "Id", "type": "int32", "versions": "0+", "default": "-1", "about": "See https://example.com//a // not a comment" },
+    { "name": "Label", "type": "string", "versions": "0+", "nullableVersions": "1+", "default": "null" },
+    { "name": "Items", "type": "[]Item", "versions": "0+" },
+    { "name": "Config", "type": "Setting", "versions": "2+", "fields": [
+      { "name": "Level", "type": "int8", "versions": "0+", "default": "3" }
+    ]},
+    { "name": "Extra", "type": "int64", "versions": "1+", "tag": 5, "taggedVersions": "1+", "default": "7" }
+  ],
+  "commonStructs": [
+    { "name": "Item", "versions": "0+", "fields": [
+      { "name": "Key", "type": "int16", "versions": "0+" },
+      { "name": "Blob", "type": "bytes", "versions": "1+" }
+    ]}
+  ]
+}

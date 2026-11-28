@@ -1,0 +1,11 @@
+{
+  "apiKey": 99,
+  "type": "response",
+  "name": "DemoResponse",
+  "validVersions": "0-2",
+  "flexibleVersions": "1+",
+  "fields": [
+    { "name": "ThrottleTimeMs", "type": "int32", "versions": "0+" },
+    { "name": "Names", "type": "[]string", "versions": "0+", "nullableVersions": "1+" }
+  ]
+}
