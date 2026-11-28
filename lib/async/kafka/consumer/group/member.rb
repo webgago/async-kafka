@@ -188,6 +188,49 @@ module Async
             @task.stop if @task && !@task.equal?(Async::Task.current?)
           end
 
+          # Leaves the group (see Consumer#unsubscribe) and forgets the subscription; the member can be used again.
+          def unsubscribe
+            current = Async::Task.current?
+            if @in_callback || (@task && @task.equal?(current))
+              raise StateError, "unsubscribe cannot be called from a rebalance callback"
+            end
+            return if @mode == :none || @closing
+            mode = @mode
+            stop_heartbeat
+            midway = %i[joining syncing].include?(@state)
+            task = @task
+            @task = nil
+            task&.stop
+            @coordinator.drop_connection! if midway
+            begin
+              Async::Task.current.with_timeout(@group.close_timeout, CallbackTimeout) do
+                partitions = @fetcher.positions.assignment
+                joined = mode == :manual || (COMMIT_STATES.include?(@state) && @generation >= 0)
+                unless partitions.empty?
+                  @fetcher.hold(partitions)
+                  run_callback_for_close(partitions) if mode == :subscribed && joined && @state != :rebalancing
+                  commit_on_revoke if joined
+                  @fetcher.revoke(partitions)
+                  @committer.forget(partitions)
+                end
+                leave_group("the consumer unsubscribed", closing: true) if mode == :subscribed && !@member_id.empty?
+              end
+            rescue CallbackTimeout
+              Console.warn(self, "unsubscribing from group #{@group.group_id.inspect} took longer than close_timeout")
+            ensure
+              reset_identity
+              @mode = :none
+              @state = :unjoined
+              @topics = nil
+              @callbacks = {}
+              @rejoin_reason = nil
+              @idle = false
+              @snapshot = nil
+              @next_commit_at = nil
+              @next_check_at = nil
+            end
+          end
+
           # Stops the member: callbacks, commit and LeaveGroup (bounded by close_timeout), then its fibers.
           # Idempotent; callable from any fiber, including from inside a callback.
           def close(commit:)

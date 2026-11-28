@@ -3,6 +3,7 @@
 require "async"
 
 require_relative "errors"
+require_relative "owner_watch"
 require_relative "cluster"
 require_relative "record_batch"
 require_relative "consumer/record"
@@ -122,6 +123,9 @@ module Async
       # enable_auto_commit, auto_commit_interval::  see above
       # leave_on_close::            send LeaveGroup on close (default: true, false for static members)
       # close_timeout::             seconds `close` may spend on callbacks, the final commit and LeaveGroup
+      # owner_check_interval::      seconds between checks that the task that created the consumer is still alive; when
+      #                             it was stopped (or ended) without `close` the consumer stops all its fibers and
+      #                             connections by itself (a group member without LeaveGroup)
       def initialize(bootstrap_servers: nil, cluster: nil, client_id: "async-kafka-consumer",
         isolation_level: :read_uncommitted, auto_offset_reset: :latest, fetch_min_bytes: 1, fetch_max_wait: 0.5,
         fetch_max_bytes: 50 * MIB, max_partition_fetch_bytes: MIB, max_buffered_bytes: 64 * MIB,
@@ -129,7 +133,8 @@ module Async
         retry_backoff_max: 1.0, metadata_wait: 60, clock: MONOTONIC_CLOCK, random: Random, group_id: nil,
         group_instance_id: nil, session_timeout: 45, heartbeat_interval: 3, rebalance_timeout: 300,
         max_poll_interval: :default, partition_assignors: DEFAULT_ASSIGNORS, enable_auto_commit: true,
-        auto_commit_interval: 5, leave_on_close: nil, close_timeout: 10, **cluster_options)
+        auto_commit_interval: 5, leave_on_close: nil, close_timeout: 10, owner_check_interval: 1.0,
+        **cluster_options)
         unless Async::Task.current?
           raise ReactorRequiredError, "Async::Kafka::Consumer must be created inside an Async reactor (Sync { ... })"
         end
@@ -181,6 +186,10 @@ module Async
         @group = group
         @settings = settings
         @fetcher = Fetcher.new(cluster: @cluster, settings: settings, parent: @parent)
+        positive!(:owner_check_interval, owner_check_interval)
+        @watch = OwnerWatch.start(@parent, interval: owner_check_interval, annotation: "kafka consumer owner") do
+          @member ? @member.orphaned! : abandon
+        end
         if group
           @coordinator = Group::Coordinator.new(cluster: @cluster, group_id: group.group_id, settings: settings)
           @committer = Group::Committer.new(coordinator: @coordinator, settings: settings,
@@ -242,6 +251,19 @@ module Async
         end
         @mode = :subscribed
         group_member.subscribe(topics, callbacks)
+        self
+      end
+
+      # Gives the assignment up and goes back to having none: a group member runs on_revoked, commits (with
+      # enable_auto_commit) and sends LeaveGroup (by the rules of `close`: not for a static member unless
+      # leave_on_close is true); a consumer with manual assignment just drops its partitions. Buffered records are
+      # discarded, so `poll` returns [] until the next `subscribe` or `assign`. Idempotent. Not callable from a
+      # rebalance callback (StateError).
+      def unsubscribe
+        check_open!
+        @member&.unsubscribe
+        @fetcher.revoke(@fetcher.positions.assignment)
+        @mode = nil
         self
       end
 
@@ -400,6 +422,7 @@ module Async
       def close(commit: nil)
         return self if @closed
         @closed = true
+        @watch&.stop
         begin
           @member&.close(commit: commit)
         ensure
@@ -417,6 +440,7 @@ module Async
       def abandon
         return if @closed
         @closed = true
+        @watch&.stop unless @watch&.equal?(Async::Task.current?)
         @fetcher.close
         @cluster.close if @owns_cluster
       end

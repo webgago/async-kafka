@@ -7,6 +7,7 @@ require "async/queue"
 require "console"
 
 require_relative "errors"
+require_relative "owner_watch"
 require_relative "cluster"
 require_relative "partitioner"
 require_relative "retry"
@@ -91,7 +92,8 @@ module Async
         max_buffered_records: 50_000, max_buffered_bytes: 64 * 1024 * 1024, max_request_bytes: 8_000_000,
         retries: INT32_MAX, delivery_timeout: 120, request_timeout: 30, compression: :none, partitioner: nil,
         max_in_flight: 5, retry_backoff: 0.1, retry_backoff_max: 1.0, retry_ambiguous: true, max_block: nil,
-        metadata_wait: 60, clock: MONOTONIC_CLOCK, random: Random, logger: Console, **cluster_options)
+        metadata_wait: 60, clock: MONOTONIC_CLOCK, random: Random, logger: Console, owner_check_interval: 1.0,
+        **cluster_options)
         raise ReactorRequiredError, "Async::Kafka::Producer must be created inside an Async reactor (Sync { ... })" unless
           Async::Task.current?
         raise ArgumentError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
@@ -172,6 +174,14 @@ module Async
         @callbacks = Async::Queue.new
         @callback_task = @parent.async(transient: true, annotation: "kafka producer callbacks") {run_callbacks}
         @root = @parent.async(transient: true, annotation: "kafka producer") {dispatch_loop}
+        unless owner_check_interval.is_a?(Numeric) && owner_check_interval.positive?
+          raise ArgumentError, "owner_check_interval must be a positive number (got #{owner_check_interval.inspect})"
+        end
+        # The task that created the producer ended or was stopped without close: stop everything (async would
+        # otherwise leave these transient fibers and the sockets running).
+        @watch = OwnerWatch.start(@parent, interval: owner_check_interval, annotation: "kafka producer owner") do
+          close(flush: false) unless @closing
+        end
       end
 
       def idempotent? = @idempotent
@@ -240,6 +250,7 @@ module Async
           return self
         end
         @closing = true
+        @watch&.stop unless @watch&.equal?(Async::Task.current?)
         @accumulator.wake_waiters
         if flush && Async::Task.current? && !@fatal
           begin

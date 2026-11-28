@@ -324,6 +324,96 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
     end
   end
 
+  describe "unsubscribe" do
+    it "runs on_revoked, commits, leaves and leaves the consumer usable (dynamic member)" do
+      gt_run(topics: {"t" => 6, "u" => 2}) do |broker, coordinator, events|
+        6.times {|p| gt_append(broker, "t", p, %w[a b])}
+        consumer = gt_consumer(broker, "c1", auto_commit_interval: 60)
+        gt_subscribe(consumer, "c1", events)
+        expect(ct_collect(consumer, 12).size).to be == 12
+        events.clear
+        expect(consumer.unsubscribe).to be == consumer
+        expect(events.map(&:first)).to be == %i[revoked commit leave]
+        expect(coordinator.group("g").offsets.values.uniq).to be == [2]
+        expect(coordinator.group("g").members).to be == {}
+        expect(consumer.assignment).to be == []
+        expect(consumer.generation).to be == -1
+        expect(consumer.member_id).to be_nil
+        expect(consumer.group_state).to be == :unjoined
+        expect(consumer.poll(timeout: 0.05)).to be == []
+        consumer.unsubscribe # idempotent
+        expect(events.count {|e| e[0] == :leave}).to be == 1
+        # subscribe again, then assign instead
+        gt_subscribe(consumer, "c1", events, ["u"])
+        expect(gt_stable(consumer, count: 2)).to be == true
+        consumer.unsubscribe
+        consumer.assign([["t", 0]])
+        gt_append(broker, "t", 0, %w[c])
+        expect(ct_collect(consumer, 3).map(&:value)).to be == %w[a b c] # a fresh assignment starts at auto_offset_reset
+        consumer.close
+      end
+    end
+
+    it "does not send LeaveGroup for a static member unless leave_on_close is true" do
+      gt_run do |broker, coordinator, events|
+        gt_append(broker, "t", 0, %w[a])
+        a = gt_consumer(broker, "a", group_instance_id: "i1", enable_auto_commit: false)
+        gt_subscribe(a, "a", events)
+        expect(ct_collect(a, 1).size).to be == 1
+        a.unsubscribe
+        expect(count(events, :leave)).to be == 0
+        expect(count(events, :revoked)).to be == 1
+        expect(count(events, :commit)).to be == 0 # no auto-commit
+        expect(coordinator.group("g").members.size).to be == 1 # still registered under its instance id
+        a.close
+
+        b = gt_consumer(broker, "b", group_instance_id: "i2", leave_on_close: true)
+        gt_subscribe(b, "b", events)
+        expect(gt_stable(b)).to be == true
+        b.unsubscribe
+        expect(count(events, :leave, "b")).to be == 1
+        b.close
+      end
+    end
+
+    it "drops a manual assignment (with and without a group id) and works from a poll loop" do
+      gt_run do |broker, _coordinator, _events, task|
+        gt_append(broker, "t", 0, %w[a b])
+        consumer = gt_consumer(broker, "m", enable_auto_commit: false)
+        consumer.assign([["t", 0]])
+        expect(ct_collect(consumer, 2).size).to be == 2
+        poller = task.async {consumer.poll(timeout: 5)}
+        sleep 0.05
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        consumer.unsubscribe
+        expect(poller.wait).to be == []
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2
+        expect(consumer.assignment).to be == []
+        consumer.subscribe(["t"])
+        expect(gt_stable(consumer, count: 6)).to be == true
+        consumer.close
+
+        plain = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options)
+        plain.assign([["t", 0]])
+        plain.unsubscribe
+        expect(plain.assignment).to be == []
+        plain.assign([["t", 1]])
+        plain.close
+      end
+    end
+
+    it "refuses to run inside a rebalance callback" do
+      gt_run do |broker, _coordinator, events|
+        outcome = nil
+        consumer = gt_consumer(broker, "c1")
+        gt_subscribe(consumer, "c1", events, on_assigned: ->(_) {outcome = ct_outcome {consumer.unsubscribe}})
+        expect(ct_until {outcome}).to be_truthy
+        expect(outcome).to be_a(CK::StateError)
+        consumer.close
+      end
+    end
+  end
+
   describe "max_poll_interval" do
     let(:clock) do
       Class.new do
