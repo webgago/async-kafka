@@ -100,7 +100,7 @@ module Async
       # Everything the processor knows about one assigned partition.
       class PartitionState
         attr_reader :tp, :tracker, :lanes
-        attr_accessor :queued, :running, :paused, :closed
+        attr_accessor :queued, :running, :paused, :closed, :lost
 
         def initialize(tp)
           @tp = tp
@@ -110,6 +110,7 @@ module Async
           @running = 0
           @paused = false
           @closed = false
+          @lost = false # membership of the partition is gone: whatever a handler still does is discarded
         end
       end
 
@@ -523,13 +524,19 @@ module Async
         @running[task] = part
         return if part.closed || @stop_requested
         resolved = false
+        handled = false
         begin
           @handler.call(record)
-          @processed += 1
+          handled = true
           resolved = true
         rescue StandardError => e
+          # A failure after the partition was lost (a cleanup that raises while the handler is cancelled, a handler
+          # that could not be cancelled) is part of the discarded result: no on_error, no stop.
+          return if part.lost
           resolved = handler_failed(e, record)
         end
+        return if part.lost # the result of a lost partition is discarded, whatever it was
+        @processed += 1 if handled
         if resolved
           part.tracker.done(record.offset)
           resume_if_drained(part)
@@ -659,7 +666,10 @@ module Async
 
       def on_lost(partitions)
         parts = partitions.filter_map {|tp| @partitions.delete(tp)}
-        parts.each {|part| discard(part)}
+        parts.each do |part|
+          part.lost = true # before the handlers are cancelled: what they do from now on is discarded
+          discard(part)
+        end
         # all of them at once: cancelling one partition after the other would wait out CANCEL_GRACE for the handlers
         # that are not cancelled yet
         cancel_tasks(@running.select {|_, owner| parts.include?(owner)}.keys, parts) unless parts.empty?
