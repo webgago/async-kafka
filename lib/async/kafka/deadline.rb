@@ -33,7 +33,7 @@ module Async
         limit = CLOCK.call + remaining
         Async::Task.current.with_timeout(remaining, Expired, message) {yield}
       rescue Expired
-        raise unless CLOCK.call >= limit
+        raise if limit.nil? || CLOCK.call < limit
         raise Exceeded, message
       end
     end

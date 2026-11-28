@@ -187,3 +187,24 @@ describe "Async::Kafka::Retry" do
     expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be >= 0.045
   end
 end
+
+describe "Async::Kafka::Deadline" do
+  it "yields and leaves errors untouched when there is no limit" do
+    Sync do
+      expect(AKR::Deadline.within(nil) {:ok}).to be == :ok
+      expect {AKR::Deadline.within(nil) {raise IOError, "boom"}}.to raise_exception(IOError, message: be == "boom")
+    end
+  end
+
+  it "lets an expiring enclosing deadline unwind through a limitless one" do
+    Sync do
+      error = begin
+        AKR::Deadline.within(0.05, "outer") {AKR::Deadline.within(nil) {sleep 1}}
+      rescue StandardError => e
+        e
+      end
+      expect(error).to be_a(AKR::Deadline::Exceeded)
+      expect(error.message).to be == "outer"
+    end
+  end
+end
