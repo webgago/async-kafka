@@ -57,6 +57,19 @@ describe "Async::Kafka::Security configuration" do
     expect(config_error(protocol: :ssl, ssl: {cert_file: TestPki.pem(:client), key_file: TestPki.pem(:client)})).to be(:include?, "invalid ssl")
   end
 
+  it "refuses a verify: that is not true or false instead of switching verification off" do
+    [nil, "false", 0, :no].each do |value|
+      message = config_error(protocol: :ssl, ssl: {verify: value})
+      expect(message).to be(:include?, "ssl: verify must be true or false")
+    end
+    log = SecLog.new
+    off = build(protocol: :ssl, ssl: {verify: false}, logger: log)
+    expect(off.tls.verify?).to be == false
+    expect(log.text).to be(:include?, "certificate verification is disabled")
+    expect(build(protocol: :ssl, ssl: {verify: true}).tls.verify?).to be == true
+    expect(build(protocol: :ssl, ssl: {}).tls.verify?).to be == true
+  end
+
   it "accepts string keys in the option hashes" do
     security = build(protocol: :sasl_ssl, ssl: {"ca_file" => TestPki.pem(:ca)},
       sasl: {"mechanism" => "plain", "username" => "u", "password" => "p"})

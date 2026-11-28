@@ -29,7 +29,8 @@ module Async
         # ca_file / ca_path::      trust anchors (PEM file / hashed directory); the system trust store when neither is set
         # cert_file / key_file::   client certificate (a chain file is fine) and key for mutual TLS; both or neither
         # key_password::           String or a callable returning it (called once, when the config is built)
-        # verify::                 verify the broker certificate (default true); false logs a warning once
+        # verify::                 verify the broker certificate (default true); must be true or false, anything else
+        #                          (nil included) is a ConfigError; false logs a warning once
         # hostname_verification::  check the certificate against the host name used to connect (default true)
         # min_version::            :TLS1_2 (default) or :TLS1_3
         # ciphers::                OpenSSL cipher list (TLS 1.2 and below), nil = OpenSSL defaults
@@ -46,6 +47,11 @@ module Async
             @hostname_verification = options.fetch(:hostname_verification, true)
             unless [true, false].include?(@hostname_verification)
               raise ConfigError, "ssl: hostname_verification must be true or false"
+            end
+            @verify = options.fetch(:verify, true)
+            unless [true, false].include?(@verify)
+              raise ConfigError, "ssl: verify must be true or false (got #{@verify.inspect}); only an explicit false " \
+                "turns certificate verification off"
             end
             @context = options[:ssl_context] || build_context(options)
             @summary = summarize(options)
@@ -72,7 +78,7 @@ module Async
           def build_context(options)
             context = OpenSSL::SSL::SSLContext.new
             context.min_version = min_version(options.fetch(:min_version, :TLS1_2))
-            context.verify_mode = options.fetch(:verify, true) ? OpenSSL::SSL::VERIFY_PEER : OpenSSL::SSL::VERIFY_NONE
+            context.verify_mode = @verify ? OpenSSL::SSL::VERIFY_PEER : OpenSSL::SSL::VERIFY_NONE
             # Host name verification is done explicitly after the handshake (it also covers IP addresses and
             # does not depend on SNI being set).
             context.verify_hostname = false
