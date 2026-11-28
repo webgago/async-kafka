@@ -171,7 +171,9 @@ module Async
               handle_partition(batch, result)
             else
               error = Errors.exception_for(UNKNOWN_SERVER_ERROR, "#{batch}: the broker's Produce response omitted the partition")
-              fail_batch(batch, error, applied: false)
+              # The broker may have stored the batch without reporting it: an unknown outcome, so an idempotent
+              # producer renews its producer id instead of reusing the sequence number.
+              fail_batch(batch, error, applied: :unknown)
             end
           end
           throttle = response.throttle_time_ms

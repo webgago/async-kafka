@@ -133,6 +133,22 @@ describe "Async::Kafka::Producer delivery" do
       end
     end
 
+    it "with idempotence treats a Produce response that omits the partition as an unknown outcome (new producer id)" do
+      pt_run(topics: {"t" => 1}) do |producer, broker|
+        first = true
+        broker.produce_hook = lambda do |call|
+          next nil unless first
+          first = false
+          call.partitions.each {|pc| broker.directory.append(pc.topic, pc.partition, pc.batches)} # stored...
+          PK::Protocol::Messages::ProduceResponse.new(responses: [], throttle_time_ms: 0)       # ...but not reported
+        end
+        expect(pt_outcome {producer.produce_sync("t", "a", timeout: 3)}).to be_a(PK::Error)
+        report = pt_outcome {producer.produce_sync("t", "b", timeout: 3)}
+        expect(report).not.to be_a(StandardError)
+        expect(pt_log(broker, "t", 0).map(&:value)).to be == %w[a b] # "b" is really stored, not swallowed as a duplicate
+      end
+    end
+
     it "with idempotence resends with the same sequence and the broker's duplicate detection stores it once" do
       pt_run(topics: {"t" => 1}) do |producer, broker|
         pt_script(broker, FakeBroker::ApplyThenDisconnect.new)
