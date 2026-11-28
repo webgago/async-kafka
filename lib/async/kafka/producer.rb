@@ -116,6 +116,9 @@ module Async
         positive!(:retry_backoff, retry_backoff)
         positive!(:retry_backoff_max, retry_backoff_max)
         positive!(:metadata_wait, metadata_wait, allow_zero: true)
+        unless owner_check_interval.is_a?(Numeric) && owner_check_interval.positive?
+          raise ArgumentError, "owner_check_interval must be a positive number (got #{owner_check_interval.inspect})"
+        end
         positive!(:retries, retries, allow_zero: true)
         positive!(:max_block, max_block, allow_zero: true) unless max_block.nil?
         @max_message_bytes = max_message_bytes || max_batch_bytes
@@ -176,13 +179,10 @@ module Async
         @callbacks = Async::Queue.new
         @callback_task = @parent.async(transient: true, annotation: "kafka producer callbacks") {run_callbacks}
         @root = @parent.async(transient: true, annotation: "kafka producer") {dispatch_loop}
-        unless owner_check_interval.is_a?(Numeric) && owner_check_interval.positive?
-          raise ArgumentError, "owner_check_interval must be a positive number (got #{owner_check_interval.inspect})"
-        end
         # The task that created the producer ended or was stopped without close: stop everything (async would
         # otherwise leave these transient fibers and the sockets running).
         @watch = OwnerWatch.start(@parent, interval: owner_check_interval, annotation: "kafka producer owner") do
-          close(flush: false) unless @closing
+          close(flush: false, wait_callbacks: false) unless @closing
         end
       end
 
@@ -248,7 +248,8 @@ module Async
       # another fiber is already closing). Flushes first (waiting at
       # most `timeout` seconds if given), then stops every producer fiber and closes the connections it opened.
       # `flush: false`, or a flush that timed out, fails what is left with ProducerClosedError.
-      def close(flush: true, timeout: nil)
+      # (`wait_callbacks:` is @api private: the owner watch passes false to abandon a callback that never returns.)
+      def close(flush: true, timeout: nil, wait_callbacks: true)
         if @closing
           # The closer waits for the callback fiber to finish (see #shutdown), so a callback must not wait for it.
           return self if @callback_task.equal?(Async::Task.current?)
@@ -269,7 +270,7 @@ module Async
         ensure
           # Also when this fiber is cancelled (task stop, an outer timeout) while flushing: other closers wait
           # for the shutdown, so it must always happen once `@closing` is set.
-          shutdown
+          shutdown(wait_callbacks: wait_callbacks)
         end
         self
       end
@@ -677,13 +678,15 @@ module Async
 
       # ---- shutdown ----
 
-      def shutdown
+      # `wait_callbacks: false` (the owner is gone: nobody can be waiting for the callbacks) stops the callback
+      # fiber instead of waiting for it, so a callback that never returns cannot keep the sockets open.
+      def shutdown(wait_callbacks: true)
         @closed = true
         @root.stop
         @accumulator.fail_all(@fatal || ProducerClosedError.new("the producer was closed before the record was delivered"))
         @callbacks.close
         unless @callback_task.equal?(Async::Task.current?)
-          @callback_task.wait
+          wait_callbacks ? @callback_task.wait : @callback_task.stop
         end
         @cluster.close if @owns_cluster
       ensure
