@@ -418,7 +418,8 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
             "peak fetch buffer #{peak_buffer} records (limit 60, soft), generation #{generation}, lost #{lost.size}"
         end
         expect(peak_work).to be <= 12
-        expect(peak_buffer).to be <= 60 + 6 * 40
+        # soft: whole producer batches are fetched even when larger than max_partition_fetch_bytes; 6000 records were available
+        expect(peak_buffer).to be <= 1500
         expect(lost).to be == []
         expect(generation).to be == 1
       end
@@ -521,7 +522,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
           topic = ip_topic("m6c-runner", 6)
           total = ip_produce(topic, keys: 30, per_key: 100)
           group = ip_unique("m6c-g-runner")
-          pid, events, out, script = run_runner(topic, group, ["--count", "2", "--jobs", "20", model], ordering: "none", sleep: 0.03)
+          pid, events, out, script = run_runner(topic, group, ["--count", "2", "--jobs", "20", model], ordering: "none", sleep: 0.1)
           begin
             expect(ip_until(60) {ip_events(events).count {|_, _, t| t.start_with?("D ")} >= 1500}).to be == true
             members = ip_members(group)
