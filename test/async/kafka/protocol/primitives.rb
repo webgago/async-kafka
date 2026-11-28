@@ -49,6 +49,12 @@ describe "Protocol primitives" do
     reads("bool true", "01", true, &:bool)
     reads("bool false", "00", false, &:bool)
 
+    it "accepts only true and false as bool" do
+      [nil, 0, 1, "false", "true", :true].each do |bad|
+        expect {wire {|e| e.bool(bad)}}.to raise_exception(Protocol::EncodeError)
+      end
+    end
+
     it "rejects out-of-range values" do
       expect {wire {|e| e.int8(128)}}.to raise_exception(Protocol::EncodeError)
       expect {wire {|e| e.int16(40_000)}}.to raise_exception(Protocol::EncodeError)
@@ -252,6 +258,10 @@ describe "Protocol primitives" do
     # known tag 1, unknown tag 99 (0x63) of one byte
     golden("known plus unknown", "02 01 01 07  63 01 ab") do |e|
       e.tagged_fields({1 => "\x07".b}, {99 => "\xab".b})
+    end
+
+    it "rejects a tag present in both the known and the unknown payloads" do
+      expect {wire {|e| e.tagged_fields({1 => "a"}, {1 => "b"})}}.to raise_exception(Protocol::EncodeError, message: be =~ /tag 1/)
     end
 
     it "skips unknown tagged fields and preserves them" do
