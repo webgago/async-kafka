@@ -45,7 +45,7 @@ module Async
           unless security.is_a?(Security)
             raise ConfigError, "security: must be an Async::Kafka::Security (got #{security.class})"
           end
-          if security_protocol || ssl || sasl
+          if !security_protocol.nil? || ssl || sasl
             raise ConfigError, "pass either security: or security_protocol:/ssl:/sasl:, not both"
           end
           return security
@@ -53,7 +53,7 @@ module Async
         if security_protocol.nil? && ssl.nil? && sasl.nil?
           return new(logger: logger)
         end
-        new(protocol: security_protocol || DEFAULT, ssl: ssl, sasl: sasl, logger: logger)
+        new(protocol: security_protocol.nil? ? DEFAULT : security_protocol, ssl: ssl, sasl: sasl, logger: logger)
       end
 
       def tls? = @protocol == :ssl || @protocol == :sasl_ssl

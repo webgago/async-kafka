@@ -83,6 +83,16 @@ describe "Async::Kafka::Security configuration" do
     expect(log.text).to be(:include?, "host name verification is disabled")
   end
 
+  it "applies the default protocol only for nil: false and other invalid values raise ConfigError" do
+    expect(AKS::Security.resolve(security_protocol: nil).plaintext?).to be == true
+    [false, 0, "", :bogus].each do |bad|
+      expect(sec_outcome {AKS::Security.resolve(security_protocol: bad)}).to be_a(AKS::ConfigError)
+    end
+    expect(sec_outcome {AKS::Cluster.new(bootstrap_servers: "127.0.0.1:1", security_protocol: false)}).to be_a(AKS::ConfigError)
+    security = build(protocol: :plaintext)
+    expect(sec_outcome {AKS::Security.resolve(security: security, security_protocol: false)}).to be_a(AKS::ConfigError)
+  end
+
   it "resolves a ready Security object, and refuses to mix it with inline options" do
     security = build(protocol: :sasl_plaintext, sasl: sec_sasl(mechanism: :plain))
     expect(AKS::Security.resolve(security: security)).to be(:equal?, security)
