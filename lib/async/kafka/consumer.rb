@@ -383,6 +383,9 @@ module Async
 
       def paused = @fetcher.paused
 
+      # The partitions that have fetched records waiting for `poll` (no I/O).
+      def buffered_partitions = @fetcher.positions.states.reject {|state| state.buffer.empty?}.map(&:tp)
+
       # Up to `max_records` records, partitions interleaved fairly and each partition in offset order. Waits at
       # most `timeout` seconds for the first record (0 does not wait); returns [] on timeout. Raises the error of
       # a partition that failed (see Fetcher), ConsumerClosedError once the consumer is closed.
