@@ -191,9 +191,11 @@ Milestones 2 and 3 are independent and can run in parallel.
   injected clock. (3) `commit` while the member is not in a generation (joining, syncing, ...) raises
   `CommitFailedError` at once instead of queueing behind the JoinGroup on the same connection (the broker answers a
   connection's requests in order, so it would time out and close the connection). (4) A transient fiber outlives a
-  stopped parent in async 2.x (children are re-parented), so the heartbeat and member fibers check that their parent is
-  still the creating task and abandon the membership (no LeaveGroup) when it is not; the broker's session timeout
-  then evicts the member. (5) No `unsubscribe`.
+  stopped parent in async 2.x (children are re-parented), so `OwnerWatch` (one fiber per Consumer and per Producer,
+  `owner_check_interval`, default 1 s) notices that the creating task is gone and shuts everything down (group member:
+  no LeaveGroup, the broker's session timeout evicts it; producer: `close(flush: false)`); the heartbeat and member
+  fibers also check, which is faster. Covered by `test/async/kafka/owner_gone.rb`. (5) `unsubscribe` was added
+  afterwards (same rules as `close`).
 - Positions: `Fetcher#assign(tps, offsets, hold: true)` adds partitions that are not fetched until `release` (the
   `on_assigned` callback runs in between and may seek); `hold` stops fetching and drops buffers but keeps positions
   (used while revoking). Only "committable" positions (moved by `poll` or set by `seek`) are auto-committed, never a
@@ -209,7 +211,7 @@ Milestones 2 and 3 are independent and can run in parallel.
   false)` if it committed itself); it must turn off `enable_auto_commit` for `commit: :batch`/`:message`. It needs a
   per-partition `take` from `Positions` and a hook to learn about assignment changes (`Fetcher#assignment_changed`
   already wakes polls; `on_assigned`/`on_revoked` are the natural places to start and stop per-partition workers).
-- Not done: cooperative/sticky assignors, rack-aware assignment, pattern subscriptions, `unsubscribe`, KIP-848,
+- Not done: cooperative/sticky assignors, rack-aware assignment, pattern subscriptions, KIP-848,
   follower fetching, LeaveGroup reasons beyond a fixed text, a per-consumer compression registry.
 
 ## 7. Unverified

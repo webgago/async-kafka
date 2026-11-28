@@ -218,6 +218,7 @@ Sync do
   consumer.generation; consumer.member_id; consumer.group_state   # introspection (:stable, :rebalancing, ...)
   consumer.committed([["orders", 0]])    # => {["orders", 0] => 42 or nil}, via OffsetFetch
   consumer.commit(sync: false).wait      # asynchronous commit: a CommitHandle, never raises into the caller
+  consumer.unsubscribe                   # on_revoked, commit (auto-commit), LeaveGroup, drop the assignment; reusable
   consumer.close                         # on_revoked, commit (auto-commit), LeaveGroup; idempotent, any fiber
 end
 ```
@@ -255,13 +256,18 @@ end
   gets its partitions back without a rebalance (unless it is the group leader: the broker then rebalances once).
   Static members do not send LeaveGroup on close unless `leave_on_close: true`. A second consumer with the same
   id fences the first one (fatal for it).
-* **Abrupt death.** If the task that created the consumer is stopped without `close`, the heartbeat notices and the
-  consumer abandons the membership without LeaveGroup; the broker evicts it after `session_timeout`.
+* **`unsubscribe`** follows the rules of `close` (callbacks, commit with auto-commit, LeaveGroup except for static
+  members without `leave_on_close`), clears the subscription and the assignment (also a manual one), and leaves the
+  consumer ready for a new `subscribe` or `assign`; `poll` returns `[]` meanwhile. Idempotent; not from a callback.
+* **Abrupt death.** async moves the transient children of a stopped task to its parent instead of stopping them, so
+  `Consumer` and `Producer` watch their creating task (every `owner_check_interval` seconds, default 1): if it was
+  stopped or ended without `close`, all fibers and sockets are shut down (a group member without LeaveGroup, so the
+  broker evicts it after `session_timeout`; a producer fails what is pending with `ProducerClosedError`).
 * Protocol versions: FindCoordinator v4, JoinGroup v7, SyncGroup v5, Heartbeat v4, LeaveGroup v4, OffsetCommit v8,
   OffsetFetch v8 (with `require_stable`), each negotiated down for older brokers. Subscriptions are written as
   consumer protocol v0; assignments of any version up to 3 are read.
 * Not yet: cooperative and sticky assignors, rack awareness, the `commit:` modes and `ordering:` (milestone 6c), the
-  new group protocol (KIP-848), `unsubscribe`, pattern subscriptions.
+  new group protocol (KIP-848), pattern subscriptions.
 
 ## Tests
 
