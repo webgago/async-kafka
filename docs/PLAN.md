@@ -88,8 +88,8 @@ Each runs in its own worktree under `.worktrees/`. Nothing is pushed without app
 3. RecordBatch v2 and CRC-32C, compared against `kafka-dump-log` output.
 4. Connection, ApiVersions and Metadata: first contact with a real broker. **Done** (see notes below).
 5. Producer MVP, then idempotence. **Done** (see notes below).
-6. Consumer MVP (manual assignment, **6a done**, see notes below), then groups (classic eager protocol, **6b done**, see notes below), then `commit:` and `ordering:` plus the runner integration (6c).
-7. Runner integration and `examples/consume.rb`, tested with `--forked` and `--threaded`.
+6. Consumer MVP (manual assignment, **6a done**, see notes below), then groups (classic eager protocol, **6b done**, see notes below), then `commit:` and `ordering:` plus the runner integration (**6c done**, see notes below).
+7. Runner integration and `examples/consume.rb`, tested with `--forked` and `--threaded`. **Done in 6c.**
 8. Compression, TLS and SASL.
 9. KIP-848 (new group protocol), then cooperative-sticky rebalancing if needed.
 10. Transactions and admin.
@@ -217,6 +217,41 @@ Milestones 2 and 3 are independent and can run in parallel.
   already wakes polls; `on_assigned`/`on_revoked` are the natural places to start and stop per-partition workers).
 - Not done: cooperative/sticky assignors, rack-aware assignment, pattern subscriptions, KIP-848,
   follower fetching, LeaveGroup reasons beyond a fixed text, a per-consumer compression registry.
+
+### Milestone 6c notes (processing layer, runner integration)
+
+- Layout: `Processor` (`processor.rb`; `Async::Kafka.consume` is `Processor.new(...).run`) / `Processing::OffsetTracker`
+  (pure: delivered offsets, done/skip/fail, watermark = lowest unfinished delivered offset or last delivered + 1;
+  holes never block it) / `Processing::CommitPolicy` (`BatchCommit`, `MessageCommit`, injectable clock) /
+  `runner.rb` (optional, `Runner::JobExtension` included into `Async::Runner::Job`).
+- Fibers (children of the task that calls `run`): a dispatcher (`poll`, route into per-partition/per-key lanes), a
+  scheduler (round-robin over lanes with work, one message per slot through the `spawn` hook, so a blocking hook
+  such as the runner's `--jobs` semaphore blocks only the scheduler, never the poll loop), a commit loop. Handler
+  tasks are whatever the hook creates. `stop` only sets a flag; the fiber in `run` shuts down (also when `run` is
+  cancelled: the work is in an `ensure`, which async allows to block, verified with the real runner).
+- Commits are serialised (one request in flight, offsets read when it is sent). `:message` mode is "due as soon as
+  anything finished", so load coalesces commits; `:batch` is interval/threshold. Revoke: drop queued, await running
+  handlers (80% of rebalance_timeout, then cancel), sync commit, only then return from the callback. Lost: cancel,
+  discard, no commit. A commit refused with CommitFailedError is counted and dropped (the group redelivers).
+- Backpressure: poll only while queued + running < `max_queued_records`, in small polls (the consumer serves partitions
+  round-robin per call); `Consumer#keepalive!` (new, with `auto_commit?`, `rebalance_timeout`, `max_poll_interval`,
+  `buffered_partitions`) while saturated; poll timeout and keepalive are capped at max_poll_interval / 4. A full
+  lane is paused only while another partition has fetched records waiting (a pause drops the fetch buffer and a
+  resumed partition waits for the broker's current Fetch: pausing unconditionally cost ~7x throughput in the live
+  run). The consumer's fetch buffer bound is soft (one response per partition, up to `max_partition_fetch_bytes`).
+- Decisions: null keys with `ordering: :key` are one serial lane per partition (same key in different partitions is
+  not ordered); the error raised from `run` is the original exception object, extended with `MessageFailure`
+  (`kafka_topic/partition/offset`); an error raised by `on_error` is logged and the original error is raised;
+  `ASYNC_KAFKA_COMMIT` is honoured only when the script passes no `commit:` (and wins over `kafka_defaults`).
+- Runner: signals reach the `run` block as `Async::Cancel` (the controller sends SIGINT to instances; forked, threaded
+  and hybrid alike); `consume` drains/commits/leaves in its `ensure` before the job's `rescue_from Interrupt` runs.
+  Handler errors go to `Job#handle_exception` through `on_error`, so a matching `rescue_from` means "handled".
+  async-runner 0.2.0 (`job_id`) is on GitHub, not on rubygems (0.1.2), hence the optional `:runner` group in `gems.rb`.
+- Needs from async-runner: nothing required. A `--commit` CLI flag (or a generic `-o key=value` passthrough to the
+  script) would need a change there; the environment variable covers it meanwhile. Note `Job#async` makes the handler
+  tasks children of the calling task (Barrier without a parent), which is why the scheduler outlives the handlers.
+- Not done (remaining milestones): KIP-848, cooperative-sticky rebalancing (revokes are eager), TLS/SASL, compression
+  gems (snappy/lz4/zstd), transactions and admin.
 
 ## 7. Unverified
 
