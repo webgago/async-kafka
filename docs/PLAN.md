@@ -238,6 +238,8 @@ Milestones 2 and 3 are independent and can run in parallel.
   `buffered_partitions`) while saturated; poll timeout and keepalive are capped at max_poll_interval / 4. A full
   lane is paused only while another partition has fetched records waiting (a pause drops the fetch buffer and a
   resumed partition waits for the broker's current Fetch: pausing unconditionally cost ~7x throughput in the live
+  run). `max_outstanding_records` (default max(10_000, 2 x max_queued_records)) also pauses a partition whose
+  tracker holds that many delivered offsets past a blocked watermark (`:key`/`:none`), resuming at half.
   run). The consumer's fetch buffer bound is soft (one response per partition, up to `max_partition_fetch_bytes`).
 - Decisions: null keys with `ordering: :key` are one serial lane per partition (same key in different partitions is
   not ordered); the error raised from `run` is the original exception object, extended with `MessageFailure`

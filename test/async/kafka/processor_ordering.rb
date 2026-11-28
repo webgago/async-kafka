@@ -112,4 +112,67 @@ describe "Async::Kafka::Processor: ordering and concurrency" do
       consumer.close
     end
   end
+
+  describe "offsets retained behind one blocked handler" do
+    TRACKER_TOTAL = 1500
+    TRACKER_LIMIT = 100
+
+    # Runs `ordering` over one partition whose first message blocks until released; yields once the partition is paused.
+    def blocked_first_message(ordering, **fill)
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+        pt_fill(broker, {0 => TRACKER_TOTAL}, **fill)
+        processor = pt_processor(broker, "p1", concurrency: 4, ordering: ordering, commit: :message,
+          max_outstanding_records: TRACKER_LIMIT)
+        release = Async::Condition.new
+        task = pt_start(processor) {|m| release.wait if m.offset.zero?}
+        expect(ct_until(10) {processor.stats.paused == [["t", 0]] && processor.in_flight == 1 && processor.queued.zero?}).to be == true
+        stats = processor.stats
+        expect(stats.watermarks[["t", 0]]).to be == 0
+        # everything but the stuck message finished, yet the backlog stays near the limit (a poll batch of overshoot)
+        expect(stats.delivered).to be <= TRACKER_LIMIT + 8
+        expect(stats.processed).to be == stats.delivered - 1
+        yield processor, coordinator, release
+        processor.stop
+        task.wait
+      end
+    end
+
+    it "pauses the partition at max_outstanding_records with ordering: :none and drains once the handler finishes" do
+      blocked_first_message(:none) do |processor, coordinator, release|
+        release.signal
+        expect(ct_until(10) {processor.stats.processed == TRACKER_TOTAL}).to be == true
+        expect(ct_until(10) {pt_offsets(coordinator).values == [TRACKER_TOTAL]}).to be == true
+        expect(processor.stats.paused).to be == []
+      end
+    end
+
+    it "does the same with ordering: :key when one key is stuck" do
+      blocked_first_message(:key, key: ->(_p, i) {i.zero? ? "stuck" : "k#{i % 7}"}) do |processor, coordinator, release|
+        release.signal
+        expect(ct_until(10) {processor.stats.processed == TRACKER_TOTAL}).to be == true
+        expect(ct_until(10) {pt_offsets(coordinator).values == [TRACKER_TOTAL]}).to be == true
+      end
+    end
+
+    it "does not pause the default :partition ordering for outstanding offsets" do
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+        pt_fill(broker, {0 => 300})
+        processor = pt_processor(broker, "p1", concurrency: 2, max_outstanding_records: 20, max_queued_records: 10, max_lane_records: 10)
+        task = pt_start(processor) {|_m| nil}
+        expect(ct_until(10) {pt_offsets(coordinator).values == [300]}).to be == true
+        processor.stop
+        task.wait
+      end
+    end
+
+    it "validates max_outstanding_records" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events|
+        [0, -1, 1.5, "10"].each do |value|
+          error = ct_outcome {pt_processor(broker, "p1", max_outstanding_records: value)}
+          expect(error).to be_a(Async::Kafka::ConfigError)
+          expect(error.message).to be(:include?, "max_outstanding_records")
+        end
+      end
+    end
+  end
 end
