@@ -656,9 +656,15 @@ module Async
           @policy.committed!
           offsets = collect_offsets(tps)
           next {} if offsets.empty?
+          # the partition objects the offsets were read from: the response can arrive after the partition was lost and
+          # assigned again (on_assigned cleared @committed), and must not repopulate it for the new assignment
+          issued = @partitions.slice(*offsets.keys)
           begin
             stored = @consumer.commit(offsets, sync: true)
-            @committed.merge!(stored)
+            stored.each do |tp, offset|
+              part = issued[tp]
+              @committed[tp] = offset if part && !part.lost && @partitions[tp].equal?(part)
+            end
             @commits += 1
             stored
           rescue CommitFailedError => e
