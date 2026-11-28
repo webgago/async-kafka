@@ -363,8 +363,17 @@ queued, commits, committed_offsets, watermarks, paused) is for tests and operato
 
 ### With async-runner (optional)
 
-`require "async/kafka/runner"` (the core gem does not depend on async-runner; add `gem "async-runner"`) adds
-`consume` and `kafka_defaults` to the script DSL of [async-runner](https://github.com/webgago/async-runner):
+`require "async/kafka/runner"` (the core gem does not depend on async-runner; it needs async-runner 0.2.0 or newer, which is not on RubyGems yet, so add it from GitHub, see below) adds
+`consume` and `kafka_defaults` to the script DSL of [async-runner](https://github.com/webgago/async-runner).
+The newest async-runner on RubyGems (0.1.2) does not have the `job_id` support that `consume` needs and fails when it
+starts, so until 0.2.0 is released add the GitHub version to your `Gemfile`:
+
+```ruby
+gem "async-kafka"
+gem "async-runner", github: "webgago/async-runner" # >= 0.2.0; the 0.1.x gems on RubyGems are too old
+```
+
+A script then looks like this:
 
 ```ruby
 #!/usr/bin/env -S bundle exec async-runner run -f
