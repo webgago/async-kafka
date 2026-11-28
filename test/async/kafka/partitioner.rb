@@ -96,6 +96,23 @@ describe "Async::Kafka::Partitioner" do
       expect(choose(PART::Default.new, available: [])).to be(:between?, 0, 2)
     end
 
+    it "abandons a sticky partition that lost its leader" do
+      partitioner = PART::Default.new
+      expect(choose(partitioner, count: 2, available: [0, 1])).to be == 0
+      expect(choose(partitioner, count: 2, available: [0, 1])).to be == 0
+      # partition 0 lost its leader: only 1 can take records, and the choice sticks to it from now on
+      expect(choose(partitioner, count: 2, available: [1])).to be == 1
+      expect(choose(partitioner, count: 2, available: [1])).to be == 1
+      # partition 0 is back, but 1 is still the sticky one until its batch is sealed
+      expect(choose(partitioner, count: 2, available: [0, 1])).to be == 1
+    end
+
+    it "keeps the sticky partition while no partition at all has a leader" do
+      partitioner = PART::Default.new
+      sticky = choose(partitioner, count: 2, available: [0, 1])
+      expect(choose(partitioner, count: 2, available: [])).to be == sticky
+    end
+
     it "works with a single partition" do
       partitioner = PART::Default.new
       3.times do
