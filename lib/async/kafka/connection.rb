@@ -89,6 +89,8 @@ module Async
         @session_lifetime_ms = 0
         @reauthentications = 0
         @reauthenticating = false
+        @authenticated_at = nil
+        @reauth_deadline = nil
         @admitted = 0
         @parked = []
         @drained = Async::Condition.new
@@ -193,6 +195,7 @@ module Async
         @session_lifetime_ms = @authenticator.authenticate(@versions) do |message, version|
           perform(message, version, nil, gated: false)
         end
+        schedule_reauthentication
         @logger.debug("kafka #{address}") {"authenticated with SASL #{@authenticator.mechanism_name}"}
       end
 
@@ -437,13 +440,23 @@ module Async
 
       def reauth_loop
         while @session_lifetime_ms.positive? && !@closed
-          Async::Task.current.sleep(reauth_delay)
+          wait = @reauth_deadline - monotonic_now
+          Async::Task.current.sleep(wait) if wait.positive? # no yield when already due: nothing slips in unauthenticated
           reauthenticate
         end
       rescue StandardError => e
         terminate(ConnectionClosedError.new("re-authentication of #{address} failed unexpectedly: #{e.class}: #{e.message}",
           host: @host, port: @port))
       end
+
+      # The broker's session starts when the authentication succeeds, so the next one is due a jittered fraction of
+      # the lifetime after that moment, not after whatever (replaying parked requests) happens to follow it.
+      def schedule_reauthentication
+        @authenticated_at = monotonic_now
+        @reauth_deadline = @authenticated_at + reauth_delay
+      end
+
+      def monotonic_now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
       def reauth_delay
         low = REAUTH_FRACTION.begin
@@ -460,6 +473,7 @@ module Async
         @session_lifetime_ms = @authenticator.authenticate(@versions) do |message, version|
           perform(message, version, nil, gated: false)
         end
+        schedule_reauthentication # before the replay: a slow replay must not push the next one past the session
         @reauthentications += 1
         @logger.debug("kafka #{address}") {"re-authenticated with SASL #{@authenticator.mechanism_name}"}
         replay_parked

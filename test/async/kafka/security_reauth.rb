@@ -210,4 +210,50 @@ describe "Async::Kafka re-authentication (KIP-368)" do
       pool_cluster.close
     end
   end
+
+  describe "schedule after a slow replay of parked requests" do
+    LIFETIME_MS = 1000 unless defined?(LIFETIME_MS)
+
+    it "re-authenticates before the session the last authentication started expires" do
+      sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: LIFETIME_MS, enforce_expiry: true)
+      FakeBroker.run(topics: {"a" => 1}, sasl: sasl) do |broker|
+        broker.on(3) do |request|
+          name = request.message.topics.to_a.map(&:name).first.to_s
+          if name == "slow"
+            next FakeBroker::Delay.new(0.1, nil) # keeps the drain open while the parked requests arrive
+          elsif name.start_with?("p")
+            next FakeBroker::Delay.new(0.3, nil) # each parked request takes 0.3s; max_in_flight 1 serialises them
+          end
+          broker.send(:metadata, request)
+        end
+        security = AKS::Security.new(protocol: :sasl_plaintext, sasl: sec_sasl(mechanism: :plain))
+        conn = sec_connection(broker, security: security, random: PinnedRandom.new, max_in_flight: 1).connect
+        started = sec_now
+        sleep 0.8 # re-authentication is due at 0.85 s
+        slow = Async::Task.current.async {conn.request(sec_metadata_request("slow"))}
+        expect(sec_until(2) {conn.reauthenticating?}).to be == true
+        parked = Array.new(4) do |i|
+          task = Async::Task.current.async {conn.request(sec_metadata_request("p#{i}"))}
+          sleep 0.002
+          task
+        end
+        slow.wait
+        parked.each(&:wait) # the replay takes about 4 x 0.3 s: far more than the 15% margin of the lifetime
+        errors = []
+        # steady traffic from here on: a request that reaches the broker after the session expired is refused
+        while sec_now - started < 3.2
+          outcome = sec_outcome {conn.request(sec_metadata_request("ok"))}
+          errors << outcome.class if outcome.is_a?(Exception)
+          sleep 0.02
+        end
+        expect(sasl.events.select {|e| e.first == :expired}).to be == []
+        expect(errors.tally).to be == {}
+        # the next authentication is due from the moment the last one succeeded, so it follows the replay at once
+        # instead of one more jittered lifetime later
+        expect(sasl.authentications.size).to be >= 3
+        expect(conn.reauthentications).to be >= 2
+        conn.close
+      end
+    end
+  end
 end
