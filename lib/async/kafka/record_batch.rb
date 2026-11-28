@@ -90,6 +90,10 @@ module Async
         #
         # Record offsets default to base_offset + index; timestamps default to the current time. Returns a
         # binary String ready to place in a Produce request.
+        #
+        # With timestamp_type: :log_append_time the deltas are encoded as given and MaxTimestamp is the latest record
+        # timestamp, but decoding reports MaxTimestamp for every record (as Kafka does for broker-stamped batches), so
+        # per-record timestamps only survive a round trip for :create_time batches.
         def build(records, base_offset: 0, compression: :none, timestamp_type: :create_time, producer_id: -1,
                   producer_epoch: -1, base_sequence: -1, transactional: false, control: false,
                   partition_leader_epoch: -1, registry: Compression.default)
@@ -211,14 +215,16 @@ module Async
           payload = registry.decompress(codec_id, payload, max_size: max_size) unless codec_id.zero?
           raise Protocol::DecodeError, "negative record count #{count}" if count < 0
 
-          records = decode_records(payload, count, base_offset, base_ts)
+          # As in Apache Kafka, every record of a LogAppendTime batch carries the batch MaxTimestamp, whatever its delta.
+          log_append_time = (attrs & TIMESTAMP_TYPE_FLAG).zero? ? nil : max_ts
+          records = decode_records(payload, count, base_offset, base_ts, log_append_time)
           new(base_offset: base_offset, partition_leader_epoch: leader_epoch, crc: stored_crc, attributes: attrs,
               last_offset_delta: last_delta, base_timestamp: base_ts, max_timestamp: max_ts,
               producer_id: producer_id, producer_epoch: producer_epoch, base_sequence: base_seq,
               records: records, compression: registry.name_for(codec_id), bytesize: total)
         end
 
-        def decode_records(payload, count, base_offset, base_ts)
+        def decode_records(payload, count, base_offset, base_ts, log_append_time = nil)
           dec = Protocol::Decoder.new(payload)
           # Each record needs at least a length byte and 6 more, so a larger count can only be corrupt.
           raise Protocol::DecodeError, "record count #{count} exceeds payload size" if count > dec.remaining
@@ -243,7 +249,7 @@ module Async
             unless dec.pos - start == len
               raise Protocol::DecodeError, "record length mismatch (declared #{len}, parsed #{dec.pos - start})"
             end
-            Record.new(offset: base_offset + off_delta, timestamp: base_ts + ts_delta, key: key, value: value, headers: headers.freeze)
+            Record.new(offset: base_offset + off_delta, timestamp: log_append_time || base_ts + ts_delta, key: key, value: value, headers: headers.freeze)
           end.freeze
         end
 
