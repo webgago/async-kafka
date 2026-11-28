@@ -930,6 +930,22 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
         end
       end
 
+      it "close shares one close_timeout between a stalled async commit and a blocked on_revoked" do
+        gt_run(topics: {"t" => 1}) do |broker, coordinator, events, _task|
+          consumer = gt_consumer(broker, "c1", enable_auto_commit: false, api_timeout: 30, close_timeout: 0.3,
+            rebalance_timeout: 30)
+          gt_subscribe(consumer, "c1", events, on_revoked: ->(_parts) {sleep 30})
+          expect(gt_stable(consumer, count: 1)).to be == true
+          coordinator.fail(8, 15, times: 10_000) # COORDINATOR_NOT_AVAILABLE: the async commit keeps retrying
+          consumer.commit({["t", 0] => 1}, sync: false)
+          expect(ct_until {coordinator.request_count(8) >= 1}).to be == true
+          started = now
+          consumer.close
+          # the commit wait uses the whole budget; the final steps must not start a second one (that took 2 x 0.3)
+          expect(now - started).to be < 0.5
+        end
+      end
+
       it "unsubscribe gives up at close_timeout instead of continuing into LeaveGroup" do
         gt_run(topics: {"t" => 1}) do |broker, coordinator, events, _task|
           consumer = gt_consumer(broker, "c1", close_timeout: 0.2, rebalance_timeout: 5)

@@ -433,8 +433,10 @@ module Async
         begin
           # Like Java, give the commits that are still running a chance to finish (they carry what the application
           # asked for, and must not land after the final commit); whatever is left is cancelled.
-          settle_async_commits(wait: true)
-          @member&.close(commit: commit)
+          # One absolute deadline for both steps: close_timeout is the bound of the whole close, like Java's close(Timer).
+          deadline = MONOTONIC_CLOCK.call + @group.close_timeout if @group
+          settle_async_commits(wait: true, deadline: deadline)
+          @member&.close(commit: commit, deadline: deadline)
         ensure
           @closed = true
           @closing = false
@@ -461,14 +463,14 @@ module Async
         @cluster.close if @owns_cluster
       end
 
-      # Waits (at most close_timeout seconds, when `wait`) for the asynchronous commits that are still running, then
-      # stops the rest and finishes their handles with ConsumerClosedError, so nothing of a closed consumer keeps
-      # retrying or writes offsets later.
-      def settle_async_commits(wait:)
+      # Waits (until `deadline`, a MONOTONIC_CLOCK reading; default close_timeout from now, when `wait`) for the
+      # asynchronous commits that are still running, then stops the rest and finishes their handles with
+      # ConsumerClosedError, so nothing of a closed consumer keeps retrying or writes offsets later.
+      def settle_async_commits(wait:, deadline: nil)
         return if @async_commits.empty?
         pending = @async_commits.dup
         if wait
-          deadline = MONOTONIC_CLOCK.call + @group.close_timeout
+          deadline ||= MONOTONIC_CLOCK.call + @group.close_timeout
           pending.each_value do |handle|
             left = deadline - MONOTONIC_CLOCK.call
             break if left <= 0

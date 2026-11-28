@@ -5,6 +5,7 @@ require "console"
 
 require_relative "../../errors"
 require_relative "../../retry"
+require_relative "../../deadline"
 require_relative "../../wakeup"
 require_relative "../../protocol"
 require_relative "../assignors"
@@ -239,9 +240,10 @@ module Async
             end
           end
 
-          # Stops the member: callbacks, commit and LeaveGroup (bounded by close_timeout), then its fibers.
+          # Stops the member: callbacks, commit and LeaveGroup (bounded by close_timeout, or by `deadline`, a
+          # Deadline::CLOCK reading, when the caller already spent part of it), then its fibers.
           # Idempotent; callable from any fiber, including from inside a callback.
-          def close(commit:)
+          def close(commit:, deadline: nil)
             return if @closing
             @closing = true
             return unless Async::Task.current?
@@ -251,7 +253,7 @@ module Async
             midway = %i[joining syncing].include?(@state)
             @task.stop unless in_member || @task.nil?
             @coordinator.drop_connection! if midway && !in_member
-            final_steps(commit)
+            final_steps(commit, deadline)
           ensure
             @state = :closed if @closing && @state != :failed
           end
@@ -718,10 +720,12 @@ module Async
             Console.warn(self, "LeaveGroup of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
           end
 
-          def final_steps(commit)
+          def final_steps(commit, deadline = nil)
             return if @state == :failed
             commit = @group.enable_auto_commit if commit.nil?
-            Async::Task.current.with_timeout(@group.close_timeout, CallbackTimeout) do
+            left = deadline ? deadline - Deadline::CLOCK.call : @group.close_timeout
+            raise CallbackTimeout if left <= 0 # the earlier steps of close used all of close_timeout
+            Async::Task.current.with_timeout(left, CallbackTimeout) do
               if @mode == :subscribed
                 joined = COMMIT_STATES.include?(@state) && @generation >= 0
                 partitions = @fetcher.positions.assignment
