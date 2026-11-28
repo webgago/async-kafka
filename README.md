@@ -303,7 +303,7 @@ markers) never hold it back.
 
 **Concurrency and backpressure.** At most `concurrency` handlers run (default 100); the dispatcher polls only while
 fewer than `max_queued_records` (2 x concurrency) messages are queued or running, a partition whose queue reached
-`max_lane_records` is paused until it drains, and the consumer's fetch buffer is capped (`max_buffered_records`, 4 x
+`max_lane_records` is paused until it drains (only while another partition has fetched records waiting for room: pausing drops the fetch buffer), and the consumer's fetch buffer is capped (`max_buffered_records`, 4 x
 `max_queued_records`). While nothing is polled the processor calls `Consumer#keepalive!`, so a busy handler never
 exceeds `max_poll_interval` (the heartbeat is independent anyway). `spawn: ->(&block) {...}` replaces the internal
 semaphore: run the block as a concurrent task and block the caller while your own limit is reached.

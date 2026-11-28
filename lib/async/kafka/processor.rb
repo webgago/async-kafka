@@ -60,7 +60,8 @@ module Async
     #
     # Backpressure: the dispatcher polls only while fewer than `max_queued_records` (default 2 x concurrency) messages are
     # queued or running; a partition with `max_lane_records` messages queued is paused (and resumed when its queue
-    # drained to half), so one slow partition cannot take the whole budget. While nothing is polled the dispatcher calls
+    # drained to half) while another partition has fetched records waiting for room, so one slow partition cannot
+    # take the whole budget. While nothing is polled the dispatcher calls
     # `Consumer#keepalive!` every `keepalive_interval` seconds, so `max_poll_interval` is never hit by a busy handler;
     # the heartbeat is independent anyway (see Consumer). The consumer's own fetch buffer is capped too
     # (`max_buffered_records`, default 4 x max_queued_records).
@@ -148,6 +149,8 @@ module Async
         raise ConfigError, "spawn must respond to #call (a block runs as a concurrent task)" unless spawn.nil? || spawn.respond_to?(:call)
         @max_queued = max_queued_records || 2 * concurrency
         positive_integer!(:max_queued_records, @max_queued)
+        # small polls: `poll` serves partitions round-robin per call, so the queue fills evenly instead of one lane at a time
+        @poll_batch = [[@max_queued / 8, 1].max, 500].min
         @max_lane = max_lane_records || [@max_queued / 2, 1].max
         positive_integer!(:max_lane_records, @max_lane)
         @callbacks = {on_assigned: on_assigned, on_revoked: on_revoked, on_lost: on_lost}
@@ -381,11 +384,12 @@ module Async
         until @stop_requested
           free = @max_queued - (@queued + @in_flight)
           if free <= 0
+            @partitions.each_value {|part| pause_if_full(part)}
             @consumer.keepalive!
             @capacity.wait(@keepalive_interval)
             next
           end
-          records = @consumer.poll(timeout: @poll_timeout, max_records: [free, 500].min)
+          records = @consumer.poll(timeout: @poll_timeout, max_records: [free, @poll_batch].min)
           route(records) unless records.empty?
         end
       rescue ConsumerClosedError
@@ -425,6 +429,9 @@ module Async
 
       def pause_if_full(part)
         return if part.paused || part.closed || part.queued < @max_lane
+        # pausing drops the partition's fetch buffer and refetching costs a round trip: only worth it when another
+        # partition has fetched records that wait for room in the queue
+        return unless @consumer.buffered_partitions.any? {|tp| tp != part.tp}
         part.paused = true
         @consumer.pause(part.tp)
       rescue ArgumentError
