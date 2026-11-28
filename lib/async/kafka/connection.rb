@@ -560,7 +560,8 @@ module Async
         released = 0
         until @parked.empty?
           @slot_freed.wait while @semaphore.blocking? && !@closed
-          return false if released.positive? && monotonic_now >= @reauth_deadline
+          # (a session without expiry has no deadline to respect: one re-authentication, then the whole backlog)
+          return false if released.positive? && @session_lifetime_ms.positive? && monotonic_now >= @reauth_deadline
           ticket = @parked.shift or break # (a parked caller may have given up while we waited for a slot)
           ticket.go << :go
           ticket.written.pop

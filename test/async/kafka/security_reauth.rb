@@ -366,4 +366,46 @@ describe "Async::Kafka re-authentication (KIP-368)" do
       end
     end
   end
+
+  describe "a re-authentication that ends the session lifetime (0 = no expiry)" do
+    def reauths_with_parked(lifetime_after)
+      lifetimes = [500]
+      sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: -> {lifetimes.size > 1 ? lifetimes.last : lifetimes.first})
+      result = nil
+      FakeBroker.run(topics: {"a" => 1}, sasl: sasl) do |broker|
+        slow_seen = false
+        broker.on(3) do |request|
+          if request.message.topics.to_a.map(&:name) == ["slow"] && !slow_seen
+            slow_seen = true
+            next FakeBroker::Delay.new(0.35, nil)
+          end
+          broker.send(:metadata, request)
+        end
+        security = AKS::Security.new(protocol: :sasl_plaintext, sasl: sec_sasl(mechanism: :plain))
+        conn = sec_connection(broker, security: security, random: PinnedRandom.new).connect
+        sleep 0.2
+        slow = Async::Task.current.async {conn.request(sec_metadata_request("slow"))}
+        expect(sec_until(2) {conn.reauthenticating?}).to be == true
+        lifetimes << lifetime_after # what the next (re-)authentication answers
+        parked = Array.new(6) do |i|
+          task = Async::Task.current.async {conn.request(sec_metadata_request("p#{i}"))}
+          sleep 0.002
+          task
+        end
+        slow.wait
+        parked.each(&:wait)
+        result = conn.reauthentications
+        conn.close
+      end
+      result
+    end
+
+    it "re-authenticates once, not once per parked request, when the new lifetime is 0" do
+      expect(reauths_with_parked(0)).to be == 1
+    end
+
+    it "re-authenticates once for the same parked requests when the new lifetime is positive" do
+      expect(reauths_with_parked(60_000)).to be == 1
+    end
+  end
 end
