@@ -4,3 +4,5 @@
 /vendor/
 /coverage/
 .DS_Store
+gems.locked
+tmp/
