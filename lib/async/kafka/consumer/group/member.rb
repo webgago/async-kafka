@@ -709,11 +709,14 @@ module Async
             return if @closing || @state == :failed
             @state = :failed
             stop_heartbeat
+            @in_callback = true # the callback must not unsubscribe (that would run it again)
             Console.warn(self, "group #{@group.group_id.inspect}: fatal #{error.class}: #{error.message}")
             @fetcher.fatal!(error, message: "consumer group #{@group.group_id.inspect} (member " \
               "#{@member_id.inspect}): #{error.message}")
             @wakeup.set
           end
+          ensure
+            @in_callback = false
 
           def fence_context = Codes.fence_message(@group.group_id, @group.group_instance_id)
 
