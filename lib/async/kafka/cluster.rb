@@ -80,7 +80,7 @@ module Async
         parsed = list.map(&:strip).reject(&:empty?).map do |entry|
           match = entry.match(/\A(?:\[(?<host>[^\]]+)\]|(?<host>[^:]+))(?::(?<port>\d+))?\z/) or
             raise ArgumentError, "invalid bootstrap server #{entry.inspect} (expected host:port)"
-          [match[:host], Integer(match[:port] || DEFAULT_PORT)]
+          [match[:host], match[:port] ? Integer(match[:port], 10) : DEFAULT_PORT]
         end
         raise ArgumentError, "bootstrap_servers is empty" if parsed.empty?
         parsed

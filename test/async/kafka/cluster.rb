@@ -36,9 +36,21 @@ describe "Async::Kafka::Cluster" do
       expect(AKCL::Cluster.parse_servers("[::1]:9093")).to be == [["::1", 9093]]
     end
 
+    it "reads ports as decimal even with leading zeros" do
+      expect(AKCL::Cluster.parse_servers("h:010")).to be == [["h", 10]]
+      expect(AKCL::Cluster.parse_servers("h:09092")).to be == [["h", 9092]]
+      expect(AKCL::Cluster.parse_servers("h")).to be == [["h", 9092]]
+    end
+
     it "rejects empty and malformed lists" do
       expect {AKCL::Cluster.parse_servers([])}.to raise_exception(ArgumentError)
       expect {AKCL::Cluster.parse_servers("a:b")}.to raise_exception(ArgumentError)
+    end
+  end
+
+  it "rejects a non-positive or non-Integer max_in_flight at construction" do
+    [0, -1, 1.5, nil, "5"].each do |bad|
+      expect {AKCL::Cluster.new(bootstrap_servers: "h:1", max_in_flight: bad)}.to raise_exception(ArgumentError)
     end
   end
 
