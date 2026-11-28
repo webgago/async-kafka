@@ -57,12 +57,14 @@ module Async
             version = versions.choose(SASL_AUTHENTICATE)
             mechanism = build_mechanism
             bytes = with_credentials {mechanism.initial_response}
+            secrets = echoable_secrets(mechanism, bytes) # (a local: never an ivar, inspect would show it)
             lifetime = 0
             MAX_ROUNDS.times do
               response = yield(Messages::SaslAuthenticateRequest.new(auth_bytes: bytes), version)
               unless response.error_code.zero?
-                raise failure(code_text(response.error_code, response.error_message) + server_error_text(mechanism) +
-                  hint(response.error_code), code: response.error_code, server_message: response.error_message)
+                message = scrub(response.error_message, secrets)
+                raise failure(code_text(response.error_code, message) + server_error_text(mechanism, secrets) +
+                  hint(response.error_code), code: response.error_code, server_message: message)
               end
               lifetime = response.session_lifetime_ms.to_i if version >= 1
               bytes = mechanism.receive(response.auth_bytes)
@@ -102,9 +104,36 @@ module Async
             message.nil? || message.empty? ? text : "#{text}: #{message}"
           end
 
-          def server_error_text(mechanism)
+          def server_error_text(mechanism, secrets)
             error = mechanism.respond_to?(:server_error) && mechanism.server_error
-            error ? " (server status: #{error})" : ""
+            error ? " (server status: #{scrub(error, secrets)})" : ""
+          end
+
+          # The secrets this exchange itself sent (already resolved: a callable is not called again), in the forms
+          # the library produced: the whole PLAIN/OAUTHBEARER initial response, the password or token inside it,
+          # and their base64 (standard and URL-safe) encodings. A broker that echoes one of them in its error text
+          # or OAuth challenge would otherwise expose it through AuthenticationError#message/#server_message and
+          # the re-authentication warning log. This only catches literal echoes of those exact forms; a broker
+          # that transforms the credential before echoing it is not covered.
+          def echoable_secrets(mechanism, initial)
+            secret =
+              case mechanism
+              when Plain then initial.split("\0", -1).last
+              when OAuthBearer then initial[/auth=Bearer ([^\x01]+)/n, 1]
+              end
+            [initial, secret].compact.flat_map do |text|
+              plain = text.dup.force_encoding(Encoding::UTF_8)
+              encoded = [text].pack("m0")
+              [plain, encoded, encoded.tr("+/", "-_"), encoded.delete("=")]
+            end.reject(&:empty?).uniq.sort_by {|text| -text.bytesize}
+          end
+
+          # Replaces every literal occurrence of the secrets sent in this exchange in text from the server.
+          def scrub(text, secrets)
+            return text if text.nil? || secrets.empty?
+            secrets.reduce(text.to_s.dup.force_encoding(Encoding::UTF_8).scrub) do |result, secret|
+              result.gsub(secret, Secret::MASK)
+            end
           end
 
           def hint(code)

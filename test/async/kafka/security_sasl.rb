@@ -2,6 +2,35 @@
 
 require_relative "security_support"
 
+# A broker that (maliciously or sloppily) echoes the submitted credential in its error text / OAuth challenge.
+class EchoSasl < FakeSasl
+  class EchoOAuth
+    def initialize = @n = 0
+
+    def step(bytes)
+      @n += 1
+      return [:error, "x"] if @n == 2
+      token = bytes[/auth=Bearer ([^\x01]+)/, 1]
+      [:continue, %({"status":"invalid_token","detail":"rejected #{token}"})]
+    end
+  end
+
+  private
+
+  def authenticate(request, state, disconnect)
+    bytes = request.message.auth_bytes
+    if state.mechanism == "PLAIN"
+      password = bytes.split("\0", -1).last
+      state.exchange = nil
+      return failure(58, "Authentication failed for #{bytes.tr("\0", "/")} (password #{password}, " \
+        "base64 #{[password].pack("m0")})")
+    end
+    super
+  end
+
+  def new_exchange(mechanism) = mechanism == "OAUTHBEARER" ? EchoOAuth.new : super
+end
+
 describe "Async::Kafka SASL" do
   def sasl_broker(sasl: FakeSasl.new(users: sec_users, **{}), **options, &block)
     FakeBroker.run(topics: {"a" => 1}, sasl: sasl, **options, &block)
@@ -327,6 +356,34 @@ describe "Async::Kafka SASL" do
       expect(config.extensions["k"]).to be == "abc"
       expect(sec_outcome {config.extensions["k2"] = "v2"}).to be_a(FrozenError)
       expect(sec_outcome {config.extensions["k"] << "x"}).to be_a(FrozenError)
+    end
+  end
+
+  describe "a broker that echoes the credential in its error" do
+    def echo_error(sasl_options)
+      FakeBroker.run(topics: {"a" => 1}, sasl: EchoSasl.new(users: sec_users)) do |broker|
+        security = AKS::Security.new(protocol: :sasl_plaintext, sasl: sasl_options)
+        sec_outcome {sec_connection(broker, security: security).connect}
+      end
+    end
+
+    it "does not expose an echoed PLAIN password (or its base64 form) through message or server_message" do
+      error = echo_error({mechanism: :plain, username: "alice", password: "s3cret-PLAIN-pw"})
+      expect(error).to be_a(AKS::AuthenticationError)
+      encoded = ["s3cret-PLAIN-pw"].pack("m0")
+      [error.message, error.server_message].each do |text|
+        expect(text).not.to be(:include?, "s3cret-PLAIN-pw")
+        expect(text).not.to be(:include?, encoded)
+      end
+      expect(error.message).to be(:include?, AKS::Security::Secret::MASK)
+      expect(error.message).to be(:include?, "Authentication failed") # the rest of the server text stays useful
+    end
+
+    it "does not expose an echoed OAUTHBEARER token through the error challenge" do
+      error = echo_error({mechanism: :oauthbearer, token: -> {"jwt-SECRET-token-123"}})
+      expect(error).to be_a(AKS::AuthenticationError)
+      expect(error.message).not.to be(:include?, "jwt-SECRET-token-123")
+      expect(error.message).to be(:include?, "invalid_token")
     end
   end
 end
