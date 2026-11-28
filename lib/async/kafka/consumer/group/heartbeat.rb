@@ -82,8 +82,10 @@ module Async
                 # a retry delay.
                 return @handler.lost!(:session_timeout) if @clock.call - @last_success >= @group.session_timeout
                 failures += 1
-                sleep(Retry.backoff(failures, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2,
-                  @settings.random))
+                delay = Retry.backoff(failures, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2,
+                  @settings.random)
+                # Not past the end of the session: the next pass reports the loss.
+                sleep([delay, [@group.session_timeout - (@clock.call - @last_success), 0].max].min)
               else
                 return @handler.fatal!(Errors.exception_for(code, "Heartbeat of group #{@group.group_id.inspect}"))
               end
@@ -93,7 +95,8 @@ module Async
           end
 
           def beat
-            @coordinator.ensure!(attempts: 1, deadline: @group.session_timeout)
+            # The lookup, like the request below, must end when the session does.
+            @coordinator.ensure!(attempts: 1, deadline: [@group.session_timeout - (@clock.call - @last_success), 0].max)
             message = HEARTBEAT.new(group_id: @group.group_id, generation_id: @identity.generation,
               member_id: @identity.member_id, group_instance_id: @identity.instance_id)
             timeout = [@settings.request_timeout, @group.session_timeout].min

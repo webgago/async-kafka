@@ -86,9 +86,12 @@ module Async
             seen = {}
             while exception && !seen[exception]
               return true if exception == "RetriableException"
+              return false if TERMINAL.include?(exception)
               seen[exception] = true
               path = File.join(@dir, "errors", "#{exception}.java")
-              return false unless File.exist?(path)
+              # A class missing from the cache (an interrupted fetch, a deleted file) must not read as
+              # "not retriable": refuse to write a table that cannot be computed.
+              raise "exception class #{exception} is missing from #{File.join(@dir, "errors")}; run fetch again" unless File.exist?(path)
               exception = superclass_of(File.read(path), exception)
             end
             false

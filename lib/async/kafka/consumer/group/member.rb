@@ -592,16 +592,24 @@ module Async
               raise unless e.retriable?
               raise Rejoin.new("fetching committed offsets failed: #{e.message}", backoff: true)
             end
+            stop_if_failed # the heartbeat may have ended the membership while the offsets were fetched
             known = committed.compact
             @committer.seed(partitions, known)
             @fetcher.assign(partitions, known, hold: true)
             record_snapshot
+            stop_if_failed
             @state = :stable
             now = @clock.call
             @next_commit_at = now + @group.auto_commit_interval
             @next_check_at = now + @group.metadata_check_interval
             run_callback(:on_assigned, partitions)
             @fetcher.release(partitions)
+          end
+
+          # :failed is terminal: never overwrite it with :stable, never run on_assigned or release partitions of a
+          # consumer whose fetcher is fatal.
+          def stop_if_failed
+            raise Closing if @state == :failed
           end
 
           # Followers did not compute the counts; they note what they see for their own topics.

@@ -214,6 +214,19 @@ describe Codegen do
       end
     end
 
+    it "reads the Kafka null marker (00) of a tagged nullable struct as nil" do
+      field = {"name" => "Config", "type" => "Setting", "versions" => "0+", "nullableVersions" => "0+", "default" => "null",
+               "tag" => 0, "taggedVersions" => "0+", "fields" => [{"name" => "Level", "type" => "int8", "versions" => "0+"}]}
+      with_request([field]) do |klass|
+        # tag 0, size 1, marker 00 (null), no body
+        expect(klass.decode(hex("01 00 01 00"), 1).config).to be == nil
+        expect(klass.new(config: nil).encode(1)).to be == hex("00")
+        present = klass.new(config: klass::Setting.new(level: 5))
+        expect(present.encode(1)).to be == hex("01 00 03 01 05 00")
+        expect(klass.decode(present.encode(1), 1)).to be == present
+      end
+    end
+
     it "refuses to drop a non-default value of a non-ignorable field the version cannot carry" do
       field = {"name" => "Late", "type" => "string", "versions" => "1+", "default" => "x"}
       ignorable = {"name" => "Quiet", "type" => "int32", "versions" => "1+", "ignorable" => true}

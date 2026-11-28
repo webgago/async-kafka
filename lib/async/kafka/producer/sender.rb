@@ -77,8 +77,8 @@ module Async
         def clock = @producer.clock.call
 
         def deliver(batches)
-          connection = @producer.cluster.connection(@node_id, purpose: :produce)
-          version = connection.version_for(PRODUCE)
+          connection, version = connect_for(batches)
+          return unless connection
           request = build_request(batches)
           if @producer.acks.zero?
             within_delivery_budget(batches) {connection.request(request, version: version, response: false)}
@@ -98,6 +98,22 @@ module Async
           @producer.fatal!(e)
         end
 
+        # The leader connection (dial, API versions, SASL), within the delivery budget of the batches. Nothing
+        # has been written to the broker yet when this fails, so the failure is never an ambiguous Produce
+        # outcome: the batches are retried (or failed) as not sent. Returns nil after handling a failure.
+        def connect_for(batches)
+          within_delivery_budget(batches) do
+            connection = @producer.cluster.connection(@node_id, purpose: :produce)
+            [connection, connection.version_for(PRODUCE)]
+          end
+        rescue DeliveryBudgetExceeded
+          budget_exhausted(batches, sent: false)
+          nil
+        rescue ConnectionError => e
+          connection_failed(batches, e, sent: false)
+          nil
+        end
+
         class DeliveryBudgetExceeded < StandardError; end
         private_constant :DeliveryBudgetExceeded
 
@@ -112,13 +128,14 @@ module Async
         # The request was abandoned, so its outcome is unknown. Batches past their delivery_timeout fail with it
         # (and, as for any batch that may have reached the broker, a sequenced one resets the producer id); the
         # rest are handled like the failure of a request whose connection broke.
-        def budget_exhausted(batches)
+        # `sent: false` is the budget running out before the request was written (while connecting).
+        def budget_exhausted(batches, sent: true)
           now = clock
           expired, alive = batches.partition {|batch| now - batch.created_at >= @producer.delivery_timeout}
-          expired.each {|batch| fail_batch(batch, @producer.delivery_timeout_error(batch), applied: :unknown)}
+          expired.each {|batch| fail_batch(batch, @producer.delivery_timeout_error(batch), applied: sent ? :unknown : false)}
           return if alive.empty?
           connection_failed(alive, ConnectionClosedError.new("a Produce request to broker #{@node_id} was abandoned " \
-            "because a batch in it ran out of delivery_timeout"))
+            "because a batch in it ran out of delivery_timeout", request_sent: sent), sent: sent)
         end
 
         def build_request(batches)
@@ -252,10 +269,12 @@ module Async
           @producer.reset_producer_id(error)
         end
 
-        def connection_failed(batches, error)
+        # `sent: false` means the failure happened before any Produce byte was written (connection setup), so
+        # it is safe to retry whatever the delivery settings say.
+        def connection_failed(batches, error, sent: true)
           @producer.request_refresh(batches.map(&:topic).uniq, sent_at: batches.map(&:sent_at).min)
           batches.each do |batch|
-            if !error.request_sent? || idempotent? || @producer.retry_ambiguous
+            if !sent || !error.request_sent? || idempotent? || @producer.retry_ambiguous
               retry_or_fail(batch, error)
             else
               fail_batch(batch, error, applied: :unknown)

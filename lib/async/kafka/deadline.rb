@@ -1,0 +1,41 @@
+# frozen_string_literal: true
+
+require "async"
+
+require_relative "errors"
+
+module Async
+  module Kafka
+    # Absolute deadlines for operations that span several steps (metadata, dial, handshake, wait for a
+    # slot, wire time). The caller turns its budget into one monotonic limit when the call starts and
+    # wraps each step in `within(remaining)`, so the steps share the budget instead of each taking its own.
+    module Deadline
+      # Raised when the time is up before or inside a step. Nothing of the caller's request was sent by
+      # the step that was cut short, so it is retriable; the connection is not poisoned by it.
+      class Exceeded < RequestTimeoutError
+        def initialize(message = "deadline exceeded", **) = super(message, request_sent: false, **)
+      end
+
+      # What the timer injects into the running fiber. It is deliberately not a StandardError (an `ensure` still
+      # runs) so that handlers in between, such as "try the next broker on ConnectionError", cannot swallow
+      # it and carry on past the deadline; `within` turns it into Exceeded at its own boundary.
+      class Expired < Exception # rubocop:disable Lint/InheritException
+      end
+      private_constant :Expired
+
+      CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
+
+      # Runs the block, abandoning it with Exceeded once `remaining` seconds have passed. nil means no limit.
+      # An enclosing `within` that expires first is not intercepted; it keeps unwinding to its own boundary.
+      def self.within(remaining, message = "deadline exceeded")
+        return yield if remaining.nil?
+        raise Exceeded, message if remaining <= 0
+        limit = CLOCK.call + remaining
+        Async::Task.current.with_timeout(remaining, Expired, message) {yield}
+      rescue Expired
+        raise unless CLOCK.call >= limit
+        raise Exceeded, message
+      end
+    end
+  end
+end
