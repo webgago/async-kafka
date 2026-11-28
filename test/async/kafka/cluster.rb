@@ -209,7 +209,8 @@ describe "Async::Kafka::Cluster" do
       sleep 0.05
       refresher.stop # a closing group member / unsubscribe cancels its task mid-refresh
       expect(other.wait).to be == :ok
-      sleep 0.01 until answered # the refresh the caller stopped waiting for finishes on its own
+      100.times {answered ? break : sleep(0.01)} # the refresh the caller stopped waiting for finishes on its own
+      expect(answered).to be == true
       sleep 0.02
       expect(cluster.cached_metadata).not.to be_equal(before)
       expect(calls).to be == 2
