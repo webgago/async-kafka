@@ -119,4 +119,26 @@ describe "Async::Kafka::ConnectionPool" do
       expect(pool.size).to be == 0
     end
   end
+
+  it "keeps no lock or generation for a closed owner's key, nor for one that is still busy" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker, _task|
+      cluster = AKP::Cluster.new(bootstrap_servers: broker.address)
+      cluster.refresh_metadata!
+      pool = cluster.instance_variable_get(:@pool)
+      owners = Array.new(3) {Object.new}
+      owners.each do |owner|
+        cluster.connection(broker.node_id, purpose: :group, owner: owner)
+        cluster.close_owner_connections(owner)
+      end
+      leftovers = pool.instance_variable_get(:@locks).keys.select {|key| owners.any? {|owner| key.last.equal?(owner)}}
+      expect(leftovers).to be == []
+      # a key another fiber still holds keeps its lock
+      lock = pool.instance_variable_get(:@locks)[[:busy]]
+      lock.synchronize do
+        pool.close_where {|key| key == [:busy]}
+        expect(pool.instance_variable_get(:@locks).key?([:busy])).to be == true
+      end
+      cluster.close
+    end
+  end
 end
