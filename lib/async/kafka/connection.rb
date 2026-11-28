@@ -360,7 +360,7 @@ module Async
           rescue IOError, SystemCallError, OpenSSL::SSL::SSLError => e
             # An SSLError on an established TLS connection (a record-layer failure, a fatal alert) is a transport
             # failure like a reset: it fails the connection, not the caller's request for good.
-            error = ConnectionError.new("write to #{address} failed: #{e.message}", host: @host, port: @port)
+            error = transport_failure("write to", e)
             terminate(error)
             raise error
           rescue Exception # rubocop:disable Lint/RescueException
@@ -423,7 +423,7 @@ module Async
       rescue ConnectionError => e
         terminate(e)
       rescue IOError, SystemCallError, OpenSSL::SSL::SSLError => e
-        terminate(ConnectionError.new("read from #{address} failed: #{e.message}", host: @host, port: @port))
+        terminate(transport_failure("read from", e))
       rescue StandardError => e
         terminate(ConnectionError.new("unexpected #{e.class} reading from #{address}: #{e.message}",
           host: @host, port: @port))
@@ -453,6 +453,26 @@ module Async
         raise closed_by_peer("inside a #{length}-byte frame") if payload.nil? || payload.bytesize < length
         @frames_read += 1
         payload
+      end
+
+      # A fatal TLS alert about the certificates that arrives while the connection is being set up (TLS 1.3 reports a
+      # missing or rejected client certificate only after the handshake returned on the client) is a configuration
+      # error that no retry fixes, like the same failure inside the handshake; every other failure to read or write is
+      # a transport failure.
+      CERTIFICATE_ALERT = Regexp.union(
+        /alert (?:certificate required|bad certificate|unsupported certificate|certificate revoked)/i,
+        /alert (?:certificate expired|certificate unknown|unknown ca)/i,
+        /SSL alert number (?:42|43|44|45|46|48|116)\b/i
+      )
+      private_constant :CERTIFICATE_ALERT
+
+      def transport_failure(what, error)
+        if !@ready && error.is_a?(OpenSSL::SSL::SSLError) && error.message.match?(CERTIFICATE_ALERT)
+          return TlsError.new("#{address} rejected the TLS connection after the handshake (#{error.message}): it " \
+            "probably requires a client certificate or does not accept the one sent; check the ssl: certificate and " \
+            "key", host: @host, port: @port)
+        end
+        ConnectionError.new("#{what} #{address} failed: #{error.message}", host: @host, port: @port)
       end
 
       def closed_by_peer(where)

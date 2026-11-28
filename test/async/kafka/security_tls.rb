@@ -165,6 +165,25 @@ describe "Async::Kafka TLS" do
     end
   end
 
+  it "fails with a non-retriable TlsError when a TLS 1.3 broker rejects the missing client certificate after the handshake" do
+    context = TestPki.server_context(client_auth: :required)
+    context.min_version = OpenSSL::SSL::TLS1_3_VERSION
+    tls_broker(context) do |broker|
+      attempts = 0
+      error = sec_outcome do
+        AKS::Retry.run(retries: 2, initial_backoff: 0.001, max_backoff: 0.001, jitter: 0, idempotent: true) do
+          attempts += 1
+          conn = sec_connection(broker, security: sec_tls(min_version: :TLS1_3))
+          conn.connect
+          conn.request(sec_metadata_request("a"))
+        end
+      end
+      expect(error).to be_a(AKS::TlsError)
+      expect(error.message).to be(:include?, "client certificate")
+      expect(attempts).to be == 1 # not retried
+    end
+  end
+
   it "reads an encrypted client key with a String or a callable password" do
     context = TestPki.server_context(client_auth: :required)
     key = TestPki.encrypted_key_pem(:client, "key-pass-123")
