@@ -842,3 +842,30 @@ describe "Async::Kafka::Producer metadata_wait" do
     end
   end
 end
+
+describe "Async::Kafka::Producer background metadata renewal" do
+  def partitions_of_a_after(partial_refreshes:)
+    result = nil
+    pt_run(topics: {"A" => 1, "B" => 1}, idempotent: false, metadata_max_age: 0.3, metadata_min_age: 0) do |producer, broker|
+      cluster = producer.instance_variable_get(:@cluster)
+      producer.produce("A", "a").wait(timeout: 3)
+      producer.produce("B", "b").wait(timeout: 3)
+      broker.directory.topics["A"] << broker.node_id # A gains a partition
+      deadline = pt_now + 1.0
+      while pt_now < deadline && cluster.cached_metadata.topics["A"].partitions.size < 2
+        cluster.refresh_metadata!(topics: ["B"], force: true) if partial_refreshes
+        sleep 0.05
+      end
+      result = cluster.cached_metadata.topics["A"].partitions.size
+    end
+    result
+  end
+
+  it "renews a known idle topic even while another topic is refreshed partially all the time" do
+    expect(partitions_of_a_after(partial_refreshes: true)).to be == 2
+  end
+
+  it "renews a known idle topic within metadata_max_age without partial refreshes" do
+    expect(partitions_of_a_after(partial_refreshes: false)).to be == 2
+  end
+end
