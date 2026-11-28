@@ -100,6 +100,18 @@ describe "Async::Kafka::Producer delivery callbacks" do
       gate.signal
     end
   end
+
+  it "closes the owned cluster even when the closer is cancelled while a callback blocks the drain" do
+    pt_run(topics: {"t" => 1}, idempotent: false) do |producer, _broker, task|
+      producer.produce("t", "v") {|_report| sleep}.wait(timeout: 3)
+      sleep 0.05 # the callback fiber is now stuck inside the callback
+      closer = task.async {producer.close}
+      sleep 0.1
+      closer.stop # e.g. an outer timeout cancels the closer
+      producer.close # later close calls return at once because the shutdown is marked done
+      expect(producer.cluster.closed?).to be == true
+    end
+  end
 end
 
 describe "Async::Kafka::Producer connection setup" do

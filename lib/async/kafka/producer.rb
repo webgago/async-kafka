@@ -719,10 +719,15 @@ module Async
         unless @callback_task.equal?(Async::Task.current?)
           @callback_task.wait
         end
-        @cluster.close if @owns_cluster
       ensure
-        @close_done = true
-        @close_signal.signal
+        # The owned connections are released even when the closer was cancelled while the callback fiber was
+        # still draining (otherwise the sockets would leak: later close calls return as soon as @close_done is set).
+        begin
+          @cluster.close if @owns_cluster
+        ensure
+          @close_done = true
+          @close_signal.signal
+        end
       end
     end
   end
