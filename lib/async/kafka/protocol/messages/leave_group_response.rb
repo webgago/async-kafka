@@ -94,7 +94,7 @@ module Async
 
           def write(enc, version)
             flexible = version >= 4
-            raise EncodeError, "LeaveGroupResponse.members is not supported by version #{version}" if version < 3 && !@members.to_a.empty?
+            raise EncodeError, "LeaveGroupResponse.members is not supported by version #{version}" if version < 3 && @members != []
             if version >= 1
               enc.int32(@throttle_time_ms)
             end

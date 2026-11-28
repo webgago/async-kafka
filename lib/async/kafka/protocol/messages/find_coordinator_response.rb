@@ -132,7 +132,7 @@ module Async
             raise EncodeError, "FindCoordinatorResponse.node_id is not supported by version #{version}" if version > 3 && @node_id != 0
             raise EncodeError, "FindCoordinatorResponse.host is not supported by version #{version}" if version > 3 && @host != ""
             raise EncodeError, "FindCoordinatorResponse.port is not supported by version #{version}" if version > 3 && @port != 0
-            raise EncodeError, "FindCoordinatorResponse.coordinators is not supported by version #{version}" if version < 4 && !@coordinators.to_a.empty?
+            raise EncodeError, "FindCoordinatorResponse.coordinators is not supported by version #{version}" if version < 4 && @coordinators != []
             if version >= 1
               enc.int32(@throttle_time_ms)
             end
