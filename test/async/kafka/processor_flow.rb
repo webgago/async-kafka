@@ -18,12 +18,13 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
       task = pt_start(processor) {|_m| sleep 0.01}
       peak_work = 0
       peak_buffer = 0
-      ct_until(10) do
+      finished = ct_until(10) do
         stats = processor.stats
         peak_work = [peak_work, stats.queued + stats.in_flight].max
         peak_buffer = [peak_buffer, buffered(processor)].max
         stats.processed >= 150
       end
+      expect(finished).to be == true # processing advanced: a total stall must not pass the bounds below vacuously
       expect(peak_work).to be <= 6
       # a soft bound: the records already requested when the limit was hit still arrive (a few per partition)
       expect(peak_buffer).to be <= 20 + 3 * 45
