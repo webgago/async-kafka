@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "stringio"
+require "pp"
 require_relative "security_support"
 require_relative "consumer_support"
 
@@ -171,5 +172,14 @@ describe "Async::Kafka credential callable failures" do
     error = sec_outcome {AKS::Security.new(protocol: :ssl, ssl: TestPki.client_options.merge(options))}
     expect(error).to be_a(AKS::ConfigError)
     expect(leaks_of(error, "wrong-key-password-123")).to be == []
+  end
+
+  it "does not reveal a bearer token when a Token is pretty-printed" do
+    token = AKS::Security::Sasl::Token.new(value: "s3cr3t-bearer-value", extensions: {"traceId" => "abc"})
+    text = +""
+    PP.pp(token, text)
+    expect(text).not.to be(:include?, "s3cr3t-bearer-value")
+    expect(text).to be(:include?, AKS::Security::Secret::MASK)
+    expect(token.inspect).not.to be(:include?, "s3cr3t-bearer-value")
   end
 end
