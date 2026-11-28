@@ -443,6 +443,44 @@ describe "Async::Kafka::Consumer groups: offsets" do
       end
     end
 
+    it "bounds committed() by api_timeout when the coordinator lookup stalls" do
+      gt_run do |broker, coordinator, _events, _task|
+        consumer = gt_consumer(broker, "c1", api_timeout: 0.3, request_timeout_overhead: 1)
+        consumer.assign([["t", 0]])
+        coordinator.delay(10, 5.0, times: 1)
+        started = now
+        expect(ct_outcome {consumer.committed([["t", 0]])}).to be_a(StandardError)
+        expect(now - started).to be < 0.8
+        consumer.close
+      end
+    end
+
+    it "gives commit only what is left of api_timeout after a slow, successful coordinator lookup" do
+      gt_run do |broker, coordinator, _events, _task|
+        consumer = gt_consumer(broker, "c1", api_timeout: 0.5, request_timeout_overhead: 1)
+        consumer.assign([["t", 0]])
+        coordinator.delay(10, 0.35, times: 1) # the lookup succeeds after 0.35s of the 0.5s
+        coordinator.delay(8, 5.0, times: 1)   # the commit itself never answers
+        started = now
+        expect(ct_outcome {consumer.commit({["t", 0] => 5})}).to be_a(StandardError)
+        expect(now - started).to be < 0.7
+        consumer.close
+      end
+    end
+
+    it "gives committed() only what is left of api_timeout after a slow, successful coordinator lookup" do
+      gt_run do |broker, coordinator, _events, _task|
+        consumer = gt_consumer(broker, "c1", api_timeout: 0.5, request_timeout_overhead: 1)
+        consumer.assign([["t", 0]])
+        coordinator.delay(10, 0.35, times: 1)
+        coordinator.delay(9, 5.0, times: 1)
+        started = now
+        expect(ct_outcome {consumer.committed([["t", 0]])}).to be_a(StandardError)
+        expect(now - started).to be < 0.7
+        consumer.close
+      end
+    end
+
     it "bounds commit by api_timeout when the coordinator never answers OffsetCommit" do
       gt_run do |broker, coordinator, _events, _task|
         consumer = gt_consumer(broker, "c1", api_timeout: 0.1, request_timeout: 0.5, request_timeout_overhead: 0.5)

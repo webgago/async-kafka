@@ -82,6 +82,7 @@ module Async
               left = timeout - (@settings.clock.call - started)
               error = begin
                 @coordinator.ensure!(deadline: [left, 0].max)
+                left = timeout - (@settings.clock.call - started) # the lookup used part of it
                 retriable, final = attempt_commit(pending, identity, stored, left)
                 raise final if final
                 retriable
@@ -118,6 +119,7 @@ module Async
               left = timeout - (@settings.clock.call - started)
               begin
                 @coordinator.ensure!(deadline: [left, 0].max)
+                left = timeout - (@settings.clock.call - started) # the lookup used part of it
                 return attempt_fetch(tps, left)
               rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
                 raise unless e.retriable? || e.is_a?(ConnectionError)

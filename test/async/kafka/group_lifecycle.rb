@@ -109,6 +109,24 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
     end
   end
 
+  describe "heartbeat and the session deadline" do
+    def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    it "reports the lost session near session_timeout when the coordinator lookup stalls" do
+      gt_run do |broker, coordinator, events, _task|
+        consumer = gt_consumer(broker, "c1", session_timeout: 0.3, request_timeout_overhead: 1)
+        gt_subscribe(consumer, "c1", events)
+        expect(gt_stable(consumer)).to be == true
+        coordinator.delay(10, 5.0, times: 1) # the coordinator lookup stalls ...
+        coordinator.disconnect(12, times: 1) # ... after a heartbeat lost its connection (coordinator forgotten)
+        started = now
+        expect(ct_until(5) {consumer.poll(timeout: 0.01); events.count {|e| e[0] == :lost} == 1}).to be == true
+        expect(now - started).to be < 0.7
+        consumer.close
+      end
+    end
+  end
+
   describe "coordinator trouble" do
     it "looks the coordinator up again when it moves to another broker, without a rebalance" do
       gt_run do |broker, coordinator, events, task|
