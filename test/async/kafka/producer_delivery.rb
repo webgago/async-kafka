@@ -462,6 +462,21 @@ describe "Async::Kafka::Producer delivery" do
       end
     end
 
+    it "renews metadata of a topic that was served from already cached (shared cluster) metadata" do
+      FakeBroker.run(topics: {"t" => 1}) do |broker, _task|
+        cluster = PK::Cluster.new(bootstrap_servers: broker.address, metadata_max_age: 0.2)
+        cluster.refresh_metadata!(force: true) # all topics, as a consumer or admin sharing the cluster would
+        producer = PK::Producer.new(cluster: cluster, **pt_options)
+        begin
+          producer.produce_sync("t", "v", timeout: 3)
+          broker.directory.topics["t"] << 1 << 1 # expand to 3 partitions
+          expect(pt_until(3) {cluster.cached_metadata.topics["t"].partitions.size == 3}).to be == true
+        ensure
+          producer.close(flush: false)
+        end
+      end
+    end
+
     it "picks up a leader that comes back after UNKNOWN_TOPIC_OR_PARTITION / LEADER_NOT_AVAILABLE" do
       pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
         pt_script(broker, pt_fail(5), pt_fail(3))

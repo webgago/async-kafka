@@ -449,7 +449,10 @@ module Async
 
       def topic_info(topic)
         info = @cluster.cached_metadata&.topics&.[](topic)
-        return info if usable?(info)
+        if usable?(info)
+          @known_topics << topic # also topics served from (shared) cached metadata get renewed periodically
+          return info
+        end
         wait_for_topic(topic)
       end
 
