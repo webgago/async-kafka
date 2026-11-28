@@ -262,16 +262,21 @@ describe "Async::Kafka::Producer::Accumulator batch_sealed notifications" do
     expect(notices).to be == [["t", 0]]
   end
 
+  class HookCancelled < Exception; end # not a StandardError: like Async::Stop, it passes the hook's rescue
+
   it "keeps the notifications that were not sent when delivery was interrupted" do
     calls = []
+    armed = false
     accumulator, = acc_build(on_batch_sealed: ->(topic, partition) {
       calls << [topic, partition]
-      raise Interrupt if calls.size == 1
+      raise HookCancelled if armed && calls.size == 1
     }, max_batch_bytes: 300)
     acc_add(accumulator, "t", 0, "x")
     acc_add(accumulator, "t", 1, "x")
     accumulator.seal_all
-    expect {accumulator.deliver_sealed}.to raise_exception(Interrupt)
+    armed = true
+    calls.clear
+    expect {accumulator.deliver_sealed}.to raise_exception(HookCancelled)
     accumulator.deliver_sealed
     expect(calls.sort).to be == [["t", 0], ["t", 1]]
   end

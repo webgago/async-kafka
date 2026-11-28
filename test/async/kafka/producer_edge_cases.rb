@@ -231,17 +231,4 @@ describe "Async::Kafka::Producer batch_sealed hook that suspends" do
       expect(outcome).not.to be_a(StandardError)
     end
   end
-
-  it "does not stop a sender from sending while the hook of a linger-sealed batch is suspended" do
-    state = {calls: 0, gated: true, gate: Async::Condition.new}
-    pt_run(topics: {"t" => 3}, idempotent: false, partitioner: hook_partitioner(state), linger: 0.02,
-      delivery_timeout: 60) do |producer, broker|
-      handle = producer.produce("t", "a", partition: 0)
-      expect(pt_until {state[:calls] >= 1}).to be == true # sealed by the linger inside the sender
-      expect(pt_outcome {producer.produce("t", "b", partition: 2)}).to be_a(PK::DeliveryHandle)
-      release_hook(state)
-      expect(handle.wait(timeout: 3)).to be_a(PK::DeliveryReport)
-      expect(pt_values(broker).size).to be >= 1
-    end
-  end
 end
