@@ -49,6 +49,7 @@ module Async
     class Producer
       MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
       INT32_MAX = 0x7fff_ffff
+      INT64_MAX = 2**63 - 1
       TOPIC_NAME = /\A[a-zA-Z0-9._-]{1,249}\z/
       ACKS = {all: -1, "all" => -1, -1 => -1, 1 => 1, 0 => 0}.freeze
       MAX_IDEMPOTENT_IN_FLIGHT = 5
@@ -117,6 +118,7 @@ module Async
         positive!(:retries, retries, allow_zero: true)
         positive!(:max_block, max_block, allow_zero: true) unless max_block.nil?
         @max_message_bytes = max_message_bytes || max_batch_bytes
+        @max_buffered_bytes = max_buffered_bytes
         positive!(:max_message_bytes, @max_message_bytes)
         if delivery_timeout < linger + request_timeout
           raise ArgumentError, "delivery_timeout (#{delivery_timeout}) must be at least linger + request_timeout " \
@@ -183,7 +185,7 @@ module Async
 
       # Buffers one record and returns its DeliveryHandle. `value` and `key` are Strings or nil; `headers` is a
       # Hash or an Array of [key, value] pairs; `timestamp` is milliseconds since the epoch or a Time
-      # (default: now); `partition` bypasses the partitioner. A block, if given, is called with the handle
+      # (default: now; between 0 and 2**63 - 1); `partition` bypasses the partitioner. A block, if given, is called with the handle
       # once the record is delivered or failed (in a separate fiber, so it may call `close`).
       #
       # Blocks the calling fiber (not the reactor) while the buffer is full or the metadata of a new topic is
@@ -206,10 +208,18 @@ module Async
             "in a batch, more than the limit of #{@max_message_bytes} (max_message_bytes)"
         end
 
+        if size > @max_buffered_bytes
+          raise MessageTooLargeError, "record for topic #{topic.inspect} needs up to #{size} bytes, more than " \
+            "max_buffered_bytes (#{@max_buffered_bytes})"
+        end
+
         info = topic_info(topic)
         @accumulator.reserve(size, max_block: @max_block) {check_open!}
         begin
           partition = choose_partition(topic, key, value, info, partition)
+          # A partitioner may suspend this fiber while the producer is closed and its buffer failed: appending
+          # now would leave a handle that never settles. Nothing suspends between this check and the append.
+          check_open!
           handle = DeliveryHandle.new(topic, partition)
           record = Record.new(key: key, value: value, headers: pairs, timestamp: timestamp)
           @accumulator.append(Entry.new(nil, topic, partition, record, size, handle, callback))
@@ -377,17 +387,30 @@ module Async
           unless pair.is_a?(Array) && pair.size == 2 && (key.is_a?(String) || key.is_a?(Symbol))
             raise ArgumentError, "invalid header #{pair.inspect}: expected [String key, String or nil value]"
           end
-          [key.to_s.dup.freeze, bytes_arg("header #{key}", value)].freeze
+          [header_key(key), bytes_arg("header #{key}", value)].freeze
         end.freeze
       end
 
+      # Header keys go out as UTF-8 (the Java client's Strings are), so transcode here: the size estimate then
+      # counts the real bytes and a key that cannot be converted fails this call instead of the sender fiber.
+      def header_key(key)
+        key = key.to_s
+        return key.dup.freeze if key.encoding == Encoding::UTF_8 || key.encoding == Encoding::BINARY
+        key.encode(Encoding::UTF_8).freeze
+      rescue EncodingError => e
+        raise ArgumentError, "header key #{key.inspect} cannot be converted to UTF-8: #{e.message}"
+      end
+
       def normalize_timestamp(timestamp)
-        case timestamp
-        when nil then Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond)
+        ms = case timestamp
+        when nil then return Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond)
         when Integer then timestamp
         when Time then (timestamp.to_r * 1000).floor
         else raise ArgumentError, "timestamp must be an Integer (ms), a Time or nil (got #{timestamp.class})"
         end
+        # Java's ProducerRecord rejects negative timestamps; the protocol field is a signed 64-bit integer.
+        raise ArgumentError, "timestamp must be between 0 and #{INT64_MAX} milliseconds (got #{ms})" unless ms.between?(0, INT64_MAX)
+        ms
       end
 
       def validate_partition_arg(partition)
@@ -499,13 +522,15 @@ module Async
       end
 
       def entry_settled(entry)
-        @callbacks.enqueue(entry) if entry.callback
+        # Only the callback and the handle are queued: a slow callback must not keep record payloads alive.
+        @callbacks.enqueue([entry.callback, entry.handle]) if entry.callback
       end
 
       def run_callbacks
-        while (entry = @callbacks.dequeue)
+        while (item = @callbacks.dequeue)
+          callback, handle = item
           begin
-            entry.callback.call(entry.handle)
+            callback.call(handle)
           rescue StandardError => e
             Console.warn(self, "delivery callback raised", e)
           end

@@ -111,6 +111,12 @@ module Async
             ts = r.timestamp || (now ||= (Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond)))
             Record.new(offset: r.offset || base_offset + i, timestamp: ts, key: r.key, value: r.value, headers: r.headers)
           end
+          # Offsets must increase monotonically (gaps are fine, as after compaction), as Kafka's builder requires.
+          recs.each_with_index do |r, i|
+            floor = i.zero? ? base_offset : recs[i - 1].offset + 1
+            next if r.offset >= floor
+            raise Protocol::EncodeError, "record offsets must increase monotonically (offset #{r.offset} at index #{i}, expected at least #{floor})"
+          end
           base_ts = recs.first.timestamp
           max_ts = recs.max_by(&:timestamp).timestamp
           last_offset_delta = recs.map(&:offset).max - base_offset

@@ -22,13 +22,20 @@ module Async
 
       # A connected Connection for `key`, dialing (once, even for concurrent callers) if there is none usable.
       def checkout(key, host, port, node_id: nil)
+        # Read before queueing on the key lock: if close_where invalidates the key while this caller waits
+        # behind another dial, the address it resolved is obsolete and it must not dial or cache it.
+        generation = @generations[key]
         @locks[key].synchronize do
           raise ConnectionClosedError.new("connection pool is closed", host: host, port: port, request_sent: false) if @closed
+          if @generations[key] != generation
+            raise ConnectionClosedError.new("connection to #{host}:#{port} was discarded while it was queued", host: host, port: port,
+              request_sent: false)
+          end
           connection = @connections[key]
           return connection if connection&.connected? && connection.host == host && connection.port == port
           @connections.delete(key)
           connection&.close # unusable, or dialed for an address the caller no longer wants
-          dial(key, host, port, node_id)
+          dial(key, host, port, node_id, generation)
         end
       end
 
@@ -55,8 +62,7 @@ module Async
       private
 
       # Called with the key's lock held.
-      def dial(key, host, port, node_id)
-        generation = @generations[key]
+      def dial(key, host, port, node_id, generation)
         @dialing[key] = true
         begin
           connection = @factory.call(host, port, node_id)

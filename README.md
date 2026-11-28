@@ -47,7 +47,9 @@ mismatch and enforces a decompressed-size limit (256 MiB by default).
 
 ## Connection, cluster and retries
 
-Everything runs inside an Async task (`Sync { ... }`).
+Everything runs inside an Async task (`Sync { ... }`). The supported range is `async ~> 2.46` (the version the
+test suite runs against; older 2.x releases wake `Async::Condition` waiters synchronously, which the metadata
+refresh does not support).
 
 ```ruby
 require "async/kafka"
@@ -98,12 +100,15 @@ end
 
 * `produce` only appends to a bounded in-memory buffer; it waits (the calling fiber, never the reactor) while
   `max_buffered_records`/`max_buffered_bytes` are reached (`max_block:` turns that into `BufferFullError`).
+  A record larger than `max_buffered_bytes` or `max_message_bytes` raises `MessageTooLargeError`; a timestamp
+  outside 0..2**63-1 and a header key that cannot be converted to UTF-8 raise `ArgumentError`.
   Idempotence follows the Java client's rules: if `idempotent:` is not given, an explicit `acks:` other than `:all`
   or `retries: 0` switches it off (one info log line; check `producer.idempotent?`); with `idempotent: true`
   they raise `ConfigError`. `max_in_flight` above 5 raises `ConfigError` whenever idempotence is not
   explicitly `false`.
   A block given to `produce` is called with the handle when the record is delivered or failed (in its own
-  fiber, so it may call `close`).
+  fiber, so it may call `close`). Callbacks run one after another on one fiber, so keep them short: settled
+  records queue up behind a slow callback without counting against the buffer limits.
 * Partitioning: keyed records go to `murmur2(key) % partition_count` exactly like the Java client's default
   partitioner (`Partitioner::Murmur2`); keyless records stick to one partition per batch, then rotate over the
   partitions that have a leader. Also `Partitioner::RoundRobin`, `Partitioner::Manual`, any callable

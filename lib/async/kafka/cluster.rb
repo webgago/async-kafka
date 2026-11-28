@@ -186,7 +186,8 @@ module Async
           raise
         ensure
           flight.finish(error: Error.new("metadata refresh was interrupted")) unless completed
-          @flight = nil
+          # A woken waiter may already have started the next flight; only clear our own.
+          @flight = nil if @flight.equal?(flight)
         end
       end
 
