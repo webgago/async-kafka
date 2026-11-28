@@ -112,7 +112,10 @@ end
   idempotence at most one request per partition is in flight; with it up to `max_in_flight` (5), and a retried
   batch is resent byte for byte (same producer id, epoch and sequence) before any later batch.
 * Retriable errors refresh the metadata (once for many concurrent failures) and retry with jittered backoff
-  until `delivery_timeout`, then the records fail with `DeliveryTimeoutError` (carrying `last_error`).
+  until `delivery_timeout`, then the records fail with `DeliveryTimeoutError` (carrying `last_error`). The limit
+  holds for a batch in flight too: its request is abandoned when the batch's budget is spent, which closes that
+  connection like a request timeout does and leaves the batch's outcome unknown (an idempotent producer then
+  renews its producer id).
   Non-retriable errors fail only the records of that batch, with the matching `Async::Kafka::Errors::*` class.
 * A request whose outcome is unknown (the connection broke after it was sent): with idempotence it is resent
   and the broker's duplicate detection keeps exactly-once per partition; without it `retry_ambiguous: true`

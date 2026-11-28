@@ -471,3 +471,70 @@ describe "Async::Kafka::Producer delivery" do
     end
   end
 end
+
+describe "Async::Kafka::Producer delivery_timeout for batches in flight" do
+  def silent_broker
+    FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+      broker.produce_hook = ->(_call) {FakeBroker::Hang.new}
+      yield broker, task
+    end
+  end
+
+  it "fails a batch at delivery_timeout even though the request deadline (request_timeout + overhead) is later" do
+    silent_broker do |broker|
+      producer = PK::Producer.new(bootstrap_servers: broker.address,
+        **pt_options(delivery_timeout: 0.5, request_timeout: 0.1, request_timeout_overhead: 1.0, linger: 0))
+      begin
+        started = pt_now
+        handle = producer.produce("t", "v")
+        error = pt_outcome {handle.wait(timeout: 5)}
+        elapsed = pt_now - started
+        expect(error).to be_a(PK::DeliveryTimeoutError)
+        expect(elapsed).to be < 0.9 # the request deadline alone is 1.1s
+        expect(broker.requests_for(0).size).to be == 1 # it was sent: the batch really was in flight
+      ensure
+        producer.close(flush: false)
+      end
+    end
+  end
+
+  it "keeps working afterwards: the abandoned request costs the connection, not the producer" do
+    silent_broker do |broker|
+      producer = PK::Producer.new(bootstrap_servers: broker.address,
+        **pt_options(delivery_timeout: 0.5, request_timeout: 0.1, request_timeout_overhead: 1.0, linger: 0))
+      begin
+        expect(pt_outcome {producer.produce("t", "lost").wait(timeout: 5)}).to be_a(PK::DeliveryTimeoutError)
+        broker.produce_hook = nil
+        report = producer.produce("t", "later").wait(timeout: 5)
+        expect(report).to be_a(PK::DeliveryReport)
+      ensure
+        producer.close(flush: false)
+      end
+    end
+  end
+
+  it "retries the batches that still have budget when another batch of the request ran out" do
+    FakeBroker.run(topics: {"t" => 2}) do |broker|
+      broker.produce_hook = ->(_call) {FakeBroker::Hang.new}
+      producer = PK::Producer.new(bootstrap_servers: broker.address, idempotent: false,
+        **pt_options(delivery_timeout: 0.6, request_timeout: 0.1, request_timeout_overhead: 1.0, linger: 0.4))
+      begin
+        old = producer.produce("t", "old", partition: 0)
+        sleep 0.25
+        young = producer.produce("t", "young", partition: 1)
+        begin
+          producer.flush(timeout: 0.01) # seals both batches so that one request carries them
+        rescue PK::WaitTimeoutError
+          nil
+        end
+        expect(pt_until {broker.requests_for(0).size == 1}).to be == true
+        broker.produce_hook = nil # the broker recovers; the first request keeps hanging
+        expect(pt_outcome {old.wait(timeout: 5)}).to be_a(PK::DeliveryTimeoutError)
+        expect(pt_outcome {young.wait(timeout: 5)}).to be_a(PK::DeliveryReport)
+        expect(broker.requests_for(0).size).to be == 2
+      ensure
+        producer.close(flush: false)
+      end
+    end
+  end
+end

@@ -58,7 +58,8 @@ module Async
 
       # @api private -- read by the sender fibers.
       attr_reader :cluster, :accumulator, :idempotence, :clock, :random, :acks, :retries, :request_timeout,
-        :retry_backoff, :retry_backoff_max, :retry_ambiguous, :max_in_flight, :max_request_bytes, :partition_limit
+        :retry_backoff, :retry_backoff_max, :retry_ambiguous, :max_in_flight, :max_request_bytes, :partition_limit,
+        :delivery_timeout
 
       def self.open(**options)
         producer = new(**options)
@@ -275,6 +276,16 @@ module Async
         return if stale.empty?
         stale.each {|topic| @refresh_topics << topic}
         @wakeup.set
+      end
+
+      # @api private -- the error for a batch that used up its delivery_timeout.
+      def delivery_timeout_error(batch)
+        last = batch.last_error
+        message = "delivery timeout of #{@delivery_timeout}s exceeded for #{batch} (#{batch.size} records, " \
+          "#{batch.attempts} retries)"
+        message += "; last error: #{last.class}: #{last.message}" if last
+        message += "; no leader is known for the partition" if last.nil? && leader_of(batch.topic, batch.partition).nil?
+        DeliveryTimeoutError.new(message, last_error: last)
       end
 
       # @api private -- the producer id can no longer be trusted (see #init_producer_id).
@@ -552,15 +563,6 @@ module Async
           reset_producer_id(error) if batch.sequenced? # it may have reached the broker: its sequence is unclear
           @accumulator.settle_batch(batch, error: error)
         end
-      end
-
-      def delivery_timeout_error(batch)
-        last = batch.last_error
-        message = "delivery timeout of #{@delivery_timeout}s exceeded for #{batch} (#{batch.size} records, " \
-          "#{batch.attempts} retries)"
-        message += "; last error: #{last.class}: #{last.message}" if last
-        message += "; no leader is known for the partition" if last.nil? && leader_of(batch.topic, batch.partition).nil?
-        DeliveryTimeoutError.new(message, last_error: last)
       end
 
       # Starts at most one background metadata refresh for the topics that asked for one. Returns the time the
