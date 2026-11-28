@@ -35,7 +35,9 @@ module Async
         # min_version::            :TLS1_2 (default) or :TLS1_3
         # ciphers::                OpenSSL cipher list (TLS 1.2 and below), nil = OpenSSL defaults
         # ssl_context::            a ready OpenSSL::SSL::SSLContext; it replaces every option above except
-        #                          hostname_verification (its own verify_mode decides whether the peer is verified).
+        #                          hostname_verification (its own verify_mode decides whether the peer is verified;
+        #                          hostname_verification: false also applies when it has verify_hostname set: the
+        #                          handshake then skips OpenSSL's own host name check; the context is never changed).
         #                          The context stays yours: it is used as given (not copied or frozen), `verify?`
         #                          reads its live mode, and changing it after the connections were opened is up to you
         class Config
@@ -173,7 +175,11 @@ module Async
             ssl.sync_close = true
             # SNI must not carry an IP literal (RFC 6066).
             ssl.hostname = host unless ip_literal?(host)
-            ssl.connect
+            if config.hostname_verification || !config.context.verify_hostname || ssl.hostname.nil?
+              ssl.connect
+            else
+              handshake_without_host_name_check(ssl, tcp)
+            end
             ssl.post_connection_check(host) if config.verify? && config.hostname_verification
           rescue Exception => e # rubocop:disable Lint/RescueException
             [ssl, tcp].each do |io|
@@ -185,6 +191,23 @@ module Async
           end
           ssl
         end
+
+        # `ssl.connect`, except that a supplied context with verify_hostname: true does not compare the certificate
+        # with the host name (the config said `hostname_verification: false`; the context is the caller's object and
+        # stays untouched, and OpenSSL::SSL::SSLContext cannot be copied). OpenSSL compares with the socket's
+        # `hostname` while the handshake completes, but only the ClientHello needs it (SNI): so the handshake runs
+        # step by step and the hostname is dropped once the ClientHello is out.
+        def self.handshake_without_host_name_check(ssl, tcp)
+          loop do
+            case ssl.connect_nonblock(exception: false)
+            when :wait_readable then tcp.wait_readable
+            when :wait_writable then tcp.wait_writable
+            else return
+            end
+            ssl.hostname = nil
+          end
+        end
+        private_class_method :handshake_without_host_name_check
 
         def self.plain_socket(host, port, connect_timeout)
           socket = TCPSocket.new(host, port, connect_timeout: connect_timeout)

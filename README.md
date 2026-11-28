@@ -121,7 +121,7 @@ protocol; `ssl: {}` means the system trust store, no client certificate) takes `
 `min_version` (`:TLS1_2` default, or `:TLS1_3`), `ciphers`, and `ssl_context` (a ready `OpenSSL::SSL::SSLContext`
 replaces all the others except `hostname_verification`; it stays your object, is not copied or frozen, and its live
 `verify_mode` decides whether the broker is verified). `sasl:` (required with a SASL protocol) takes `mechanism`,
-`username`/`password`/`authzid` (PLAIN, SCRAM), `token`/`extensions` (OAUTHBEARER; the extensions of a returned `Token`
+`username`/`password`/`authzid` (PLAIN, SCRAM; OAUTHBEARER rejects all three), `token`/`extensions` (OAUTHBEARER; the extensions of a returned `Token`
 are validated like these, and the configuration keeps frozen copies), and `scram_min_iterations` (default 4096) and
 `scram_max_iterations` (default 1_000_000, at most 2**31-1): a SCRAM server that asks for a count outside the range
 is refused before the key derivation runs, which would otherwise block the process. Contradictory combinations raise `Async::Kafka::ConfigError` (SASL options with a non-SASL protocol,

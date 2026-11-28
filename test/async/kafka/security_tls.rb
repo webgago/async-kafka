@@ -63,6 +63,38 @@ describe "Async::Kafka TLS" do
     end
   end
 
+  describe "a supplied ssl_context that verifies host names itself" do
+    def verifying_context
+      OpenSSL::SSL::SSLContext.new.tap do |ctx|
+        ctx.set_params(verify_mode: OpenSSL::SSL::VERIFY_PEER, verify_hostname: true,
+          cert_store: OpenSSL::X509::Store.new.tap {|store| store.add_cert(TestPki[:ca].cert)})
+      end
+    end
+
+    it "still rejects a certificate for another name by default" do
+      tls_broker(TestPki.server_context(:wrong_name)) do |broker|
+        security = AKS::Security.new(protocol: :ssl, ssl: {ssl_context: verifying_context})
+        conn = sec_connection(broker, security: security, host: "localhost")
+        expect(sec_outcome {conn.connect}).to be_a(AKS::TlsError)
+        conn.close
+      end
+    end
+
+    it "honours hostname_verification: false without changing the caller's context" do
+      tls_broker(TestPki.server_context(:wrong_name)) do |broker|
+        context = verifying_context
+        log = SecLog.new
+        security = AKS::Security.new(protocol: :ssl, ssl: {ssl_context: context, hostname_verification: false}, logger: log)
+        expect(log.text).to be(:include?, "host name verification is disabled")
+        conn = sec_connection(broker, security: security, host: "localhost").connect
+        expect(conn.connected?).to be == true
+        conn.close
+        expect(context.verify_hostname).to be == true
+        expect(context.verify_mode).to be == OpenSSL::SSL::VERIFY_PEER
+      end
+    end
+  end
+
   it "connects to anything with verify: false and warns once when the config is built" do
     log = SecLog.new
     tls_broker(TestPki.server_context(:untrusted_server)) do |broker|

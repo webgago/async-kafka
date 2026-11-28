@@ -115,6 +115,7 @@ module Async
               if @username || @password
                 raise ConfigError, "sasl: username:/password: do not apply to OAUTHBEARER (use token:)"
               end
+              raise ConfigError, "sasl: authzid: does not apply to OAUTHBEARER (only PLAIN and SCRAM)" if @authzid
             else
               raise ConfigError, "sasl: #{mechanism_name} needs username:" if @username.nil? || @username.empty?
               raise ConfigError, "sasl: #{mechanism_name} needs password:" if @password.nil?
