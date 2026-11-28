@@ -412,6 +412,8 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
           end
           generation = processor.consumer.generation
           processed = processor.stats.processed
+          # a complete stall (joined, nothing processed) must fail the test, the bounds below are all upper bounds
+          expect(processed).to be > 0
           processor.stop
           task.wait
           puts "backpressure: processed #{processed} in 12 s with handlers of 20 ms (limit 4), peak queued+running #{peak_work} (limit 12), " \
