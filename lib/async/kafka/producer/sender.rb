@@ -20,6 +20,9 @@ module Async
         RESET_CODES = [47, 59, 90].freeze # INVALID_PRODUCER_EPOCH, UNKNOWN_PRODUCER_ID, PRODUCER_FENCED
         # Errors that mean our idea of the partition leader is stale.
         STALE_METADATA_CODES = [3, 5, 6, 8, 9, 74, 75, 100].freeze # UNKNOWN_TOPIC_OR_PARTITION ... UNKNOWN_TOPIC_ID
+        # Retriable errors the broker answers after it may already have appended the batch, so resending without
+        # idempotence can duplicate it: NOT_ENOUGH_REPLICAS_AFTER_APPEND, REQUEST_TIMED_OUT.
+        AMBIGUOUS_CODES = [20, 7].freeze
         UNKNOWN_SERVER_ERROR = -1
         PRODUCE = Protocol::Messages::ProduceRequest
 
@@ -197,6 +200,8 @@ module Async
             else
               retry_or_fail(batch, error)
             end
+          elsif AMBIGUOUS_CODES.include?(code) && !idempotent? && !@producer.retry_ambiguous
+            fail_batch(batch, error, applied: :unknown) # at most once: do not resend what may be stored
           elsif Errors.for_code(code).retriable?
             retry_or_fail(batch, error, refresh: STALE_METADATA_CODES.include?(code))
           else

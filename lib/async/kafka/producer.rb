@@ -43,7 +43,12 @@ module Async
     # * Without idempotence at most one request per partition is in flight, so retries keep the order, but a
     #   request whose outcome is unknown (the connection broke after it was sent) may be applied twice if it is
     #   retried: `retry_ambiguous: true` (default) retries it anyway (at least once); `false` fails those records
-    #   with the ConnectionError instead (at most once).
+    #   with the ConnectionError instead (at most once). Ambiguous outcomes are a connection that broke after the
+    #   request was sent, a request abandoned at its delivery budget, and the broker answers that come after the
+    #   batch may already have been appended: NOT_ENOUGH_REPLICAS_AFTER_APPEND (20) and REQUEST_TIMED_OUT (7);
+    #   with `retry_ambiguous: false` these fail with the matching error instead of being resent. (Java retries
+    #   those two whenever `retries > 0`; this is a deliberately stricter at-most-once mode.) Errors the broker
+    #   returns before appending anything (e.g. NOT_ENOUGH_REPLICAS, 19) are always retried.
     #
     # Strings are sent as their raw bytes. Delivery reports carry millisecond timestamps.
     class Producer

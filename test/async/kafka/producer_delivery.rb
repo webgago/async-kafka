@@ -133,6 +133,57 @@ describe "Async::Kafka::Producer delivery" do
       end
     end
 
+    # Appends the request's batches to the log (as a broker does) and then answers `code` for the partitions.
+    def append_then_error(code)
+      lambda do |call|
+        call.partitions.each {|pc| call.broker.directory.append(pc.topic, pc.partition, pc.batches)}
+        FakeBroker::Fail.new(call.partitions.to_h {|pc| [[pc.topic, pc.partition], code]})
+      end
+    end
+
+    [20, 7].each do |code|
+      it "without idempotence and retry_ambiguous: false does not resend a batch the broker answered with post-append error #{code}" do
+        pt_run(topics: {"t" => 1}, idempotent: false, retry_ambiguous: false) do |producer, broker|
+          first = true
+          hook = append_then_error(code)
+          broker.produce_hook = ->(call) {first ? (first = false; hook.call(call)) : nil}
+          error = pt_outcome {producer.produce_sync("t", "v", timeout: 3)}
+          expect(error).to be_a(PK::Error)
+          expect(error.retriable?).to be == true # the broker's own classification is unchanged
+          expect(pt_log(broker, "t", 0).size).to be == 1 # at most once
+          expect(broker.produce_calls.size).to be == 1
+        end
+      end
+    end
+
+    it "still retries errors the broker rejected before appending (error 19) under retry_ambiguous: false" do
+      pt_run(topics: {"t" => 1}, idempotent: false, retry_ambiguous: false) do |producer, broker|
+        pt_script(broker, pt_fail(19))
+        expect(producer.produce_sync("t", "v", timeout: 3).offset).to be == 0
+        expect(pt_log(broker, "t", 0).size).to be == 1
+      end
+    end
+
+    it "retries post-append error 20 with retry_ambiguous: true (at least once)" do
+      pt_run(topics: {"t" => 1}, idempotent: false, retry_ambiguous: true) do |producer, broker|
+        first = true
+        hook = append_then_error(20)
+        broker.produce_hook = ->(call) {first ? (first = false; hook.call(call)) : nil}
+        producer.produce_sync("t", "v", timeout: 3)
+        expect(pt_log(broker, "t", 0).size).to be == 2
+      end
+    end
+
+    it "with idempotence resends after post-append error 20 and the broker stores the batch once" do
+      pt_run(topics: {"t" => 1}, retry_ambiguous: false) do |producer, broker|
+        first = true
+        hook = append_then_error(20)
+        broker.produce_hook = ->(call) {first ? (first = false; hook.call(call)) : nil}
+        producer.produce_sync("t", "v", timeout: 3)
+        expect(pt_log(broker, "t", 0).map(&:value)).to be == %w[v]
+      end
+    end
+
     it "with idempotence treats a Produce response that omits the partition as an unknown outcome (new producer id)" do
       pt_run(topics: {"t" => 1}) do |producer, broker|
         first = true
