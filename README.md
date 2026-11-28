@@ -117,7 +117,7 @@ With async-runner: `kafka_defaults bootstrap_servers: "...", security_protocol: 
 
 **Options.** `security_protocol:` is `:plaintext`, `:ssl`, `:sasl_plaintext` or `:sasl_ssl`. `ssl:` (only with an SSL
 protocol; `ssl: {}` means the system trust store, no client certificate) takes `ca_file`, `ca_path`, `cert_file` +
-`key_file` (+ `key_password`, a String or callable), `verify` (default true), `hostname_verification` (default true),
+`key_file` (+ `key_password`, a String or callable), `verify` (default true; only `true` or `false` are accepted, `nil` or anything else raises `ConfigError` instead of turning verification off), `hostname_verification` (default true),
 `min_version` (`:TLS1_2` default, or `:TLS1_3`), `ciphers`, and `ssl_context` (a ready `OpenSSL::SSL::SSLContext`
 replaces all the others except `hostname_verification`; it stays your object, is not copied or frozen, and its live
 `verify_mode` decides whether the broker is verified). `sasl:` (required with a SASL protocol) takes `mechanism`,
