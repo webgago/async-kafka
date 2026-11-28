@@ -662,3 +662,80 @@ describe "Async::Kafka::Producer delivery_timeout for batches in flight" do
     end
   end
 end
+
+describe "Async::Kafka::Producer InitProducerId failures" do
+  it "asks for fresh metadata when the cached brokers cannot be reached, so moved brokers are found" do
+    pt_run(topics: {"t" => 1}) do |producer, broker|
+      cluster = producer.instance_variable_get(:@cluster)
+      state = {refreshes: 0, failed: 0, refreshes_when_failed: nil}
+      cluster.singleton_class.prepend(Module.new do
+        define_method(:refresh_metadata!) do |*args, **kwargs|
+          state[:refreshes] += 1
+          super(*args, **kwargs)
+        end
+
+        define_method(:request) do |node_id, message, **options|
+          if message.is_a?(PK::Protocol::Messages::InitProducerIdRequest) && state[:failed] < 1
+            state[:failed] += 1
+            state[:refreshes_when_failed] = state[:refreshes]
+            raise PK::ConnectFailedError, "cached broker is unreachable"
+          end
+          super(node_id, message, **options)
+        end
+      end)
+      handle = producer.produce("t", "v")
+      expect(pt_until {state[:failed] == 1}).to be == true
+      # Nothing else asks for metadata here (no Produce is sent without a producer id, the cached leader is
+      # known, metadata_max_age is 300 s), so only the failure itself can have triggered a refresh.
+      expect(pt_until {state[:refreshes] > state[:refreshes_when_failed]}).to be == true
+      expect(handle.wait(timeout: 3)).to be_a(PK::DeliveryReport)
+    end
+  end
+end
+
+describe "Async::Kafka::Producer throttling" do
+  Throttled = Struct.new(:responses, :throttle_time_ms) unless defined?(Throttled)
+
+  def sender_of(producer) = producer.instance_variable_get(:@senders).values.first
+  def throttle!(sender, ms) = sender.send(:handle_response, [], Throttled.new([], ms))
+  def throttled_until(sender) = sender.instance_variable_get(:@throttled_until)
+
+  it "keeps the later deadline when a later response reports a shorter throttle" do
+    pt_run(topics: {"t" => 1}) do |producer, _broker|
+      producer.produce_sync("t", "warm", timeout: 3)
+      sender = sender_of(producer)
+      throttle!(sender, 2000)
+      deadline = throttled_until(sender)
+      throttle!(sender, 100) # another in-flight request's answer, handled a moment later
+      expect(throttled_until(sender)).to be >= deadline
+    end
+  end
+
+  it "still extends the pause when a later response asks for longer" do
+    pt_run(topics: {"t" => 1}) do |producer, _broker|
+      producer.produce_sync("t", "warm", timeout: 3)
+      sender = sender_of(producer)
+      throttle!(sender, 100)
+      before = throttled_until(sender)
+      throttle!(sender, 2000)
+      expect(throttled_until(sender)).to be > before
+    end
+  end
+
+  it "keeps waiting when a response extends the throttle while the sender is already sleeping it out" do
+    pt_run(topics: {"t" => 1}, linger: 0) do |producer, broker, task|
+      producer.produce_sync("t", "warm", timeout: 3)
+      sender = sender_of(producer)
+      sent = broker.produce_calls.size
+      started = pt_now
+      throttle!(sender, 150)
+      handle = producer.produce("t", "held") # the sender wakes up and sleeps the 150 ms
+      sleep 0.05
+      throttle!(sender, 500) # a response of an earlier in-flight request, 50 ms in
+      sleep 0.2 # past the original deadline (150 ms), well before the extended one (550 ms)
+      expect(broker.produce_calls.size).to be == sent
+      expect(handle.wait(timeout: 3)).to be_a(PK::DeliveryReport)
+      expect(pt_now - started).to be >= 0.5
+    end
+  end
+end

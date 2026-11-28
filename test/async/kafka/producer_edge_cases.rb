@@ -232,3 +232,28 @@ describe "Async::Kafka::Producer batch_sealed hook that suspends" do
     end
   end
 end
+
+describe "Async::Kafka::Producer close called from a batch_sealed hook" do
+  it "does not deadlock when the outer close flushes another batch and runs the hook again on the same task" do
+    producer_ref = nil
+    calls = 0
+    partitioner = Object.new
+    partitioner.define_singleton_method(:call) {|**| 0}
+    partitioner.define_singleton_method(:batch_sealed) do |_topic, _partition|
+      calls += 1
+      producer_ref.close(timeout: 2)
+    end
+    pt_run(topics: {"t" => 1}, idempotent: false, partitioner: partitioner, max_batch_bytes: 300, linger: 10,
+      delivery_timeout: 60) do |producer, _broker, task|
+      producer_ref = producer
+      producer.produce("t", "a" * 150)
+      # Overflows: seals batch 1 (hook -> close), and the close flush seals the open batch 2 (hook -> nested close).
+      started = pt_now
+      outcome = pt_outcome {task.with_timeout(2) {producer.produce("t", "b" * 150)}}
+      expect(outcome).to be_a(PK::DeliveryHandle)
+      expect(pt_now - started).to be < 1 # a deadlocked nested close only gives up at the 2 s guard
+      expect(calls).to be >= 2
+      expect(producer.closed?).to be == true
+    end
+  end
+end
