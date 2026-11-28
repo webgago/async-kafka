@@ -76,6 +76,7 @@ module Async
 
         def assign(tps, offsets = {})
           @positions.assign(tps, offsets)
+          @events.notify # a blocked poll must see an error (NoOffsetError) the assignment just made pending
           kick
         end
 

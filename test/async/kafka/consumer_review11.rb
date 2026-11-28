@@ -36,4 +36,24 @@ describe "Async::Kafka::Consumer review fixes" do
       end
     end
   end
+
+  describe "assign with auto_offset_reset: :none" do
+    it "wakes a poll that is already blocked so it raises NoOffsetError" do
+      ct_run(auto_offset_reset: :none) do |consumer, _broker, task|
+        consumer.assign([["t", 0]], offsets: {["t", 0] => 0})
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        poller = task.async do
+          consumer.poll(timeout: 5)
+        rescue StandardError => e
+          e
+        end
+        task.yield
+        consumer.assign([["t", 0], ["t", 1]], offsets: {["t", 0] => 0})
+        result = poller.wait
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        expect(result).to be_a(CK::NoOffsetError)
+        expect(elapsed).to be < 2
+      end
+    end
+  end
 end
