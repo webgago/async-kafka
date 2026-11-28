@@ -84,6 +84,16 @@ module Async
           kick
         end
 
+        # Stops fetching the partitions and drops what is buffered (late answers are ignored); positions stay.
+        def hold(tps)
+          tps.each do |tp|
+            state = @positions[tp] or next
+            state.held = true
+            state.discard_buffer
+          end
+          kick
+        end
+
         def release(tps)
           tps.each {|tp| @positions[tp]&.held = false}
           kick

@@ -1,0 +1,221 @@
+# frozen_string_literal: true
+
+require "async"
+
+require_relative "../../errors"
+require_relative "../../retry"
+require_relative "coordinator"
+
+module Async
+  module Kafka
+    class Consumer
+      module Group
+        # Who is committing: the member id and generation of the group membership, or the anonymous identity of a
+        # consumer that only has a group id (manual assignment): no member id, generation -1.
+        Identity = Data.define(:member_id, :generation, :instance_id) do
+          def anonymous? = generation.negative?
+        end
+        ANONYMOUS = Identity.new(member_id: "", generation: -1, instance_id: nil).freeze
+
+        # OffsetCommit and OffsetFetch against the group coordinator, with retries.
+        #
+        # `identity` is called for every attempt and returns the Identity to commit under (or raises
+        # CommitFailedError when the member is not in a state to commit). Offsets are "next offset to read".
+        # The committer remembers what it committed (or fetched at assignment) per partition, so unchanged
+        # offsets are never sent again.
+        class Committer
+          COMMIT = Protocol::Messages::OffsetCommitRequest
+          FETCH = Protocol::Messages::OffsetFetchRequest
+          # Partition errors worth another attempt after the coordinator was looked up again.
+          RETRIABLE_COMMIT = (Codes::COORDINATOR_TROUBLE + [Codes::REQUEST_TIMED_OUT]).freeze
+
+          attr_reader :commits
+
+          # `on_membership_error` is called as (code, identity) when the broker says the identity is no longer valid.
+          def initialize(coordinator:, settings:, identity:, on_membership_error: nil)
+            @coordinator = coordinator
+            @settings = settings
+            @identity = identity
+            @on_membership_error = on_membership_error
+            @committed = {}
+            @commits = 0
+          end
+
+          def group_id = @coordinator.group_id
+
+          # {tp => offset} as last committed (or fetched at assignment) by this consumer.
+          def committed_offsets = @committed.dup
+
+          # Replaces what is known about `tps`: `known` ({tp => offset}) are the broker's committed offsets, the other
+          # partitions have none.
+          def seed(tps, known)
+            tps.each {|tp| @committed.delete(tp)}
+            @committed.merge!(known)
+          end
+
+          def forget(tps) = tps.each {|tp| @committed.delete(tp)}
+
+          # The offsets in `offsets` that differ from what is already committed.
+          def changed(offsets) = offsets.reject {|tp, offset| @committed[tp] == offset}
+
+          # Commits {tp => offset}; returns the offsets that were stored (empty when nothing changed). Retriable
+          # failures (coordinator moving, loading) are retried for up to `timeout` seconds; a membership error raises
+          # CommitFailedError; anything else raises the broker's error.
+          def commit(offsets, timeout: @settings.api_timeout)
+            pending = changed(offsets)
+            return {} if pending.empty?
+            started = @settings.clock.call
+            attempt = 0
+            stored = {}
+            loop do
+              identity = @identity.call
+              left = timeout - (@settings.clock.call - started)
+              error = begin
+                @coordinator.ensure!(deadline: [left, 0].max)
+                attempt_commit(pending, identity, stored)
+              rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
+                raise unless e.retriable? || e.is_a?(ConnectionError)
+                e
+              end
+              return stored if pending.empty?
+              attempt += 1
+              delay = Retry.backoff(attempt, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2, @settings.random)
+              if @settings.clock.call - started + delay > timeout
+                raise error || Error.new("committing offsets of group #{group_id.inspect} did not complete in #{timeout}s")
+              end
+              sleep(delay)
+            end
+          end
+
+          # {tp => offset or nil (nothing committed)} from OffsetFetch. Retries what is retriable (including
+          # UNSTABLE_OFFSET_COMMIT: a transaction has pending offsets) for up to `timeout` seconds.
+          def fetch(tps, timeout: @settings.api_timeout)
+            return {} if tps.empty?
+            started = @settings.clock.call
+            attempt = 0
+            loop do
+              left = timeout - (@settings.clock.call - started)
+              begin
+                @coordinator.ensure!(deadline: [left, 0].max)
+                return attempt_fetch(tps)
+              rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
+                raise unless e.retriable? || e.is_a?(ConnectionError)
+                attempt += 1
+                delay = Retry.backoff(attempt, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2, @settings.random)
+                raise e if @settings.clock.call - started + delay > timeout
+                sleep(delay)
+              end
+            end
+          end
+
+          private
+
+          # One OffsetCommit. Moves committed partitions out of `pending` into `stored`. Returns the retriable error
+          # that is left (or nil); raises for the others.
+          def attempt_commit(pending, identity, stored)
+            message = commit_request(pending, identity)
+            response = @coordinator.request(message, timeout: @settings.request_timeout)
+            @commits += 1
+            retriable = nil
+            fatal = nil
+            response.topics.each do |topic|
+              topic.partitions.each do |part|
+                tp = [topic.name, part.partition_index]
+                next unless pending.key?(tp)
+                code = part.error_code
+                if code.zero?
+                  stored[tp] = @committed[tp] = pending.delete(tp)
+                elsif Codes::MEMBERSHIP.include?(code)
+                  fatal ||= membership_failure(code, identity)
+                elsif RETRIABLE_COMMIT.include?(code)
+                  @coordinator.error_seen(code)
+                  retriable ||= Errors.exception_for(code, "OffsetCommit of group #{group_id.inspect} for #{tp.join("-")}")
+                else
+                  fatal ||= Errors.exception_for(code, "OffsetCommit of group #{group_id.inspect} for #{tp.join("-")}")
+                end
+              end
+            end
+            raise fatal if fatal
+            retriable
+          end
+
+          def membership_failure(code, identity)
+            @on_membership_error&.call(code, identity)
+            name = Errors.for_code(code).name
+            member = identity.anonymous? ? "no group membership" : "member #{identity.member_id.inspect}, generation #{identity.generation}"
+            reason = case code
+            when Codes::REBALANCE_IN_PROGRESS then "the group is rebalancing"
+            when Codes::FENCED_INSTANCE_ID then "another consumer took over the group instance id #{identity.instance_id.inspect}"
+            else "the member is not part of the current generation any more"
+            end
+            CommitFailedError.new(
+              "offset commit for group #{group_id.inspect} (#{member}) was refused with #{name}: #{reason}. " \
+              "The partitions were (or will be) given to another member, so records returned by earlier polls " \
+              "and not yet committed may be processed again there.",
+              group_id: group_id, member_id: identity.member_id, generation: identity.generation, code: code
+            )
+          end
+
+          def commit_request(offsets, identity)
+            topics = offsets.group_by {|(topic, _), _| topic}.map do |name, entries|
+              partitions = entries.map do |(_, partition), offset|
+                COMMIT::OffsetCommitRequestPartition.new(partition_index: partition, committed_offset: offset,
+                  committed_leader_epoch: -1, committed_metadata: nil)
+              end
+              COMMIT::OffsetCommitRequestTopic.new(name: name, partitions: partitions)
+            end
+            COMMIT.new(group_id: group_id, generation_id_or_member_epoch: identity.generation,
+              member_id: identity.member_id, group_instance_id: identity.instance_id, topics: topics)
+          end
+
+          def attempt_fetch(tps)
+            version = @coordinator.version_for(FETCH)
+            response = @coordinator.request(fetch_request(tps, version), timeout: @settings.request_timeout, version: version)
+            results = {}
+            code = nil
+            if version >= 8
+              group = response.groups.find {|g| g.group_id == group_id}
+              code = group ? group.error_code : Codes::COORDINATOR_NOT_AVAILABLE
+              group&.topics&.each do |t|
+                t.partitions.each {|p| results[[t.name, p.partition_index]] = [p.committed_offset, p.error_code]}
+              end
+            else
+              code = version >= 2 ? response.error_code : 0
+              response.topics.each do |t|
+                t.partitions.each {|p| results[[t.name, p.partition_index]] = [p.committed_offset, p.error_code]}
+              end
+            end
+            check_fetch_code(code, nil)
+            tps.to_h do |tp|
+              offset, part_code = results[tp]
+              check_fetch_code(part_code, tp) if part_code
+              [tp, offset && offset >= 0 ? offset : nil]
+            end
+          end
+
+          def check_fetch_code(code, tp)
+            return if code.nil? || code.zero?
+            @coordinator.error_seen(code)
+            what = "OffsetFetch of group #{group_id.inspect}#{tp && " for #{tp.join("-")}"}"
+            raise Errors.exception_for(code, what)
+          end
+
+          def fetch_request(tps, version)
+            if version >= 8
+              topics = tps.group_by(&:first).map do |name, list|
+                FETCH::OffsetFetchRequestTopics.new(name: name, partition_indexes: list.map(&:last))
+              end
+              group = FETCH::OffsetFetchRequestGroup.new(group_id: group_id, topics: topics)
+              FETCH.new(groups: [group], require_stable: true)
+            else
+              topics = tps.group_by(&:first).map do |name, list|
+                FETCH::OffsetFetchRequestTopic.new(name: name, partition_indexes: list.map(&:last))
+              end
+              FETCH.new(group_id: group_id, topics: topics, require_stable: true)
+            end
+          end
+        end
+      end
+    end
+  end
+end
