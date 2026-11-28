@@ -16,6 +16,7 @@ module Async
         @connections = {}
         @locks = Hash.new {|hash, key| hash[key] = Mutex.new}
         @dialing = {}
+        @waiting = Hash.new(0) # callers inside #checkout per key (queued on the lock, or holding it)
         @generations = Hash.new(0) # bumped by close_where so a dial that overlapped it is discarded
         @closed = false
       end
@@ -25,17 +26,22 @@ module Async
         # Read before queueing on the key lock: if close_where invalidates the key while this caller waits
         # behind another dial, the address it resolved is obsolete and it must not dial or cache it.
         generation = @generations[key]
-        @locks[key].synchronize do
-          raise ConnectionClosedError.new("connection pool is closed", host: host, port: port, request_sent: false) if @closed
-          if @generations[key] != generation
-            raise ConnectionClosedError.new("connection to #{host}:#{port} was discarded while it was queued", host: host, port: port,
-              request_sent: false)
+        @waiting[key] += 1
+        begin
+          @locks[key].synchronize do
+            raise ConnectionClosedError.new("connection pool is closed", host: host, port: port, request_sent: false) if @closed
+            if @generations[key] != generation
+              raise ConnectionClosedError.new("connection to #{host}:#{port} was discarded while it was queued", host: host, port: port,
+                request_sent: false)
+            end
+            connection = @connections[key]
+            return connection if connection&.connected? && connection.host == host && connection.port == port
+            @connections.delete(key)
+            connection&.close # unusable, or dialed for an address the caller no longer wants
+            dial(key, host, port, node_id, generation)
           end
-          connection = @connections[key]
-          return connection if connection&.connected? && connection.host == host && connection.port == port
-          @connections.delete(key)
-          connection&.close # unusable, or dialed for an address the caller no longer wants
-          dial(key, host, port, node_id, generation)
+        ensure
+          release_waiting(key, generation)
         end
       end
 
@@ -43,7 +49,7 @@ module Async
       # matching key fail instead of being cached. Keys nobody is using (or dialing) any more lose their lock and
       # generation entries too, so closed owners do not leave bookkeeping behind.
       def close_where
-        @dialing.each_key {|key| @generations[key] += 1 if yield(key)}
+        @waiting.each_key {|key| @generations[key] += 1 if yield(key)}
         doomed = @connections.select {|key, _| yield key}
         doomed.each_key {|key| @connections.delete(key)}
         doomed.each_value(&:close)
@@ -63,11 +69,20 @@ module Async
 
       private
 
-      # Drops the lock and generation of matching keys that are not locked (so nobody waits for them) and not
-      # being dialed.
+      # The last caller out of a key that close_where invalidated while it was inside (a dial that was interrupted, a
+      # queue it was waiting in) removes the lock and generation: nobody is left that needs them, and an owner that
+      # is gone would otherwise leave them behind for good.
+      def release_waiting(key, generation)
+        @waiting.delete(key) if (@waiting[key] -= 1) <= 0
+        return unless @waiting[key].zero? && @generations[key] != generation && !@connections.key?(key)
+        @locks.delete(key)
+        @generations.delete(key)
+      end
+
+      # Drops the lock and generation of matching keys that nobody is inside #checkout for (so nobody waits for them).
       def forget_idle
         @locks.delete_if do |key, lock|
-          next false unless yield(key) && !lock.locked? && !@dialing.key?(key)
+          next false unless yield(key) && !lock.locked? && !@waiting.key?(key)
           @generations.delete(key)
           true
         end
