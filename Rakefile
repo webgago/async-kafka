@@ -23,6 +23,15 @@ namespace :test do
   end
 
   namespace :integration do
+    desc "TLS/SASL integration tests; start the broker with test/integration/security/up.sh DIR and pass KAFKA_SECURITY_DIR=DIR"
+    task :security do
+      ENV["KAFKA_BOOTSTRAP"] ||= "localhost:9092"
+      ENV["KAFKA_CONTAINER"] ||= "asynckafka-m8"
+      abort "KAFKA_SECURITY_DIR must name the directory test/integration/security/up.sh wrote the certificates to" if
+        ENV["KAFKA_SECURITY_DIR"].to_s.empty?
+      sh "bundle exec sus test/integration/security.rb"
+    end
+
     desc "Integration tests including the ones that restart the broker's container (KAFKA_CONTAINER required), one file per process"
     task :restart do
       ENV["KAFKA_BOOTSTRAP"] ||= "localhost:9092"

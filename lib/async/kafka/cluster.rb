@@ -146,6 +146,9 @@ module Async
 
       def closed? = @pool.closed?
 
+      # The open connections (diagnostics).
+      def connections = @pool.connections
+
       private
 
       def age(snapshot) = @clock.call - snapshot.fetched_at

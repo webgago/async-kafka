@@ -61,9 +61,96 @@ Async::Kafka::Retry.run(retries: 5, deadline: 30) {|attempt| cluster.refresh_met
 
 `Async::Kafka::Connection` is one TCP connection: pipelined requests (`max_in_flight`, default 5), one reader
 fiber, per-request deadlines (the request's own wait + `request_timeout_overhead`, default 10 s; a timeout closes
-the connection), ApiVersions negotiation with the v0 fallback, and a `socket_factory:` hook for TLS later.
+the connection), ApiVersions negotiation with the v0 fallback, and a `socket_factory:` hook (TLS and SASL go through
+`security:`, see Security below).
 Broker error codes are `Async::Kafka::Errors` (generated from Kafka's `Errors.java`; `rake kafka:errors:fetch
 kafka:errors:generate`); transport failures are `Async::Kafka::ConnectionError` subclasses.
+
+## Security
+
+All four Kafka security protocols work for `Cluster`, `Producer`, `Consumer`, `Async::Kafka.consume`/`Processor` and the
+async-runner `consume`/`kafka_defaults` helpers: `:plaintext` (default), `:ssl`, `:sasl_plaintext` and `:sasl_ssl`,
+with the SASL mechanisms PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER, including re-authentication
+(KIP-368). **GSSAPI/Kerberos is not supported**, and neither are SASL delegation tokens.
+
+The options are the same everywhere (they travel through `**cluster_options`), inline or as one prebuilt object:
+
+```ruby
+# TLS only (the broker's certificate must chain to a CA you trust)
+Async::Kafka::Producer.new(bootstrap_servers: "broker:9093",
+  security_protocol: :ssl, ssl: {ca_file: "/etc/kafka/ca.pem"})
+
+# SASL_SSL with SCRAM; the password may be a callable, resolved on every (re)authentication
+Async::Kafka::Consumer.new(bootstrap_servers: "broker:9095", group_id: "billing",
+  security_protocol: :sasl_ssl,
+  ssl: {ca_file: "/etc/kafka/ca.pem"},
+  sasl: {mechanism: :scram_sha_512, username: "billing", password: -> {File.read("/run/secrets/kafka-pw").strip}})
+
+# SASL_PLAINTEXT with PLAIN (credentials cross the network in clear: only on a trusted network)
+sasl = {mechanism: :plain, username: "app", password: ENV.fetch("KAFKA_PASSWORD")}
+Async::Kafka::Producer.new(bootstrap_servers: "broker:9094", security_protocol: :sasl_plaintext, sasl: sasl)
+
+# OAUTHBEARER: the callable returns the JWT (a String, or Token.new(value:, extensions: {...}))
+Async::Kafka.consume(["orders"], bootstrap_servers: "broker:9095", group_id: "billing", commit: :message,
+  security_protocol: :sasl_ssl, ssl: {ca_file: "/etc/kafka/ca.pem"},
+  sasl: {mechanism: :oauthbearer, token: -> {token_cache.fetch}, extensions: {"traceId" => "x"}}) {|m| handle(m)}
+
+# Mutual TLS (the client certificate is the identity)
+ssl = {ca_file: "ca.pem", cert_file: "client.crt", key_file: "client.key", key_password: -> {read_secret}}
+
+# One prebuilt, immutable, validated object shared by a pool, a producer and consumers
+security = Async::Kafka::Security.new(protocol: :sasl_ssl, ssl: ssl, sasl: sasl)
+cluster  = Async::Kafka::Cluster.new(bootstrap_servers: "broker:9095", security: security)
+producer = Async::Kafka::Producer.new(cluster: cluster)
+```
+
+With async-runner: `kafka_defaults bootstrap_servers: "...", security_protocol: :sasl_ssl, ssl: {...}, sasl: {...}`
+(or the same keywords on `consume`).
+
+**Options.** `security_protocol:` is `:plaintext`, `:ssl`, `:sasl_plaintext` or `:sasl_ssl`. `ssl:` (only with an SSL
+protocol; `ssl: {}` means the system trust store, no client certificate) takes `ca_file`, `ca_path`, `cert_file` +
+`key_file` (+ `key_password`, a String or callable), `verify` (default true), `hostname_verification` (default true),
+`min_version` (`:TLS1_2` default, or `:TLS1_3`), `ciphers`, and `ssl_context` (a ready `OpenSSL::SSL::SSLContext`
+replaces all the others except `hostname_verification`). `sasl:` (required with a SASL protocol) takes `mechanism`,
+`username`/`password`/`authzid` (PLAIN, SCRAM), `token`/`extensions` (OAUTHBEARER) and `scram_min_iterations`
+(default 4096). Contradictory combinations raise `Async::Kafka::ConfigError` (SASL options with a non-SASL protocol,
+SSL options with `:plaintext`, unknown mechanism or option, missing credentials). `verify: false` is allowed and logs
+a warning when the configuration is built; so does `hostname_verification: false`.
+
+**Truststore.** Point `ca_file:` at the PEM file with your CA (several certificates in one file are fine) or
+`ca_path:` at an OpenSSL hashed directory. With neither, the system store (OpenSSL's default paths) is used. A Java
+truststore (`truststore.jks`/`.p12`) is not read: export the CA with
+`keytool -exportcert -rfc -alias ca -keystore truststore.p12 > ca.pem`.
+
+**Host name verification** checks the certificate against the host name the client actually dials: the bootstrap
+host for bootstrap connections, the advertised `host:port` from the metadata for every other broker. Names match
+`DNS` SANs (wildcards included) and IP addresses match `IP` SANs; SNI is sent for names, not for IP literals.
+Advertised listeners must therefore carry names your certificates cover. A failure raises `Async::Kafka::TlsError`
+(not a `ConnectionError`, so producers and consumers surface it instead of retrying).
+
+**Authentication errors.** A rejected login raises `Async::Kafka::AuthenticationError` (`mechanism`, `host`, `port`,
+`code`, the broker's `server_message`; never the secret). It is not retriable: `produce`/`poll`/`commit` raise it, a
+producer batch fails with it. A mechanism the broker did not enable lists the ones it did. SCRAM verifies the server
+signature (a server that does not know the password is refused) and refuses fewer than `scram_min_iterations`.
+Non-ASCII passwords are sent as UTF-8 without SASLprep. OAUTHBEARER never caches: `token:` is called on every
+(re)authentication, which is how you refresh; getting the token (OIDC, client credentials) is the application's job.
+Authorization failures (`TOPIC_/GROUP_/CLUSTER_/TRANSACTIONAL_ID_AUTHORIZATION_FAILED`) are non-retriable
+`Async::Kafka::Errors::*` errors from `produce`, `poll`, `commit` and the Processor.
+
+**Mismatches.** A TLS client against a plaintext listener, or a plaintext client against a TLS listener, fails fast
+with `Async::Kafka::SecurityProtocolMismatchError` (a `ConnectionError`, because a restarting broker looks the same)
+whose message names the likely misconfiguration. A TLS 1.3 broker that rejects the client certificate reports it the
+same way ("mutual TLS").
+
+**Re-authentication (KIP-368).** When the broker announces a session lifetime (`connections.max.reauth.ms`) the
+connection re-authenticates in place at 85-95% of it: requests in flight finish first, new requests wait in arrival
+order and are sent in that order afterwards (idempotent ordering and group requests stay in order), and
+SaslHandshake/SaslAuthenticate bypass the queue. A failed re-authentication closes the connection; waiting requests
+fail with a retriable `ConnectionClosedError`, and the next attempt dials and authenticates from scratch.
+
+Never logged: passwords, tokens, key passwords. `inspect`/`to_s` of the configuration show `[FILTERED]`.
+Not supported: GSSAPI, delegation tokens, SASL extensions other than OAUTHBEARER's, certificate or credential reload
+for TLS contexts while running (build a new `Security`/client), CRL/OCSP checks beyond what OpenSSL does by default.
 
 ## Producer
 
@@ -365,6 +452,13 @@ into the Interrupt that triggers the graceful shutdown). The runner gem is an op
 ```sh
 bundle exec sus                    # unit tests: no network, no Docker (an in-process fake broker)
 ```
+
+TLS and SASL are tested against the same fake broker (a TLS listener with certificates generated at test time, a
+SASL server with its own RFC-formula SCRAM implementation) and live: `test/integration/security/up.sh DIR` starts one
+container `asynckafka-m8` (apache/kafka 4.0.0) with PLAINTEXT 9092, SSL 9093, SASL_PLAINTEXT 9094, SASL_SSL 9095, a
+mutual-TLS listener 9096 and an SSL listener with a wrong-host certificate 9097 (`connections.max.reauth.ms=5000` on
+the SASL listeners; keystores are made inside the container with `keytool`; the CA and client certificate are copied
+into `DIR`), then `KAFKA_SECURITY_DIR=DIR bundle exec rake test:integration:security`; `down.sh` removes the container.
 
 Integration tests need a real broker. They are inert unless `KAFKA_BOOTSTRAP` is set:
 

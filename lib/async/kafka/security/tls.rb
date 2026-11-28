@@ -186,7 +186,7 @@ module Async
           address = "#{host}:#{port}"
           case error
           when OpenSSL::SSL::SSLError
-            if error.message.match?(NOT_TLS) || error.message.match?(/unexpected eof/i)
+            if error.message.match?(NOT_TLS) || error.message.match?(/unexpected eof|returned=[56]\b/i)
               mismatch(address, host, port, "closed the connection or answered with something that is not TLS " \
                 "during the TLS handshake (#{error.message})")
             else
