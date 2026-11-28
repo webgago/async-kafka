@@ -51,6 +51,9 @@ class FakeBroker
 
   def address = "127.0.0.1:#{@port}"
 
+  # Client connections the broker still sees open.
+  def open_connections = @clients.count {|c| !c.closed?}
+
   def on(api_key, &handler)
     @handlers[api_key] = handler
     self
