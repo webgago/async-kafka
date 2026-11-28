@@ -87,7 +87,7 @@ Each runs in its own worktree under `.worktrees/`. Nothing is pushed without app
 2. Schema codegen and primitives, with golden-byte tests.
 3. RecordBatch v2 and CRC-32C, compared against `kafka-dump-log` output.
 4. Connection, ApiVersions and Metadata: first contact with a real broker. **Done** (see notes below).
-5. Producer MVP, then idempotence.
+5. Producer MVP, then idempotence. **Done** (see notes below).
 6. Consumer MVP (manual assignment), then groups (classic eager protocol), then `commit:` and `ordering:`.
 7. Runner integration and `examples/consume.rb`, tested with `--forked` and `--threaded`.
 8. Compression, TLS and SASL.
@@ -112,6 +112,31 @@ Milestones 2 and 3 are independent and can run in parallel.
 - `Retry.run(idempotent: true)` also retries errors that may have reached the broker (`maybe_delivered?`).
 - Error table generated from `Errors.java` 4.0.0; retriable = exception class descends from `RetriableException`.
 - Verified live against Kafka 4.0.0 (`rake test:integration`).
+
+### Milestone 5 notes
+
+- Producer layout: `Producer` (API, dispatcher fiber, InitProducerId) / `Accumulator` (per-partition queues, buffer
+  accounting, draining, expiry) / `Sender` (one fiber per leader broker; one child fiber per in-flight request) /
+  `Idempotence` / `Batch` / `DeliveryHandle`. Ready batches leave a partition's queue only from its head; a retried
+  batch is reinserted by its `serial`, so it always precedes newer batches.
+- Sequences are assigned (and the batch encoded) when a batch is first drained for sending and kept for every
+  retry. They are only renumbered by a producer id reset (all in-flight requests finished, new id from
+  InitProducerId, every partition restarts at 0). A batch the broker definitely rejected (non-retriable error)
+  gives its sequence back when nothing was sequenced after it; otherwise a reset is requested. Timeouts and
+  broker-unknown outcomes always reset.
+- Metadata: leaders come from `Cluster#cached_metadata`; a failure requests a refresh by topic, coalesced in the
+  dispatcher (a failure of a request sent before the running refresh started is ignored). Leaderless partitions are
+  polled with backoff.
+- Produce is spoken at the negotiated version (3..11; 4.0 brokers offer 3..12). Idempotence
+  needs InitProducerId v4 (non-transactional, `transaction_timeout_ms` = Int32 max like the Java client).
+- `Connection#request(response: false)` was added for acks=0: verified live that Kafka 4.0.0 sends no response.
+- Verified live against Kafka 4.0.0: keyed placement equals the Java console producer's (33 keys, 6 partitions) and
+  our Murmur2; reports' offsets match console-consumer and `kafka-dump-log` output; idempotent batches carry a real
+  producerId with contiguous baseSequence per partition; gzip batches are flagged; 20 fibers x 500 records keep
+  order; a broker restart in the middle of a run loses and duplicates nothing (no producer id reset needed).
+- Not done: transactions, SASL/TLS, using `current_leader`/`node_endpoints` from Produce responses (v10+) to skip a
+  metadata round trip, batch splitting after a broker MESSAGE_TOO_LARGE (records fail instead), sticky partitioner
+  load statistics (Java's adaptive partitioning).
 
 ## 7. Unverified
 

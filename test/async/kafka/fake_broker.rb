@@ -17,16 +17,82 @@ class FakeBroker
   GarbageBody = Class.new
   Oversize = Class.new
   Hang = Class.new
+  NoReply = Class.new
+  # Produce hook results: reject partitions with error codes ({[topic, partition] => code}, others are appended
+  # normally); or append everything and then drop the connection without answering (an ambiguous failure).
+  Fail = Struct.new(:codes)
+  ApplyThenDisconnect = Class.new
+  # What the broker received in one Produce request, with the batches decoded by the project's own codec.
+  ProduceCall = Struct.new(:request, :broker, :partitions, keyword_init: true)
+  PartitionCall = Struct.new(:topic, :partition, :bytes, :batches, keyword_init: true)
+  # One record as stored in a partition log.
+  Stored = Struct.new(:offset, :key, :value, :headers, :timestamp, :producer_id, :producer_epoch, :base_sequence,
+    keyword_init: true)
+
+  # State shared by the brokers of one fake cluster: who leads which partition, the partition logs (with a
+  # broker-like idempotence check) and producer ids.
+  class Directory
+    attr_reader :brokers, :topics, :logs, :batches, :init_requests
+
+    # topics: {"name" => partition_count | [leader_node_id, ...]} (-1 = no leader). Counts are led by the
+    # first broker that joins.
+    def initialize(topics, strict_first_sequence: true)
+      @strict_first_sequence = strict_first_sequence
+      @topics = topics.transform_values {|v| v.is_a?(Integer) ? v : v.dup}
+      @brokers = []
+      @logs = Hash.new {|h, k| h[k] = []}
+      @batches = Hash.new {|h, k| h[k] = []}
+      @producers = {}
+      @next_pid = 1000
+      @init_requests = []
+    end
+
+    def add(broker)
+      @brokers << broker
+      @topics.transform_values! {|v| v.is_a?(Integer) ? Array.new(v) {broker.node_id} : v}
+    end
+
+    def broker(node_id) = @brokers.find {|b| b.node_id == node_id}
+    def leader(topic, partition) = @topics.dig(topic, partition)
+    def new_producer_id = (@next_pid += 1)
+    def records(topic, partition) = @logs[[topic, partition]]
+
+    # Appends the decoded batches like a broker would. Returns [error_code, base_offset].
+    def append(topic, partition, batches)
+      log = @logs[[topic, partition]]
+      base = log.size
+      batches.each do |batch|
+        if batch.producer_id >= 0
+          state = (@producers[[topic, partition, batch.producer_id]] ||= {next: @strict_first_sequence ? 0 : batch.base_sequence, seen: {}})
+          if batch.base_sequence != state[:next]
+            return [46, state[:seen][batch.base_sequence]] if state[:seen].key?(batch.base_sequence)
+            return [45, -1]
+          end
+          state[:seen][batch.base_sequence] = log.size
+          state[:next] = (batch.base_sequence + batch.records.size) % 2**31
+        end
+        @batches[[topic, partition]] << batch
+        batch.records.each do |r|
+          log << Stored.new(offset: log.size, key: r.key, value: r.value, headers: r.headers, timestamp: r.timestamp,
+            producer_id: batch.producer_id, producer_epoch: batch.producer_epoch, base_sequence: batch.base_sequence)
+        end
+      end
+      [0, base]
+    end
+  end
 
   Messages = Async::Kafka::Protocol::Messages
   Protocol = Async::Kafka::Protocol
 
-  attr_reader :port, :requests, :max_pending, :connections_accepted
+  attr_reader :port, :requests, :max_pending, :connections_accepted, :node_id, :directory, :produce_calls
+  attr_accessor :produce_hook, :throttle_ms
 
   # topics: {"name" => partition_count}; api_versions_max: highest ApiVersions version it understands.
-  def initialize(node_id: 1, topics: {}, api_versions_max: 3, ranges: nil)
+  def initialize(node_id: 1, topics: {}, api_versions_max: 3, ranges: nil, directory: nil)
     @node_id = node_id
-    @topics = topics
+    @directory = directory || Directory.new(topics)
+    @directory.add(self)
+    @produce_calls = []
     @api_versions_max = api_versions_max
     @ranges = ranges || Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
     @handlers = {}
@@ -134,10 +200,12 @@ class FakeBroker
     handler ? handler.call(request) : default_response(request)
   end
 
-  def default_response(request)
+  def default_response(request, hook: true)
     case request.api_key
     when 18 then api_versions(request)
     when 3 then metadata(request)
+    when 0 then produce(request, hook: hook)
+    when 22 then init_producer_id(request)
     else raise "FakeBroker has no handler for api_key #{request.api_key}"
     end
   end
@@ -146,6 +214,7 @@ class FakeBroker
     case reply
     when Disconnect then client.close
     when Hang then sleep
+    when NoReply then nil
     when GarbageBody
       header = Protocol::ResponseHeader.new(correlation_id: request.correlation_id)
       client.write(Protocol::Framing.frame(header.encode(Protocol::ResponseHeader.version_for(3, request.version)) + "\xff\xff\xff".b))
@@ -153,7 +222,7 @@ class FakeBroker
     when V0Reply then client.write(frame_for(request, reply.response, version: 0))
     when Delay
       sleep reply.seconds
-      deliver(client, request, reply.response || default_response(request))
+      deliver(client, request, reply.response || default_response(request, hook: false))
     when Truncate
       frame = frame_for(request, reply.response)
       client.write(frame.byteslice(0, frame.bytesize / 2))
@@ -189,21 +258,60 @@ class FakeBroker
   V0Reply = Struct.new(:response)
 
   def metadata(request)
-    wanted = request.message.topics&.map(&:name) || @topics.keys
+    wanted = request.message.topics&.map(&:name) || @directory.topics.keys
     topics = wanted.map do |name|
-      count = @topics[name]
-      if count.nil?
+      leaders = @directory.topics[name]
+      if leaders.nil?
         Messages::MetadataResponse::MetadataResponseTopic.new(error_code: 3, name: name, partitions: [])
       else
-        partitions = Array.new(count) do |i|
-          Messages::MetadataResponse::MetadataResponsePartition.new(partition_index: i, leader_id: @node_id,
-            leader_epoch: 0, replica_nodes: [@node_id], isr_nodes: [@node_id])
+        partitions = leaders.each_with_index.map do |leader, i|
+          Messages::MetadataResponse::MetadataResponsePartition.new(partition_index: i, leader_id: leader,
+            error_code: leader.negative? ? 5 : 0, leader_epoch: 0, replica_nodes: [leader], isr_nodes: [leader])
         end
         Messages::MetadataResponse::MetadataResponseTopic.new(name: name, topic_id: ("\x01" * 16).b,
           partitions: partitions)
       end
     end
-    broker = Messages::MetadataResponse::MetadataResponseBroker.new(node_id: @node_id, host: "127.0.0.1", port: @port)
-    Messages::MetadataResponse.new(brokers: [broker], cluster_id: "fake", controller_id: @node_id, topics: topics)
+    brokers = @directory.brokers.map do |b|
+      Messages::MetadataResponse::MetadataResponseBroker.new(node_id: b.node_id, host: "127.0.0.1", port: b.port)
+    end
+    Messages::MetadataResponse.new(brokers: brokers, cluster_id: "fake", controller_id: @node_id, topics: topics)
+  end
+
+  def init_producer_id(request)
+    @directory.init_requests << request
+    Messages::InitProducerIdResponse.new(producer_id: @directory.new_producer_id, producer_epoch: 0)
+  end
+
+  def produce(request, hook:)
+    message = request.message
+    partitions = message.topic_data.flat_map do |topic|
+      topic.partition_data.map do |part|
+        PartitionCall.new(topic: topic.name, partition: part.index, bytes: part.records,
+          batches: Async::Kafka::RecordBatch.decode_all(part.records)[:batches])
+      end
+    end
+    call = ProduceCall.new(request: request, broker: self, partitions: partitions)
+    @produce_calls << call if hook
+    action = hook && @produce_hook&.call(call)
+    return action if action && !action.is_a?(Fail) && !action.is_a?(ApplyThenDisconnect)
+
+    codes = action.is_a?(Fail) ? action.codes : {}
+    results = partitions.group_by(&:topic).map do |name, parts|
+      responses = parts.map do |pc|
+        code = codes[[pc.topic, pc.partition]]
+        code ||= (@directory.leader(pc.topic, pc.partition) == @node_id ? nil : 6)
+        base = -1
+        unless code
+          code, base = @directory.append(pc.topic, pc.partition, pc.batches)
+          base ||= -1
+        end
+        Messages::ProduceResponse::PartitionProduceResponse.new(index: pc.partition, error_code: code, base_offset: base)
+      end
+      Messages::ProduceResponse::TopicProduceResponse.new(name: name, partition_responses: responses)
+    end
+    return Disconnect.new if action.is_a?(ApplyThenDisconnect)
+    return NoReply.new if message.acks.zero?
+    Messages::ProduceResponse.new(responses: results, throttle_time_ms: @throttle_ms || 0)
   end
 end

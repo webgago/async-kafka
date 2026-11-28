@@ -90,6 +90,42 @@ module Async
     # Version negotiation found no version both sides support (or the broker lacks the API).
     class UnsupportedVersionError < Error; end
 
+    # --- Producer errors (client side; broker rejections are Errors::* KafkaErrors) ---
+
+    # Conflicting or invalid producer settings (an ArgumentError, so `rescue ArgumentError` still works).
+    class ConfigError < ArgumentError; end
+
+    # The producer was used outside an Async reactor.
+    class ReactorRequiredError < Error; end
+
+    # A record cannot fit the configured limits (client-side check; the broker's own MESSAGE_TOO_LARGE is
+    # Errors::MessageTooLarge).
+    class MessageTooLargeError < Error; end
+
+    # `produce` waited `max_block` seconds for buffer space.
+    class BufferFullError < Error; end
+
+    # A blocking wait (DeliveryHandle#wait, Producer#flush) ran out of time. The records are not cancelled.
+    class WaitTimeoutError < Error; end
+
+    # The producer was closed (or its reactor stopped) before the record was delivered.
+    class ProducerClosedError < Error; end
+
+    # The producer hit an error it cannot recover from (or an internal failure); every pending record fails
+    # with it and the producer refuses new records. `cause` holds the original error.
+    class ProducerFatalError < Error; end
+
+    # delivery_timeout passed before the record was acknowledged. `last_error` is the last retriable error
+    # seen for the batch (nil if it never got that far).
+    class DeliveryTimeoutError < Error
+      attr_reader :last_error
+
+      def initialize(message = nil, last_error: nil)
+        @last_error = last_error
+        super(message)
+      end
+    end
+
     # Table of all Kafka protocol error codes (generated, see tasks/kafka_errors.rake) and one KafkaError
     # subclass per code, e.g. Errors::LeaderNotAvailable.
     module Errors

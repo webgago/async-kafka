@@ -263,6 +263,49 @@ describe "Async::Kafka::Cluster" do
     end
   end
 
+  it "dials the bootstrap list again when every known broker is unreachable on refresh" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      dead = dead_port
+      resp = AKCL::Protocol::Messages::MetadataResponse
+      # The metadata advertises node 1 at a dead address, so the only way back in is the bootstrap list.
+      broker.on(3) do
+        resp.new(
+          brokers: [resp::MetadataResponseBroker.new(node_id: 1, host: "127.0.0.1", port: dead)],
+          topics: [resp::MetadataResponseTopic.new(name: "t", partitions: [
+            resp::MetadataResponsePartition.new(partition_index: 0, leader_id: 1)
+          ])]
+        )
+      end
+      cluster = cluster_for(broker)
+      cluster.metadata
+      expect(cluster.brokers.map(&:port)).to be == [dead]
+      expect(broker.connections_accepted).to be == 1
+
+      refreshed = cluster.refresh_metadata!(force: true)
+      expect(refreshed.topics.keys).to be == ["t"]
+      expect(broker.requests_for(3).size).to be == 2
+      expect(broker.connections_accepted).to be == 2 # a fresh bootstrap connection after the known node failed
+      cluster.close
+    end
+  end
+
+  it "reports both the known broker and the bootstrap address when nothing is reachable on refresh" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      dead = dead_port
+      resp = AKCL::Protocol::Messages::MetadataResponse
+      broker.on(3) do
+        resp.new(brokers: [resp::MetadataResponseBroker.new(node_id: 1, host: "127.0.0.1", port: dead)], topics: [])
+      end
+      cluster = cluster_for(broker)
+      cluster.metadata
+      broker.stop
+      error = outcome_of {cluster.refresh_metadata!(force: true)}
+      expect(error).to be_a(AKCL::NoBrokerAvailableError)
+      expect(error.failures.map(&:first)).to be == ["127.0.0.1:#{dead}", broker.address]
+      cluster.close
+    end
+  end
+
   it "keeps separate connections per node and purpose, never sharing the bootstrap connection" do
     FakeBroker.run(topics: {"t" => 1}) do |broker|
       cluster = cluster_for(broker)
@@ -487,6 +530,24 @@ describe "Async::Kafka::Cluster" do
       clock.now += 20 # t=410: topic b was last fetched 310 s ago, more than metadata_max_age
       cluster.metadata
       expect(broker.requests_for(3).count {|r| r.message.topics.nil?}).to be == 2
+      cluster.close
+    end
+  end
+
+  it "tracks the age of each topic: a partial refresh makes only its own topics younger" do
+    FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker|
+      clock = TestClock.new
+      cluster = cluster_for(broker, clock: clock, metadata_min_age: 0, metadata_max_age: 300)
+      expect(cluster.topic_age("a")).to be_nil
+      cluster.refresh_metadata!(force: true) # both topics at t=100
+      clock.now += 50
+      cluster.refresh_metadata!(topics: ["b"], force: true)
+      expect(cluster.topic_age("a")).to be == 50
+      expect(cluster.topic_age("b")).to be == 0
+      expect(cluster.topic_age("unknown")).to be_nil
+      clock.now += 10
+      cluster.refresh_metadata!(force: true)
+      expect([cluster.topic_age("a"), cluster.topic_age("b")]).to be == [0, 0]
       cluster.close
     end
   end

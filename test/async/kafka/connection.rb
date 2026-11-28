@@ -340,6 +340,20 @@ describe "Async::Kafka::Connection" do
     end
   end
 
+  it "writes a request without waiting for a response when asked to (Produce with acks=0)" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+      conn = connection_to(broker).connect
+      produce = AKC::Protocol::Messages::ProduceRequest.new(acks: 0, timeout_ms: 1000)
+      expect(conn.request(produce, response: false)).to be == nil
+      expect(conn.in_flight).to be == 0
+      # The broker does not answer; the connection stays usable and later responses still match.
+      expect(conn.request(MetadataRequestFor.call("t")).topics.size).to be == 1
+      expect(broker.requests_for(0).size).to be == 1
+      expect(broker.requests_for(0).first.message.acks).to be == 0
+      conn.close
+    end
+  end
+
   it "terminates the connection when a caller is cancelled while waiting for its response" do
     FakeBroker.run do |broker, parent|
       broker.on(3) {FakeBroker::Hang.new}
@@ -364,6 +378,33 @@ describe "Async::Kafka::Connection" do
       expect(conn.connected?).to be == true
       expect(conn.in_flight).to be == 0
       conn.close
+    end
+  end
+
+  it "fails a one-way request on a closed connection without sending anything" do
+    FakeBroker.run do |broker|
+      conn = connection_to(broker).connect
+      conn.close
+      produce = AKC::Protocol::Messages::ProduceRequest.new(acks: 0)
+      error = outcome {conn.request(produce, response: false)}
+      expect(error).to be_a(AKC::ConnectionClosedError)
+      expect(error.request_sent?).to be == false
+    end
+  end
+
+  it "reports request_sent? false when a one-way request times out waiting for the write mutex" do
+    FakeBroker.run do |broker, task|
+      conn = connection_to(broker, request_timeout_overhead: 0.05).connect
+      mutex = conn.instance_variable_get(:@write_mutex)
+      held = Thread::Queue.new
+      holder = task.async {mutex.synchronize {held << 1; sleep 3}}
+      held.pop
+      error = outcome {task.with_timeout(2) {conn.request(MetadataRequestFor.call, timeout: 0.05, response: false)}}
+      holder.stop
+      expect(error).to be_a(AKC::RequestTimeoutError)
+      expect(broker.requests.count {|r| r.api_key == 3}).to be == 0
+      expect(error.request_sent?).to be == false
+      expect(error.retriable?).to be == true
     end
   end
 

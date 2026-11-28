@@ -6,10 +6,12 @@ require_relative "kafka/record_batch"
 require_relative "kafka/errors"
 require_relative "kafka/versions"
 require_relative "kafka/retry"
+require_relative "kafka/partitioner"
 require_relative "kafka/metadata"
 require_relative "kafka/connection"
 require_relative "kafka/connection_pool"
 require_relative "kafka/cluster"
+require_relative "kafka/producer"
 
 module Async
   module Kafka

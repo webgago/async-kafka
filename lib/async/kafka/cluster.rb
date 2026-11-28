@@ -52,7 +52,7 @@ module Async
       end
       private_constant :Flight
 
-      attr_reader :bootstrap_servers, :client_id
+      attr_reader :bootstrap_servers, :client_id, :metadata_max_age
 
       # `parent` is the task that owns connection reader fibers (default: the task constructing the cluster).
       def initialize(bootstrap_servers:, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
@@ -67,6 +67,7 @@ module Async
         @metadata = nil
         @full = false
         @full_fetched_at = nil
+        @topic_fetched_at = {}
         @flight = nil
         @pool = ConnectionPool.new do |host, port, node_id|
           Connection.new(host, port, node_id: node_id, client_id: client_id, socket_factory: socket_factory,
@@ -103,6 +104,17 @@ module Async
       def metadata
         refresh_metadata!(force: true) if @metadata.nil? || @clock.call - @full_fetched_at >= @metadata_max_age
         @metadata
+      end
+
+      # The last snapshot without any network I/O (nil before the first refresh), and its age in seconds.
+      def cached_metadata = @metadata
+      def metadata_age = @metadata ? age(@metadata) : nil
+
+      # Seconds since `name` was last fetched (by a full or a partial refresh), nil when it never was. A partial
+      # refresh of other topics does not make it younger.
+      def topic_age(name)
+        fetched = @topic_fetched_at[name]
+        fetched && @clock.call - fetched
       end
 
       # Fetches fresh metadata for `topics` (nil = all topics). Returns the cached snapshot instead when the
@@ -170,9 +182,11 @@ module Async
             @metadata = update
             @full = topics.nil?
             @full_fetched_at = update.fetched_at
+            @topic_fetched_at = update.topics.keys.to_h {|name| [name, update.fetched_at]} if topics.nil?
           else
             @metadata = @metadata.merge_topics(update)
           end
+          update.topics.each_key {|name| @topic_fetched_at[name] = update.fetched_at}
           drop_moved_brokers(previous, @metadata)
           completed = true
           flight.finish(value: @metadata)
