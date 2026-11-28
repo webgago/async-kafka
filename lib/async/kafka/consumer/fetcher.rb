@@ -526,7 +526,8 @@ module Async
             return
           end
           entries.each do |state, token, _|
-            next unless state.current?(token)
+            # A position() lookup may have resolved the partition while this reset was on the wire: keep its answer.
+            next unless state.current?(token) && state.position.nil?
             answer = answers[state.tp]
             code = answer ? answer.error_code : 3
             if code.zero? && answer.offset >= 0
