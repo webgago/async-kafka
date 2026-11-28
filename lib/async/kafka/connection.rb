@@ -38,7 +38,7 @@ module Async
       class DeadlineExceeded < StandardError; end
       private_constant :DeadlineExceeded
 
-      Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot)
+      Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot, :write_started)
       private_constant :Pending
 
       attr_reader :host, :port, :node_id, :client_id, :versions
@@ -180,7 +180,10 @@ module Async
       rescue DeadlineExceeded
         error = RequestTimeoutError.new(
           "#{ClientVersions.api_name(api_key)} v#{version} request to #{address} timed out after #{deadline}s; " \
-          "closing the connection", host: @host, port: @port
+          "closing the connection", host: @host, port: @port,
+          # A deadline that expired before the first byte was handed to the socket (e.g. while queued behind a
+          # stalled writer on the write mutex) means the broker cannot have seen the request: safe to retry.
+          request_sent: pending.write_started ? true : false
         )
         terminate(error)
         raise error
@@ -215,6 +218,7 @@ module Async
           frame = Protocol::Framing.frame(header.encode(header_version) + body)
           @in_flight[id] = pending
           begin
+            pending.write_started = true
             @io.write(frame)
           rescue IOError, SystemCallError => e
             error = ConnectionError.new("write to #{address} failed: #{e.message}", host: @host, port: @port)
