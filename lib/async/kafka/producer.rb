@@ -621,7 +621,7 @@ module Async
         end
         deadline = @leaderless_refresh_at unless leaderless.empty?
 
-        age = @cluster.metadata_age
+        age = @known_topics.filter_map {|topic| @cluster.topic_age(topic)}.max # the oldest known topic
         if age && age >= @cluster.metadata_max_age
           # A failed refresh leaves the metadata old, so without a gate the next pass would redial at once: wait
           # for the (jittered) retry backoff before an age-triggered refresh is allowed again.

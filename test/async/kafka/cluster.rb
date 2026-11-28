@@ -534,6 +534,24 @@ describe "Async::Kafka::Cluster" do
     end
   end
 
+  it "tracks the age of each topic: a partial refresh makes only its own topics younger" do
+    FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker|
+      clock = TestClock.new
+      cluster = cluster_for(broker, clock: clock, metadata_min_age: 0, metadata_max_age: 300)
+      expect(cluster.topic_age("a")).to be_nil
+      cluster.refresh_metadata!(force: true) # both topics at t=100
+      clock.now += 50
+      cluster.refresh_metadata!(topics: ["b"], force: true)
+      expect(cluster.topic_age("a")).to be == 50
+      expect(cluster.topic_age("b")).to be == 0
+      expect(cluster.topic_age("unknown")).to be_nil
+      clock.now += 10
+      cluster.refresh_metadata!(force: true)
+      expect([cluster.topic_age("a"), cluster.topic_age("b")]).to be == [0, 0]
+      cluster.close
+    end
+  end
+
   it "leaves no open socket when the cluster is closed during a dial" do
     FakeBroker.run(topics: {"t" => 1}) do |broker, task|
       cluster = cluster_for(broker)
