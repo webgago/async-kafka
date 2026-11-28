@@ -104,6 +104,10 @@ module Async
         positive!(:fetch_max_wait, fetch_max_wait, allow_zero: true)
         positive!(:fetch_max_bytes, fetch_max_bytes)
         positive!(:max_partition_fetch_bytes, max_partition_fetch_bytes)
+        int32!(:fetch_min_bytes, fetch_min_bytes)
+        int32!(:fetch_max_bytes, fetch_max_bytes)
+        int32!(:max_partition_fetch_bytes, max_partition_fetch_bytes)
+        int32!(:fetch_max_wait, (fetch_max_wait * 1000).round, "fetch_max_wait (in milliseconds)")
         positive!(:max_buffered_bytes, max_buffered_bytes)
         positive!(:max_buffered_records, max_buffered_records)
         positive!(:request_timeout, request_timeout)
@@ -277,6 +281,13 @@ module Async
       def positive!(name, value, allow_zero: false)
         ok = value.is_a?(Numeric) && (allow_zero ? value >= 0 : value.positive?)
         raise ConfigError, "#{name} must be #{allow_zero ? "zero or " : ""}a positive number (got #{value.inspect})" unless ok
+      end
+
+      # Options that travel as an int32 in Fetch must be representable there; otherwise the first Fetch
+      # would fail with an EncodeError and take the consumer down instead of failing fast here.
+      def int32!(name, value, label = name)
+        return if value.is_a?(Integer) && value.between?(0, 0x7fff_ffff)
+        raise ConfigError, "#{label} must be an Integer no larger than 2**31-1 (got #{value.inspect})"
       end
 
       def validate_offset(offset)

@@ -20,6 +20,28 @@ describe "Async::Kafka::Consumer" do
       Sync {consumer.close}
     end
 
+    [[:fetch_max_bytes, 1.5], [:fetch_max_bytes, 3_000_000_000], [:max_partition_fetch_bytes, 1.5],
+      [:max_partition_fetch_bytes, 3_000_000_000], [:fetch_min_bytes, 1.5], [:fetch_min_bytes, 3_000_000_000],
+      [:fetch_max_wait, 3_000_000.0]].each do |option, value|
+      it "rejects #{option}: #{value} (not an int32 on the wire) at construction" do
+        Sync do
+          overrides = {option => value}
+          overrides[:request_timeout] = 4_000_000 if option == :fetch_max_wait
+          error = ct_outcome {CK::Consumer.new(bootstrap_servers: "127.0.0.1:1", **ct_options(**overrides))}
+          expect(error).to be_a(CK::ConfigError)
+          expect(error.message).to be(:include?, option.to_s)
+        end
+      end
+    end
+
+    it "accepts the largest int32 byte limits" do
+      Sync do
+        consumer = CK::Consumer.new(bootstrap_servers: "127.0.0.1:1",
+          **ct_options(fetch_max_bytes: 2**31 - 1, max_partition_fetch_bytes: 2**31 - 1, fetch_min_bytes: 0))
+        consumer.close
+      end
+    end
+
     it "needs bootstrap servers or a cluster, not both" do
       Sync do
         expect {CK::Consumer.new}.to raise_exception(ArgumentError, message: be(:include?, "bootstrap_servers"))
