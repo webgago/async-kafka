@@ -72,9 +72,15 @@ module Async
               left = timeout - (@settings.clock.call - started)
               error = begin
                 @coordinator.ensure!(deadline: [left, 0].max)
-                attempt_commit(pending, identity, stored)
-              rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
-                raise unless e.retriable? || e.is_a?(ConnectionError)
+                retriable, final = attempt_commit(pending, identity, stored)
+                raise final if final
+                retriable
+              rescue ConnectionError, NoBrokerAvailableError => e
+                e
+              rescue KafkaError => e
+                # a retriable error from the coordinator lookup is retried; the answers of OffsetCommit are
+                # classified in attempt_commit and raised here unchanged
+                raise unless e.retriable? && !final
                 e
               end
               return stored if pending.empty?
@@ -110,8 +116,8 @@ module Async
 
           private
 
-          # One OffsetCommit. Moves committed partitions out of `pending` into `stored`. Returns the retriable error
-          # that is left (or nil); raises for the others.
+          # One OffsetCommit. Moves committed partitions out of `pending` into `stored`. Returns
+          # [retriable error that is left or nil, error to raise or nil].
           def attempt_commit(pending, identity, stored)
             message = commit_request(pending, identity)
             response = @coordinator.request(message, timeout: @settings.request_timeout)
@@ -135,8 +141,7 @@ module Async
                 end
               end
             end
-            raise fatal if fatal
-            retriable
+            [retriable, fatal]
           end
 
           def membership_failure(code, identity)

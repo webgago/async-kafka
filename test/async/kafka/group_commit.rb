@@ -1,0 +1,270 @@
+# frozen_string_literal: true
+
+require_relative "group_support"
+
+describe "Async::Kafka::Consumer groups: offsets" do
+  def joined(broker, events, name = "c1", **options)
+    consumer = gt_consumer(broker, name, enable_auto_commit: false, **options)
+    gt_subscribe(consumer, name, events)
+    # not polling: records must stay undelivered
+    raise "did not join" unless ct_until {consumer.group_state == :stable && !consumer.assignment.empty?}
+    consumer
+  end
+
+  def commits(events) = events.select {|e| e[0] == :commit}
+
+  it "commits explicit offsets (next offset to read) under the member's identity" do
+    gt_run do |broker, coordinator, events|
+      consumer = joined(broker, events)
+      stored = consumer.commit({["t", 0] => 5, ["t", 3] => 7})
+      expect(stored).to be == {["t", 0] => 5, ["t", 3] => 7}
+      expect(coordinator.group("g").offsets).to be == {["t", 0] => 5, ["t", 3] => 7}
+      request = broker.requests_for(8).last.message
+      expect(request.group_id).to be == "g"
+      expect(request.generation_id_or_member_epoch).to be == consumer.generation
+      expect(request.member_id).to be == consumer.member_id
+      expect(request.group_instance_id).to be_nil
+      part = request.topics.first.partitions.first
+      expect([part.committed_leader_epoch, part.committed_metadata]).to be == [-1, nil]
+      consumer.close
+    end
+  end
+
+  it "commits the positions of delivered records by default, and never sends empty or duplicate commits" do
+    gt_run do |broker, coordinator, events|
+      6.times {|p| gt_append(broker, "t", p, %w[a b c])}
+      consumer = joined(broker, events)
+      # positions are known (reset to earliest) but nothing was delivered: nothing to commit
+      expect(consumer.commit).to be == {}
+      expect(coordinator.request_count(8)).to be == 0
+      records = ct_collect(consumer, 18)
+      expect(records.size).to be == 18
+      expect(consumer.commit.values.uniq).to be == [3]
+      expect(coordinator.request_count(8)).to be == 1
+      expect(consumer.commit).to be == {}
+      expect(consumer.commit({["t", 0] => 3})).to be == {}
+      expect(coordinator.request_count(8)).to be == 1
+      consumer.close
+    end
+  end
+
+  it "commits sought positions" do
+    gt_run do |broker, coordinator, events|
+      gt_append(broker, "t", 0, %w[a b c d])
+      consumer = joined(broker, events)
+      consumer.seek("t", 0, 2)
+      expect(consumer.commit).to be == {["t", 0] => 2}
+      expect(coordinator.group("g").offsets[["t", 0]]).to be == 2
+      consumer.close
+    end
+  end
+
+  it "commits asynchronously and reports the outcome through the handle" do
+    gt_run do |broker, coordinator, events|
+      consumer = joined(broker, events)
+      handle = consumer.commit({["t", 1] => 9}, sync: false)
+      expect(handle).to be_a(CK::Consumer::Group::CommitHandle)
+      expect(handle.wait(2)).to be == {["t", 1] => 9}
+      expect(handle).to be(:done?)
+      expect(coordinator.group("g").offsets[["t", 1]]).to be == 9
+
+      coordinator.fail(8, 22)
+      failed = consumer.commit({["t", 1] => 10}, sync: false)
+      expect(ct_until {failed.done?}).to be == true
+      expect(failed).to be(:failed?)
+      expect(failed.error).to be_a(CK::CommitFailedError)
+      expect {failed.wait}.to raise_exception(CK::CommitFailedError)
+      consumer.close
+    end
+  end
+
+  it "raises CommitFailedError when the group refuses the member's generation" do
+    {22 => "ILLEGAL_GENERATION", 25 => "UNKNOWN_MEMBER_ID", 27 => "REBALANCE_IN_PROGRESS", 82 => "FENCED_INSTANCE_ID"}.each do |code, name|
+      gt_run do |broker, coordinator, events|
+        consumer = joined(broker, events)
+        coordinator.fail(8, code)
+        error = ct_outcome {consumer.commit({["t", 0] => 1})}
+        expect(error).to be_a(CK::CommitFailedError)
+        expect(error.code).to be == code
+        expect(error.message).to be(:include?, name)
+        expect(error.message).to be(:include?, "\"g\"")
+        expect(error.group_id).to be == "g"
+        expect(error.generation).to be == 1
+        if code == 82
+          # a fenced instance id is fatal for the member; close reports it
+          expect(ct_outcome {consumer.close}).to be_a(CK::ConsumerFatalError)
+        else
+          consumer.close
+        end
+      end
+    end
+  end
+
+  it "retries retriable coordinator errors, looking the coordinator up again" do
+    gt_run do |broker, coordinator, events|
+      consumer = joined(broker, events)
+      lookups = coordinator.request_count(10)
+      coordinator.fail(8, 15)
+      coordinator.fail(8, 14)
+      coordinator.fail(8, 16)
+      expect(consumer.commit({["t", 0] => 4})).to be == {["t", 0] => 4}
+      expect(coordinator.request_count(8)).to be == 4
+      expect(coordinator.request_count(10)).to be > lookups
+      expect(coordinator.group("g").offsets[["t", 0]]).to be == 4
+      consumer.close
+    end
+  end
+
+  it "retries a dropped connection and gives up with the error after api_timeout" do
+    gt_run do |broker, coordinator, events|
+      consumer = joined(broker, events, api_timeout: 0.5)
+      coordinator.disconnect(8)
+      expect(consumer.commit({["t", 0] => 4})).to be == {["t", 0] => 4}
+      coordinator.fail(8, 14, times: 100)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      error = ct_outcome {consumer.commit({["t", 1] => 4})}
+      expect(error).to be_a(CK::Errors::CoordinatorLoadInProgress)
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2
+      consumer.close
+    end
+  end
+
+  it "raises other broker errors without retrying" do
+    gt_run do |broker, coordinator, events|
+      consumer = joined(broker, events)
+      coordinator.fail(8, 3, times: 5)
+      error = ct_outcome {consumer.commit({["t", 0] => 4})}
+      expect(error).to be_a(CK::Errors::UnknownTopicOrPartition)
+      expect(error.message).to be(:include?, "t-0")
+      expect(coordinator.request_count(8)).to be == 1
+      consumer.close
+    end
+  end
+
+  it "refuses to commit while the member is not in a generation" do
+    gt_run do |broker, coordinator, events|
+      consumer = gt_consumer(broker, "c1", enable_auto_commit: false)
+      coordinator.delay(14, 0.4)
+      gt_subscribe(consumer, "c1", events)
+      expect(ct_until {consumer.group_state == :syncing}).to be == true
+      error = ct_outcome {consumer.commit({["t", 0] => 1})}
+      expect(error).to be_a(CK::CommitFailedError)
+      expect(error.message).to be(:include?, "joining the group")
+      expect(coordinator.request_count(8)).to be == 0
+      consumer.close
+    end
+  end
+
+  it "reads committed offsets with committed()" do
+    gt_run do |broker, coordinator, events|
+      coordinator.group("g").offsets[["t", 2]] = 11
+      consumer = joined(broker, events)
+      consumer.commit({["t", 0] => 3})
+      expect(consumer.committed([["t", 0], ["t", 1], ["t", 2]])).to be == {["t", 0] => 3, ["t", 1] => nil, ["t", 2] => 11}
+      consumer.close
+    end
+  end
+
+  it "retries committed() on UNSTABLE_OFFSET_COMMIT and coordinator errors" do
+    gt_run do |broker, coordinator, events|
+      consumer = joined(broker, events)
+      coordinator.fail(9, 88)
+      coordinator.fail(9, 14)
+      expect(consumer.committed([["t", 0]])).to be == {["t", 0] => nil}
+      expect(coordinator.request_count(9)).to be >= 4 # the join's fetch, two failures, one success
+      expect(broker.requests_for(9).last.message.require_stable).to be == true
+      consumer.close
+    end
+  end
+
+  it "commits and reads offsets with manual assignment and a group id, without a membership" do
+    gt_run do |broker, coordinator, _events|
+      gt_append(broker, "t", 0, %w[a b c])
+      consumer = CK::Consumer.new(bootstrap_servers: broker.address, **gt_options(client_id: "m", enable_auto_commit: false))
+      consumer.assign([["t", 0]])
+      expect(ct_collect(consumer, 3).size).to be == 3
+      expect(consumer.generation).to be == -1
+      expect(consumer.commit).to be == {["t", 0] => 3}
+      request = broker.requests_for(8).last.message
+      expect([request.generation_id_or_member_epoch, request.member_id]).to be == [-1, ""]
+      expect(consumer.committed([["t", 0]])).to be == {["t", 0] => 3}
+      expect(coordinator.group("g").offsets).to be == {["t", 0] => 3}
+      consumer.close
+    end
+  end
+
+  it "auto-commits manual assignments too" do
+    gt_run do |broker, coordinator, _events|
+      gt_append(broker, "t", 0, %w[a b])
+      consumer = CK::Consumer.new(bootstrap_servers: broker.address, **gt_options(client_id: "m"))
+      consumer.assign([["t", 0]])
+      expect(ct_collect(consumer, 2).size).to be == 2
+      expect(ct_until {coordinator.group("g").offsets[["t", 0]] == 2}).to be == true
+      consumer.close
+    end
+  end
+
+  it "needs a group id for commit and committed" do
+    gt_run do |broker|
+      consumer = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options)
+      consumer.assign([["t", 0]])
+      expect(ct_outcome {consumer.commit({["t", 0] => 1})}).to be_a(CK::ConfigError)
+      expect(ct_outcome {consumer.committed([["t", 0]])}).to be_a(CK::ConfigError)
+      consumer.close
+    end
+  end
+
+  it "validates the offsets given to commit" do
+    gt_run do |broker, _coordinator, events|
+      consumer = joined(broker, events)
+      expect {consumer.commit([["t", 0]])}.to raise_exception(ArgumentError)
+      expect {consumer.commit({["t", 0] => -1})}.to raise_exception(ArgumentError)
+      expect {consumer.commit({"t" => 1})}.to raise_exception(ArgumentError)
+      consumer.close
+    end
+  end
+
+  it "auto-commits every auto_commit_interval of the injected clock" do
+    clock = Class.new {
+      def initialize = @t = 1000.0
+      def call = @t
+      def advance(seconds) = @t += seconds
+    }.new
+    gt_run do |broker, coordinator, events|
+      gt_append(broker, "t", 0, %w[a b c])
+      consumer = gt_consumer(broker, "c1", clock: clock, auto_commit_interval: 5, max_poll_interval: nil)
+      gt_subscribe(consumer, "c1", events)
+      expect(ct_collect(consumer, 3).size).to be == 3
+      sleep 0.1
+      expect(coordinator.request_count(8)).to be == 0
+      clock.advance(4.9)
+      consumer.member.wake
+      sleep 0.05
+      expect(coordinator.request_count(8)).to be == 0
+      clock.advance(0.2)
+      consumer.member.wake
+      expect(ct_until {coordinator.group("g").offsets[["t", 0]] == 3}).to be == true
+      expect(coordinator.request_count(8)).to be == 1
+      gt_append(broker, "t", 0, %w[d])
+      expect(ct_collect(consumer, 1).size).to be == 1
+      clock.advance(5.1)
+      consumer.member.wake
+      expect(ct_until {coordinator.group("g").offsets[["t", 0]] == 4}).to be == true
+      consumer.close
+    end
+  end
+
+  it "does not auto-commit positions that were never delivered (committed or reset positions)" do
+    gt_run do |broker, coordinator, events|
+      6.times {|p| gt_append(broker, "t", p, %w[a b])}
+      coordinator.group("g").offsets[["t", 0]] = 1
+      consumer = gt_consumer(broker, "c1", auto_commit_interval: 0.05)
+      gt_subscribe(consumer, "c1", events)
+      expect(ct_until {consumer.group_state == :stable && consumer.assignment.size == 6}).to be == true
+      sleep 0.3
+      expect(coordinator.request_count(8)).to be == 0
+      expect(ct_until {consumer.positions.size == 6}).to be == true
+      consumer.close
+    end
+  end
+end
