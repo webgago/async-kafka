@@ -249,4 +249,24 @@ describe "Async::Kafka TLS" do
     expect(config.verify?).to be == false
     expect(warnings.size).to be == 1
   end
+
+  it "closes the TCP socket and raises a TlsError when the supplied ssl_context cannot build a socket (cert/key mismatch)" do
+    context = OpenSSL::SSL::SSLContext.new
+    context.cert = TestPki[:server].cert
+    context.key = TestPki.ec_key # does not belong to the certificate
+    server = TCPServer.new("127.0.0.1", 0)
+    tcp = TCPSocket.new("127.0.0.1", server.addr[1])
+    config = AKS::Security::Tls::Config.new(logger: SecLog.new, ssl_context: context)
+    error = begin
+      AKS::Security::Tls.connect(config, "127.0.0.1", server.addr[1], connect_timeout: 1, tcp: tcp)
+      nil
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      e
+    end
+    expect(error).to be_a(AKS::TlsError)
+    expect(tcp.closed?).to be == true
+  ensure
+    tcp&.close unless tcp&.closed?
+    server&.close
+  end
 end

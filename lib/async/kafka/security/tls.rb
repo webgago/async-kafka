@@ -164,17 +164,20 @@ module Async
         # (SystemCallError, SocketError) for connect problems.
         def self.connect(config, host, port, connect_timeout:, tcp: nil)
           tcp ||= plain_socket(host, port, connect_timeout)
-          ssl = OpenSSL::SSL::SSLSocket.new(tcp, config.context)
-          ssl.sync = true
-          ssl.sync_close = true
-          # SNI must not carry an IP literal (RFC 6066).
-          ssl.hostname = host unless ip_literal?(host)
+          ssl = nil
           begin
+            # Building the SSLSocket can fail too (a supplied ssl_context whose certificate and key do not match):
+            # that is a TlsError, and the TCP socket is closed like after a failed handshake.
+            ssl = OpenSSL::SSL::SSLSocket.new(tcp, config.context)
+            ssl.sync = true
+            ssl.sync_close = true
+            # SNI must not carry an IP literal (RFC 6066).
+            ssl.hostname = host unless ip_literal?(host)
             ssl.connect
             ssl.post_connection_check(host) if config.verify? && config.hostname_verification
           rescue Exception => e # rubocop:disable Lint/RescueException
-            begin
-              ssl.close
+            [ssl, tcp].each do |io|
+              io&.close
             rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
               nil
             end
