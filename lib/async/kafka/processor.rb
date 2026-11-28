@@ -386,9 +386,11 @@ module Async
         cancel_tasks(@running.keys)
       end
 
-      def cancel_tasks(tasks)
+      # Stops `tasks` and waits (at most CANCEL_GRACE) until they are gone: those of `parts` (PartitionStates), or
+      # all running handlers when no partitions are given. The handlers of other partitions are not waited for.
+      def cancel_tasks(tasks, parts = nil)
         tasks.each {|task| task.stop unless task.equal?(Async::Task.current?)}
-        wait_until(CANCEL_GRACE) {@in_flight.zero?}
+        wait_until(CANCEL_GRACE) {parts ? parts.all? {|part| part.running.zero?} : @in_flight.zero?}
       end
 
       # Waits until the block is true, signalled by every completion. True, or false after `timeout` seconds.
@@ -500,20 +502,20 @@ module Async
         record
       end
 
-      def launch(lane, record)
-        started = false
       # The claim is released by `execute` once the block ran. When the spawn hook fails before it handed the block
       # over, nothing will ever run it, so the claim is given back here. A hook that merely schedules the block and
       # returns keeps the claim until the block has run (a hook that drops a block on the floor is a hook bug).
+      def launch(lane, record)
+        started = false
         @spawn.call do
           started = true
           execute(lane, record)
         end
       rescue Exception # rubocop:disable Lint/RescueException
         release(lane) unless started
+        raise
       end
 
-        raise
       # Runs in the task the spawn hook provides.
       def execute(lane, record)
         part = lane.partition
@@ -656,11 +658,11 @@ module Async
       end
 
       def on_lost(partitions)
-        partitions.each do |tp|
-          part = @partitions.delete(tp) or next
-          discard(part)
-          cancel_tasks(@running.select {|_, owner| owner.equal?(part)}.keys)
-        end
+        parts = partitions.filter_map {|tp| @partitions.delete(tp)}
+        parts.each {|part| discard(part)}
+        # all of them at once: cancelling one partition after the other would wait out CANCEL_GRACE for the handlers
+        # that are not cancelled yet
+        cancel_tasks(@running.select {|_, owner| parts.include?(owner)}.keys, parts) unless parts.empty?
         @callbacks[:on_lost]&.call(partitions)
       end
 
@@ -670,7 +672,7 @@ module Async
         parts.each {|part| discard(part)}
         unless wait_until(@revoke_timeout) {parts.all? {|part| part.running.zero?}}
           @logger.warn(self, "handlers of revoked partitions did not finish within #{@revoke_timeout}s; cancelling them")
-          cancel_tasks(@running.select {|_, owner| parts.include?(owner)}.keys)
+          cancel_tasks(@running.select {|_, owner| parts.include?(owner)}.keys, parts)
         end
         begin
           commit_offsets(parts.map(&:tp))
