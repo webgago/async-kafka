@@ -130,7 +130,8 @@ end
   settles. The producer's fibers are transient children of the task that created it.
 
 Topics are not auto-created: producing to an unknown topic waits up to `metadata_wait` seconds (default 60) for
-it to appear, then raises `Errors::UnknownTopicOrPartition`.
+it to appear (the metadata request itself counts against that time; the first attempt always runs), then raises
+`Errors::UnknownTopicOrPartition`, or `RequestTimeoutError` if the brokers did not answer in time.
 
 ## Tests
 

@@ -85,7 +85,8 @@ module Async
       # compression::        :none, :gzip or any codec registered in Async::Kafka::Compression
       # partitioner::        see Async::Kafka::Partitioner (default Partitioner::Default.new)
       # max_in_flight::      requests in flight per broker (and, with idempotence, batches per partition)
-      # metadata_wait::      seconds `produce` waits for the metadata of a topic it has not seen yet
+      # metadata_wait::      seconds `produce` waits for the metadata of a topic it has not seen yet (the refresh
+      #                      included; the first attempt always runs, so 0 means a single attempt)
       def initialize(bootstrap_servers: nil, cluster: nil, client_id: "async-kafka-producer", acks: ACKS_UNSET,
         idempotent: nil, linger: 0.01, max_batch_bytes: 1_000_000, max_message_bytes: nil,
         max_buffered_records: 50_000, max_buffered_bytes: 64 * 1024 * 1024, max_request_bytes: 8_000_000,
@@ -419,7 +420,9 @@ module Async
       end
 
       # Auto-creation is off, so a topic that does not exist yet may appear (created by someone else): keep
-      # asking, with backoff, for up to `metadata_wait` seconds.
+      # asking, with backoff, for up to `metadata_wait` seconds. The wait covers the refresh itself too: it
+      # runs in its own task (other callers may share the cluster's refresh, so it is not cancelled) and we
+      # stop waiting for it when the budget is gone.
       def wait_for_topic(topic)
         deadline = @clock.call + @metadata_wait
         attempt = 0
@@ -427,7 +430,7 @@ module Async
         loop do
           check_open!
           begin
-            snapshot = @cluster.refresh_metadata!(topics: [topic], force: true)
+            snapshot = refresh_topic(topic, deadline, first: attempt.zero?)
             info = snapshot.topics[topic]
             if usable?(info)
               @known_topics << topic
@@ -438,17 +441,43 @@ module Async
             raise last_error unless last_error.retriable?
           rescue ConnectionError, NoBrokerAvailableError => e
             last_error = e
+          rescue MetadataWaitExceeded
+            raise unavailable_error(topic, last_error)
           end
           attempt += 1
           delay = Retry.backoff(attempt, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
-          if @clock.call + delay > deadline
-            if last_error.is_a?(KafkaError)
-              raise Errors.exception_for(last_error.code, "topic #{topic.inspect} did not become available within " \
-                "#{@metadata_wait}s (does it exist? the producer never auto-creates topics)")
-            end
-            raise last_error
-          end
+          raise unavailable_error(topic, last_error) if @clock.call + delay > deadline
           sleep(delay)
+        end
+      end
+
+      class MetadataWaitExceeded < StandardError; end
+      private_constant :MetadataWaitExceeded
+
+      # Refreshes the metadata of `topic`, giving up (MetadataWaitExceeded) when `deadline` passes. The first
+      # attempt always runs, even with `metadata_wait: 0`, bounded by the request timeout only.
+      def refresh_topic(topic, deadline, first:)
+        remaining = deadline - @clock.call
+        refresh = -> {@cluster.refresh_metadata!(topics: [topic], force: true)}
+        return refresh.call if first && remaining <= 0
+        task = @root.async(annotation: "kafka metadata wait") do
+          [:ok, refresh.call]
+        rescue StandardError => e
+          [:error, e] # nobody may be waiting any more when it fails
+        end
+        kind, value = Async::Task.current.with_timeout(remaining, MetadataWaitExceeded) {task.wait}
+        check_open! if kind.nil? # the task was stopped: the producer is shutting down
+        raise value if kind == :error
+        value
+      end
+
+      def unavailable_error(topic, last_error)
+        if last_error.is_a?(KafkaError)
+          Errors.exception_for(last_error.code, "topic #{topic.inspect} did not become available within " \
+            "#{@metadata_wait}s (does it exist? the producer never auto-creates topics)")
+        else
+          last_error || RequestTimeoutError.new("the Metadata request for topic #{topic.inspect} was not answered " \
+            "within metadata_wait (#{@metadata_wait}s)", request_sent: true)
         end
       end
 

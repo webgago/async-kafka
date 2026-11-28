@@ -799,3 +799,46 @@ describe "Async::Kafka::Producer after its reactor stopped" do
     end
   end
 end
+
+describe "Async::Kafka::Producer metadata_wait" do
+  it "bounds the blocking metadata refresh itself, not just the pauses between attempts" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      broker.on(3) {FakeBroker::Hang.new}
+      producer = PK::Producer.new(bootstrap_servers: broker.address,
+        **pt_options(metadata_wait: 0.2, request_timeout_overhead: 1.0))
+      begin
+        started = pt_now
+        error = pt_outcome {producer.produce("t", "v")}
+        elapsed = pt_now - started
+        expect(error).to be_a(PK::RequestTimeoutError)
+        expect(error.message).to be(:include?, "metadata_wait")
+        expect(elapsed).to be < 0.8 # the Metadata request alone would take its 1.0s deadline
+        expect(producer.buffered_records).to be == 0
+      ensure
+        producer.close(flush: false)
+      end
+    end
+  end
+
+  it "makes one attempt even when metadata_wait is zero" do
+    pt_run(topics: {"t" => 1}, metadata_wait: 0) do |producer|
+      expect(producer.produce("t", "v").wait(timeout: 3)).to be_a(PK::DeliveryReport)
+    end
+  end
+
+  it "lets the refresh it stopped waiting for finish, so its answer is cached" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      broker.on(3) {FakeBroker::Delay.new(0.5)} # a slow, but healthy, broker
+      producer = PK::Producer.new(bootstrap_servers: broker.address,
+        **pt_options(metadata_wait: 0.2, request_timeout_overhead: 5.0))
+      begin
+        expect(pt_outcome {producer.produce("t", "v")}).to be_a(PK::RequestTimeoutError)
+        sleep 0.6 # the abandoned refresh completes on its own
+        expect(producer.produce("t", "w").wait(timeout: 3)).to be_a(PK::DeliveryReport)
+        expect(broker.requests_for(3).size).to be == 1
+      ensure
+        producer.close(flush: false)
+      end
+    end
+  end
+end
