@@ -38,7 +38,7 @@ module Async
       class DeadlineExceeded < StandardError; end
       private_constant :DeadlineExceeded
 
-      Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot, :write_started)
+      Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot, :write_started, :on_write)
       private_constant :Pending
 
       attr_reader :host, :port, :node_id, :client_id, :versions
@@ -107,11 +107,15 @@ module Async
       #
       # With `response: false` the request is written and nothing is read back (for the few requests the broker
       # never answers, such as Produce with acks=0); returns nil once the frame is on the socket.
-      def request(message, version: nil, timeout: nil, response: true)
+      #
+      # `on_write`, when given, is called (without arguments) right before the first byte of the frame is handed
+      # to the socket: callers that abandon the request from the outside (a delivery budget) use it to tell
+      # whether the broker may have seen it.
+      def request(message, version: nil, timeout: nil, response: true, on_write: nil)
         connect
         version ||= version_for(message.class)
-        return perform(message, version, timeout) if response
-        send_without_response(message, version, timeout)
+        return perform(message, version, timeout, on_write) if response
+        send_without_response(message, version, timeout, on_write)
       end
 
       # Highest version of `request_class` both sides support, optionally capped.
@@ -162,7 +166,7 @@ module Async
         end
       end
 
-      def perform(message, version, timeout)
+      def perform(message, version, timeout, on_write = nil)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
@@ -170,17 +174,17 @@ module Async
         @semaphore.acquire do
           raise_closed! if @closed
           pending = Pending.new(nil, api_key, version, Protocol::Messages::REGISTRY.fetch(api_key)[:response],
-            Protocol::ResponseHeader.version_for(api_key, version), Thread::Queue.new)
+            Protocol::ResponseHeader.version_for(api_key, version), Thread::Queue.new, false, on_write)
           exchange(pending, api_key, version, body, deadline)
         end
       end
 
-      def send_without_response(message, version, timeout)
+      def send_without_response(message, version, timeout, on_write = nil)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
         deadline = base_timeout(message, timeout) + @request_timeout_overhead
-        pending = Pending.new(nil, api_key, version, nil, nil, nil)
+        pending = Pending.new(nil, api_key, version, nil, nil, nil, false, on_write)
         Async::Task.current.with_timeout(deadline, DeadlineExceeded) {write_request(pending, body, track: false)}
         nil
       rescue DeadlineExceeded
@@ -243,6 +247,7 @@ module Async
           @in_flight[id] = pending if track
           begin
             pending.write_started = true
+            pending.on_write&.call
             @io.write(frame)
           rescue IOError, SystemCallError => e
             error = ConnectionError.new("write to #{address} failed: #{e.message}", host: @host, port: @port)
