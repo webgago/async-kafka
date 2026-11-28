@@ -422,7 +422,7 @@ integration file in its own process with the flag (a restarted broker is awaited
 The consumer group tests (`test/integration/consumer_groups.rb`) compare the group's view with
 `kafka-consumer-groups.sh --describe` and share groups with Kafka's own `kafka-console-consumer.sh`; they need
 `KAFKA_CONTAINER` and a broker with `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000` and
-`KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0` (as in `docker-compose.yml` for the latter); some of them wait 15 s on
+`KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0` (both are set in `docker-compose.yml`); some of them wait 15 s on
 purpose (a handler much longer than the session timeout).
 
 The consumer integration tests (`test/integration/consumer.rb`) compare what the consumer returns with the broker's
