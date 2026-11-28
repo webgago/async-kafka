@@ -117,9 +117,12 @@ With async-runner: `kafka_defaults bootstrap_servers: "...", security_protocol: 
 protocol; `ssl: {}` means the system trust store, no client certificate) takes `ca_file`, `ca_path`, `cert_file` +
 `key_file` (+ `key_password`, a String or callable), `verify` (default true), `hostname_verification` (default true),
 `min_version` (`:TLS1_2` default, or `:TLS1_3`), `ciphers`, and `ssl_context` (a ready `OpenSSL::SSL::SSLContext`
-replaces all the others except `hostname_verification`). `sasl:` (required with a SASL protocol) takes `mechanism`,
-`username`/`password`/`authzid` (PLAIN, SCRAM), `token`/`extensions` (OAUTHBEARER) and `scram_min_iterations`
-(default 4096). Contradictory combinations raise `Async::Kafka::ConfigError` (SASL options with a non-SASL protocol,
+replaces all the others except `hostname_verification`; it stays your object, is not copied or frozen, and its live
+`verify_mode` decides whether the broker is verified). `sasl:` (required with a SASL protocol) takes `mechanism`,
+`username`/`password`/`authzid` (PLAIN, SCRAM), `token`/`extensions` (OAUTHBEARER; the extensions of a returned `Token`
+are validated like these, and the configuration keeps frozen copies), and `scram_min_iterations` (default 4096) and
+`scram_max_iterations` (default 1_000_000, at most 2**31-1): a SCRAM server that asks for a count outside the range
+is refused before the key derivation runs, which would otherwise block the process. Contradictory combinations raise `Async::Kafka::ConfigError` (SASL options with a non-SASL protocol,
 SSL options with `:plaintext`, unknown mechanism or option, missing credentials). `verify: false` is allowed and logs
 a warning when the configuration is built; so does `hostname_verification: false`.
 
@@ -152,7 +155,9 @@ same way ("mutual TLS").
 connection re-authenticates in place at 85-95% of it: requests in flight finish first, new requests wait in arrival
 order and are sent in that order afterwards (idempotent ordering and group requests stay in order), and
 SaslHandshake/SaslAuthenticate bypass the queue. A failed re-authentication closes the connection; waiting requests
-fail with a retriable `ConnectionClosedError`, and the next attempt dials and authenticates from scratch.
+fail with a retriable `ConnectionClosedError`, and the next attempt dials and authenticates from scratch. A long
+backlog is released in chunks: once the next re-authentication is due the release pauses, what was released finishes,
+the connection authenticates again, and the rest follows, so a replay never runs past the session lifetime.
 
 Never logged: passwords, tokens, key passwords. `inspect`/`to_s` of the configuration show `[FILTERED]`.
 Not supported: GSSAPI, delegation tokens, SASL extensions other than OAUTHBEARER's, certificate or credential reload
