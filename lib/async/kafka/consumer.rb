@@ -444,6 +444,9 @@ module Async
         ensure
           @closed = true
           @closing = false
+          # A close that was cut short (its task was cancelled while it settled the commits) must still stop
+          # the membership; after a graceful member close this does nothing.
+          @member&.abandon!
           settle_async_commits(wait: false)
           @fetcher.close
           @coordinator&.drop_connection!

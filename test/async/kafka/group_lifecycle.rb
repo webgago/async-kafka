@@ -962,3 +962,31 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
     end
   end
 end
+
+describe "Async::Kafka::Consumer groups: cancelled close" do
+  it "stops the member and its heartbeats when the task running close is cancelled while it settles async commits" do
+    gt_run do |broker, coordinator, events, task|
+      cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 1)
+      consumer = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "c1", api_timeout: 5, close_timeout: 2))
+      begin
+        gt_subscribe(consumer, "c1", events)
+        expect(gt_stable(consumer)).to be == true
+        coordinator.delay(8, 5.0, times: 1) # the async commit stays parked, so close waits for it
+        consumer.commit({["t", 0] => 1}, sync: false)
+        expect(ct_until {coordinator.request_count(8) >= 1}).to be == true
+        closer = task.async {consumer.close}
+        sleep 0.1
+        expect(closer).to be(:running?)
+        closer.stop # cancelled in the middle of settle_async_commits
+        expect(consumer.closed?).to be == true
+        expect(consumer.group_state).to be == :closed
+        beats = broker.requests_for(12).size
+        sleep 0.25 # five heartbeat intervals
+        expect(broker.requests_for(12).size).to be == beats
+      ensure
+        consumer.close
+        cluster.close
+      end
+    end
+  end
+end
