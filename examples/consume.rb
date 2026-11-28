@@ -1,5 +1,7 @@
-#!/usr/bin/env bundle exec async-runner run -f
+#!/usr/bin/env -S bundle exec async-runner run -f
 # frozen_string_literal: true
+
+# The -S in the shebang is required on Linux (env would look for one program named after the whole line).
 
 # A consumer group member per runner instance:
 #
