@@ -24,7 +24,7 @@ Gem::Specification.new do |spec|
     %w[README.md LICENSE NOTICE]
   spec.required_ruby_version = ">= 3.3"
 
-  spec.add_dependency "async", "~> 2.0"
+  spec.add_dependency "async", "~> 2.46"
 
   spec.add_development_dependency "rake", "~> 13.0"
   spec.add_development_dependency "sus", "~> 0.38"
