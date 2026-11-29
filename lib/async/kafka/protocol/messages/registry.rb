@@ -29,6 +29,10 @@ require_relative "leave_group_request"
 require_relative "leave_group_response"
 require_relative "sync_group_request"
 require_relative "sync_group_response"
+require_relative "describe_groups_request"
+require_relative "describe_groups_response"
+require_relative "list_groups_request"
+require_relative "list_groups_response"
 require_relative "sasl_handshake_request"
 require_relative "sasl_handshake_response"
 require_relative "api_versions_request"
@@ -43,6 +47,8 @@ require_relative "describe_configs_request"
 require_relative "describe_configs_response"
 require_relative "sasl_authenticate_request"
 require_relative "sasl_authenticate_response"
+require_relative "delete_groups_request"
+require_relative "delete_groups_response"
 
 module Async
   module Kafka
@@ -61,13 +67,16 @@ module Async
           12 => {name: "Heartbeat", request: HeartbeatRequest, response: HeartbeatResponse}.freeze,
           13 => {name: "LeaveGroup", request: LeaveGroupRequest, response: LeaveGroupResponse}.freeze,
           14 => {name: "SyncGroup", request: SyncGroupRequest, response: SyncGroupResponse}.freeze,
+          15 => {name: "DescribeGroups", request: DescribeGroupsRequest, response: DescribeGroupsResponse}.freeze,
+          16 => {name: "ListGroups", request: ListGroupsRequest, response: ListGroupsResponse}.freeze,
           17 => {name: "SaslHandshake", request: SaslHandshakeRequest, response: SaslHandshakeResponse}.freeze,
           18 => {name: "ApiVersions", request: ApiVersionsRequest, response: ApiVersionsResponse}.freeze,
           19 => {name: "CreateTopics", request: CreateTopicsRequest, response: CreateTopicsResponse}.freeze,
           20 => {name: "DeleteTopics", request: DeleteTopicsRequest, response: DeleteTopicsResponse}.freeze,
           22 => {name: "InitProducerId", request: InitProducerIdRequest, response: InitProducerIdResponse}.freeze,
           32 => {name: "DescribeConfigs", request: DescribeConfigsRequest, response: DescribeConfigsResponse}.freeze,
-          36 => {name: "SaslAuthenticate", request: SaslAuthenticateRequest, response: SaslAuthenticateResponse}.freeze
+          36 => {name: "SaslAuthenticate", request: SaslAuthenticateRequest, response: SaslAuthenticateResponse}.freeze,
+          42 => {name: "DeleteGroups", request: DeleteGroupsRequest, response: DeleteGroupsResponse}.freeze
         }.freeze
       end
     end
