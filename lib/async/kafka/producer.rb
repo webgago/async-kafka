@@ -741,38 +741,38 @@ module Async
         @init_task = task if task.alive? # a child that finished eagerly has already cleared the slot
       end
 
+      # Asks for a producer id until it gets one: no deadline of its own (the delivery timeout of the buffered records
+      # ends it, see below). Retries transport failures (after a metadata refresh) and retriable answers.
       def init_producer_id
-        attempt = 0
-        loop do
+        Retry.until_deadline(nil, backoff: @backoff, classify: Retry::TRANSIENT) do |attempt|
           # Every buffered record may have failed (delivery timeout) while this kept retrying: nobody needs an id
           # then. Stop; the next produce starts initialization again (start_init_producer_id).
-          return unless @accumulator.pending?
+          next unless @accumulator.pending?
           error = nil
           begin
-            response = init_producer_id_request(attempt)
+            response = init_producer_id_request(attempt - 1)
             if response.error_code.zero?
               @idempotence.install(response.producer_id, response.producer_epoch)
               @accumulator.reset_sequences
-              return
+              next
             end
             error = Errors.exception_for(response.error_code, "InitProducerId")
           rescue UnsupportedVersionError => e
-            return fatal!(self.class.fatal_error("the broker cannot give out producer ids: #{e.message} " \
+            next fatal!(self.class.fatal_error("the broker cannot give out producer ids: #{e.message} " \
               "(pass idempotent: false)", e))
           rescue Error => e
             raise unless e.transient?
-            error = e
             # The cached broker list may be stale (every advertised address unreachable): nothing else asks for
             # metadata while the leaders are cached, so ask here; a refresh falls back to the bootstrap addresses.
             request_refresh(@known_topics.to_a)
+            raise # transient: the loop sleeps and asks again
           end
           unless error.transient?
             hint = error.respond_to?(:code) && error.code == Errors::Code::CLUSTER_AUTHORIZATION_FAILED ? " (idempotence needs the IdempotentWrite permission; " \
               "pass idempotent: false to go without)" : ""
-            return fatal!(self.class.fatal_error("InitProducerId failed: #{error.message}#{hint}", error))
+            next fatal!(self.class.fatal_error("InitProducerId failed: #{error.message}#{hint}", error))
           end
-          attempt += 1
-          sleep(@backoff.delay(attempt))
+          raise Retry::Again.new(error)
         end
       end
 
