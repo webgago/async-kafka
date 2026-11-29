@@ -4,8 +4,9 @@ One register of everything that is open or unverified, as of version 0.2.0 (`07c
 the order is by area, the ids are stable (`B-01`, ...), and nothing here says what to do first. Flaky tests are not
 listed: the test suite is treated as stable.
 
-Status values: **NOT BUILT** (a feature that does not exist), **PARTIAL** (exists, with a stated gap), **KNOWN LIMIT**
-(behaviour that is accepted or deliberate, may be revisited), **UNVERIFIED** (a claim or behaviour nobody has checked), **DONE** (built after 0.2.0 and not yet released; the entry stays so the id is stable).
+Status values: **DONE** (was open, now built or fixed; the entry stays so that its id and history do not move),
+**NOT BUILT** (a feature that does not exist), **PARTIAL** (exists, with a stated gap), **KNOWN LIMIT**
+(behaviour that is accepted or deliberate, may be revisited), **UNVERIFIED** (a claim or behaviour nobody has checked).
 "Evidence" is `file:line` on this tree, relative to the repository root. Where an item rests on a report of an earlier
 read-only audit that was not re-checked, it says so. Detailed findings with reproductions are in
 [`INVESTIGATIONS.md`](INVESTIGATIONS.md); the current state is in [`STATUS.md`](STATUS.md).
