@@ -5,6 +5,7 @@ require "async/condition"
 
 require_relative "errors"
 require_relative "options"
+require_relative "runtime"
 require_relative "validate"
 require_relative "metadata"
 require_relative "connection"
@@ -23,11 +24,10 @@ module Async
     # retriable error); `metadata_max_age` makes `metadata` refresh on its own.
     class Cluster
       DEFAULT_PORT = 9092
-      MONOTONIC_CLOCK = Options::MONOTONIC_CLOCK
       # First Metadata version with allow_auto_topic_creation; older ones cannot ask the broker not to create topics.
       MIN_METADATA_VERSION = 4
 
-      attr_reader :bootstrap_servers, :client_id, :metadata_min_age, :metadata_max_age, :security
+      attr_reader :bootstrap_servers, :client_id, :metadata_min_age, :metadata_max_age, :security, :runtime
 
       # The options of a Cluster, which the clients pass on (`Producer.new(connect_timeout: 5, ...)`). A Cluster
       # created by hand takes the same keywords; an unknown one raises ConfigError.
@@ -55,7 +55,7 @@ module Async
         schema.option :sasl, default: nil, doc: "Hash of SASL options (see Security)"
         schema.option :parent, default: nil, api_private: true, default_label: "the creating task",
           doc: "the task that owns the connection reader fibers"
-        schema.import Options::COMMON, :clock
+        schema.import Options::COMMON, :clock, :random, :logger
       end
 
       # `parent` is the task that owns connection reader fibers (default: the task constructing the cluster).
@@ -76,12 +76,13 @@ module Async
         max_in_flight = settings[:max_in_flight]
         max_frame_size = settings[:max_frame_size]
         @bootstrap_servers = self.class.parse_servers(bootstrap_servers).freeze
+        @runtime = Runtime.from(settings)
         @security = Security.resolve(security: settings[:security], security_protocol: settings[:security_protocol],
-          ssl: settings[:ssl], sasl: settings[:sasl])
+          ssl: settings[:ssl], sasl: settings[:sasl], logger: @runtime.logger)
         @client_id = client_id
         @metadata_min_age = settings[:metadata_min_age]
         @metadata_max_age = settings[:metadata_max_age]
-        @clock = settings[:clock]
+        @clock = @runtime.clock
         @metadata = nil
         @full = false
         @full_fetched_at = nil
@@ -92,7 +93,8 @@ module Async
         @pool = ConnectionPool.new do |host, port, node_id|
           Connection.new(host, port, node_id: node_id, client_id: client_id, socket_factory: socket_factory,
             connect_timeout: connect_timeout, request_timeout_overhead: request_timeout_overhead,
-            max_in_flight: max_in_flight, max_frame_size: max_frame_size, parent: parent, security: @security)
+            max_in_flight: max_in_flight, max_frame_size: max_frame_size, parent: parent, security: @security,
+            runtime: @runtime)
         end
       end
 
@@ -124,7 +126,7 @@ module Async
       def metadata_tracker
         @metadata_tracker ||= MetadataTracker.new(
           fetch: ->(topics) {refresh_metadata!(topics: topics, force: true)},
-          max_age: @metadata_max_age, clock: @clock, seed: ->(topic) {@metadata&.topic_fetched_at&.[](topic)},
+          max_age: @metadata_max_age, runtime: @runtime, seed: ->(topic) {@metadata&.topic_fetched_at&.[](topic)},
           parent: -> {@parent&.alive? ? @parent : Async::Task.current})
       end
 

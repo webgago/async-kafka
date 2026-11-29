@@ -28,8 +28,9 @@ describe "Async::Kafka::Cluster::MetadataTracker" do
     [fetch, calls]
   end
 
-  def build(fetch, **options)
-    tracker_class.new(fetch: fetch, max_age: 300, logger: quiet, **options)
+  def build(fetch, clock: Async::Kafka::Runtime::CLOCK, **options)
+    runtime = Async::Kafka::Runtime.new(logger: quiet, clock: clock)
+    tracker_class.new(fetch: fetch, max_age: 300, runtime: runtime, **options)
   end
 
   def settle(times = 5) = times.times {Async::Task.current.yield}

@@ -106,3 +106,66 @@ describe "Async::Kafka::ClientLifecycle" do
     end
   end
 end
+
+describe "Async::Kafka::ClientLifecycle bootstrap servers from the environment" do
+  def with_env(value)
+    saved = ENV["KAFKA_BOOTSTRAP_SERVERS"]
+    value.nil? ? ENV.delete("KAFKA_BOOTSTRAP_SERVERS") : ENV["KAFKA_BOOTSTRAP_SERVERS"] = value
+    yield
+  ensure
+    saved.nil? ? ENV.delete("KAFKA_BOOTSTRAP_SERVERS") : ENV["KAFKA_BOOTSTRAP_SERVERS"] = saved
+  end
+
+  def cluster_of(client) = client.instance_variable_get(:@cluster)
+
+  it "builds a producer and a consumer from KAFKA_BOOTSTRAP_SERVERS when no servers or cluster are given" do
+    with_env("one.invalid:9092,two.invalid:9093") do
+      Sync do
+        producer = Async::Kafka::Producer.new
+        consumer = Async::Kafka::Consumer.new(group_id: "g")
+        expect(cluster_of(producer).bootstrap_servers).to be == [["one.invalid", 9092], ["two.invalid", 9093]]
+        expect(cluster_of(consumer).bootstrap_servers).to be == [["one.invalid", 9092], ["two.invalid", 9093]]
+        producer.close(flush: false)
+        consumer.close
+      end
+    end
+  end
+
+  it "prefers an explicit bootstrap_servers: over the environment" do
+    with_env("env.invalid:9092") do
+      Sync do
+        producer = Async::Kafka::Producer.new(bootstrap_servers: "given.invalid:9092")
+        expect(cluster_of(producer).bootstrap_servers).to be == [["given.invalid", 9092]]
+        producer.close(flush: false)
+      end
+    end
+  end
+
+  it "does not read the environment when a cluster: is given" do
+    with_env("env.invalid:9092") do
+      Sync do
+        cluster = Async::Kafka::Cluster.new(bootstrap_servers: "shared.invalid:9092")
+        producer = Async::Kafka::Producer.new(cluster: cluster)
+        expect(cluster_of(producer)).to be_equal(cluster)
+        producer.close(flush: false)
+        cluster.close
+      end
+    end
+  end
+
+  it "raises ConfigError naming the variable when nothing is given and it is unset or empty" do
+    [nil, ""].each do |value|
+      with_env(value) do
+        Sync do
+          error = begin
+            Async::Kafka::Producer.new
+          rescue Async::Kafka::ConfigError => e
+            e
+          end
+          expect(error).to be_a(Async::Kafka::ConfigError)
+          expect(error.message).to be(:include?, "KAFKA_BOOTSTRAP_SERVERS")
+        end
+      end
+    end
+  end
+end

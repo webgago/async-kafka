@@ -16,6 +16,10 @@ module Async
     # An includer calls `setup_cluster!` first in its constructor, then `start_owner_watch`, and wraps its close in
     # `close_once`. It gets `@parent` (the task that created it), `@cluster` and `@owns_cluster`.
     module ClientLifecycle
+      # Where Producer and Consumer look for the bootstrap servers when neither `bootstrap_servers:` nor `cluster:`
+      # is given (an empty value counts as unset).
+      ENV_BOOTSTRAP_SERVERS = "KAFKA_BOOTSTRAP_SERVERS"
+
       def self.included(client)
         client.extend(ClassMethods)
       end
@@ -65,7 +69,8 @@ module Async
 
       private
 
-      # Checks the reactor and the `bootstrap_servers:` / `cluster:` exclusivity, splits `options` into the
+      # Checks the reactor and the `bootstrap_servers:` / `cluster:` exclusivity (with neither given,
+      # ENV["KAFKA_BOOTSTRAP_SERVERS"] supplies the servers), splits `options` into the
       # client's own (declared in `schema`) and the Cluster's, validates the own ones, and takes the given cluster
       # or builds one the client then owns (Cluster options given together with `cluster:` are ignored, as before). `forward` names the own options that the new Cluster gets as well
       # (client_id: ...); `unchecked` names own options that are filled in but not validated. Returns the resolved own options (every name of `schema`, defaults filled in).
@@ -74,7 +79,13 @@ module Async
       def setup_cluster!(name, schema, bootstrap_servers:, cluster:, options:, forward: %i[client_id], unchecked: [])
         raise ReactorRequiredError, "Async::Kafka::#{name} must be created inside an Async reactor (Sync { ... })" unless
           Async::Task.current?
-        raise ConfigError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
+        if bootstrap_servers.nil? && cluster.nil?
+          from_env = ENV[ENV_BOOTSTRAP_SERVERS]
+          bootstrap_servers = from_env unless from_env.nil? || from_env.empty?
+        end
+        if bootstrap_servers.nil? && cluster.nil?
+          raise ConfigError, "pass bootstrap_servers: or cluster:, or set ENV[#{ENV_BOOTSTRAP_SERVERS.inspect}]"
+        end
         raise ConfigError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
         own, cluster_options = Options.partition(options, own: schema, rest: Cluster::OPTIONS)
         resolved = schema.resolve(own, unchecked: unchecked)

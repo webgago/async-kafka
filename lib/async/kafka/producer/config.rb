@@ -70,9 +70,8 @@ module Async
             "producing to it again works as for a new topic"
         schema.option :client_id, default: "async-kafka-producer", unit: "string", java: "client.id",
           doc: "sent to the brokers in every request"
-        schema.option :logger, default: Console, api_private: true, doc: "receives warnings and info lines"
         schema.import Options::COMMON, :request_timeout, :retry_backoff, :retry_backoff_max, :metadata_wait,
-          :owner_check_interval, :clock, :random
+          :owner_check_interval, :clock, :random, :logger
         schema.amend :metadata_wait, java: "max.block.ms (Java also uses it for the metadata wait)", doc: "how long `produce` waits for the metadata of a topic it has not seen yet " \
           "(the first attempt always runs, so 0 means a single attempt)"
       end
@@ -84,8 +83,12 @@ module Async
       Config = Data.define(:acks, :idempotent, :linger, :max_batch_bytes, :max_message_bytes, :max_buffered_records,
         :max_buffered_bytes, :max_request_bytes, :retries, :delivery_timeout, :request_timeout, :compression,
         :partitioner, :max_in_flight, :partition_limit, :retry_backoff, :retry_backoff_max, :retry_ambiguous,
-        :max_block, :metadata_wait, :clock, :random, :backoff, :owner_check_interval, :value_serializer,
+        :max_block, :metadata_wait, :runtime, :backoff, :owner_check_interval, :value_serializer,
         :key_serializer, :metadata_max_idle) do
+        # The clock and the random source of the Runtime.
+        def clock = runtime.clock
+        def random = runtime.random
+
         # `Producer.new`'s own options (those of OPTIONS), validated and with their defaults.
         def self.build(**given) = from_resolved(OPTIONS.resolve(given))
 
@@ -104,7 +107,8 @@ module Async
             raise ConfigError, "delivery_timeout (#{delivery_timeout}) must be at least linger + request_timeout " \
               "(#{linger + request_timeout})"
           end
-          idempotent = resolve_idempotence(idempotent, retries, max_in_flight, acks_given, wire_acks, logger)
+          runtime = Runtime.new(logger: logger, clock: clock, random: random)
+          idempotent = resolve_idempotence(idempotent, retries, max_in_flight, acks_given, wire_acks, runtime.logger)
           partitioner = options[:partitioner] || Partitioner::Default.new
 
           new(acks: wire_acks, idempotent: idempotent, linger: linger, max_batch_bytes: max_batch_bytes,
@@ -113,8 +117,8 @@ module Async
             delivery_timeout: delivery_timeout, request_timeout: request_timeout, compression: compression,
             partitioner: partitioner, max_in_flight: max_in_flight, partition_limit: idempotent ? max_in_flight : 1,
             retry_backoff: retry_backoff, retry_backoff_max: retry_backoff_max, retry_ambiguous: retry_ambiguous,
-            max_block: max_block, metadata_wait: metadata_wait, clock: clock, random: random,
-            backoff: Retry::Backoff.new(initial: retry_backoff, maximum: retry_backoff_max, random: random),
+            max_block: max_block, metadata_wait: metadata_wait, runtime: runtime,
+            backoff: Retry::Backoff.new(initial: retry_backoff, maximum: retry_backoff_max, random: runtime.random),
             owner_check_interval: owner_check_interval, value_serializer: value_serializer,
             key_serializer: key_serializer, metadata_max_idle: metadata_max_idle)
         end

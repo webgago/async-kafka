@@ -3,10 +3,10 @@
 require "set"
 require "async"
 require "async/condition"
-require "console"
 
 require_relative "../errors"
 require_relative "../retry"
+require_relative "../runtime"
 require_relative "../waiting"
 
 module Async
@@ -33,22 +33,22 @@ module Async
       # same backoff, which grows to its maximum), but is also handed to the callers waiting for the round that
       # failed: `wait` raises it. `subscribe` observes every round, successful or not. Everything the tracker needs
       # from outside is injected: `fetch` (called with the
-      # topics of a round, in the refresher fiber), `clock`, `backoff` (which carries the random source) and `logger`.
+      # topics of a round, in the refresher fiber), the `runtime` (clock, logger and the random source of the default `backoff`)
+      # and `backoff`.
       class MetadataTracker
-        MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
-        DEFAULT_BACKOFF = Retry::Backoff.new(initial: 0.1, maximum: 1.0)
+        BACKOFF_INITIAL = 0.1
+        BACKOFF_MAXIMUM = 1.0
 
         # `fetch.call(topics)` fetches the metadata of an Array of topic names (it raises when that fails).
         # `max_age` is how old watched topics may get before they are fetched again. `seed` is `->(topic) {time}` for
         # topics whose metadata was fetched before the tracker met them (nil when unknown). `parent` is `-> {task}`:
         # where the refresher runs, resolved when it starts (default: the current task).
-        def initialize(fetch:, max_age:, clock: MONOTONIC_CLOCK, backoff: DEFAULT_BACKOFF, logger: Console, seed: nil,
-          parent: nil)
+        def initialize(fetch:, max_age:, runtime: Runtime.default, backoff: nil, seed: nil, parent: nil)
           @fetch = fetch
           @max_age = max_age
-          @clock = clock
-          @backoff = backoff
-          @logger = logger
+          @clock = runtime.clock
+          @backoff = backoff || Retry::Backoff.new(initial: BACKOFF_INITIAL, maximum: BACKOFF_MAXIMUM, random: runtime.random)
+          @logger = runtime.logger
           @seed = seed
           @parent = parent
           @watched = Hash.new(0) # topic => number of watches (one per watcher: see #watch)

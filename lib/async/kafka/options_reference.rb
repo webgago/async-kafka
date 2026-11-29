@@ -28,12 +28,19 @@ module Async
 
           - `Producer` and `Consumer` also take the `Cluster` options (connection, security and metadata
             settings) and pass them on; they are ignored when `cluster:` is given (that cluster keeps its own settings).
+          - `Producer` and `Consumer` (and so `Processor`) take their bootstrap servers from `bootstrap_servers:`, or
+            from `cluster:`, or, when neither is given, from the environment variable `KAFKA_BOOTSTRAP_SERVERS`
+            (`"host:port"` entries, comma separated). `Cluster.new` does not read the environment.
           - `Processor` takes its own options below and passes everything else to the `Consumer` it builds
             (`enable_auto_commit` is owned by the processor and cannot be turned on).
           - There is no `Admin` class yet, so it has no section here.
           - Options marked "test hook" (`clock:`, `random:`, `owner_check_interval:`, `logger:`, `parent:`) are
             `@api private`: they exist for the test suite, are not listed in the tables and may change without notice.
             They are listed under each table.
+          - A client builds one runtime (`logger:`, `clock:`, `random:`) and passes it to everything it creates, the `Cluster` it
+            builds included. With a shared `cluster:`, the client's own runtime serves the client's components (accumulator,
+            fetcher, group member, ...), while the connections, metadata tracker and metadata ages of that cluster keep the
+            runtime the cluster was created with.
 
         HEADER
         SECTIONS.each do |title, schema, signature|

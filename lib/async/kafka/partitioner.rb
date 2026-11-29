@@ -10,10 +10,10 @@ module Async
     # partitions that currently have a leader. An explicit `partition:` given to Producer#produce always wins
     # and bypasses the partitioner.
     #
-    # There is no "batch sealed" hook: a `batch_sealed` method defined on a custom partitioner was removed from
-    # the contract and is never called (it is ignored silently), as in the Java client, whose public
-    # Partitioner interface has none. Only the built-in Default keeps its sticky rotation, through an
-    # internal callback the producer wires to it (and to its subclasses).
+    # There is no "batch sealed" hook (as in the Java client's public Partitioner interface): a custom
+    # partitioner is a plain callable and is never told about batches. The built-in Default is stateless; the
+    # producer's accumulator, which knows when a batch is sealed, remembers the sticky partition per topic and
+    # hands it to Default (and its subclasses) as `sticky:` / `after:`.
     module Partitioner
       # Java-compatible murmur2 hashing of the key bytes (org.apache.kafka.common.utils.Utils.murmur2).
       module Murmur2
@@ -55,33 +55,20 @@ module Async
 
       # Keyed records go to Murmur2.partition (so they land where the Java client would put them); keyless
       # records stick to one partition until its batch is sealed (or it loses its leader), then move to the
-      # next available one.
+      # next available one. Stateless: the producer passes the state in.
+      #
+      # sticky:: the partition the topic's keyless records currently stick to (its batch is still open), or nil
+      # after:: the partition they stuck to last (open or sealed), where the rotation goes on from; nil: start over
       class Default
-        def initialize
-          @sticky = {}
-          @cursor = Hash.new(-1)
-        end
-
-        def call(topic:, key:, value: nil, partition_count:, available_partitions:)
+        def call(topic:, key:, value: nil, partition_count:, available_partitions:, sticky: nil, after: nil)
           return Murmur2.partition(key, partition_count) unless key.nil?
 
-          sticky = @sticky[topic]
           # A partition that lost its leader is abandoned (unless none has one: then there is nothing better).
-          sticky = nil if sticky && !available_partitions.empty? && !available_partitions.include?(sticky)
-          @sticky[topic] = sticky || next_partition(topic, partition_count, available_partitions)
-        end
-
-        def batch_sealed(topic, partition)
-          @sticky.delete(topic) if @sticky[topic] == partition
-        end
-
-        private
-
-        # Cycles through the partitions that have a leader (all of them when none has).
-        def next_partition(topic, partition_count, available)
-          pool = available.empty? ? (0...partition_count).to_a : available.sort
-          @cursor[topic] += 1
-          pool[@cursor[topic] % pool.size]
+          if sticky && sticky < partition_count && (available_partitions.empty? || available_partitions.include?(sticky))
+            return sticky
+          end
+          pool = available_partitions.empty? ? (0...partition_count).to_a : available_partitions.sort
+          (after && pool.find {|partition| partition > after}) || pool.first
         end
       end
 

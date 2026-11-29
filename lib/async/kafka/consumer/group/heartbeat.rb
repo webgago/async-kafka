@@ -1,10 +1,10 @@
 # frozen_string_literal: true
 
 require "async"
-require "console"
 
 require_relative "../../errors"
 require_relative "../../retry"
+require_relative "../../runtime"
 require_relative "coordinator"
 
 module Async
@@ -34,7 +34,8 @@ module Async
             @identity = identity
             @handler = handler
             # The session is real time at the broker: an injected (test) clock must not expire it.
-            @clock = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
+            @clock = Runtime::CLOCK
+            @logger = settings.logger
             @beats = 0
             @stopped = false
           end
@@ -108,7 +109,7 @@ module Async
             response.error_code
           rescue Error => e
             raise unless e.transient?
-            Console.debug(self, "heartbeat of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
+            @logger.debug(self, "heartbeat of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
             :transport
           end
 

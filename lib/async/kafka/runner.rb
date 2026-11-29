@@ -2,16 +2,24 @@
 
 # The optional async-runner integration: `require "async/kafka/runner"` in a runner script (or before the runner
 # starts) adds `consume` and `kafka_defaults` to the script DSL. The core gem does not depend on async-runner.
+requirement = "async/kafka/runner needs async-runner 0.2.0 or newer. It is not on RubyGems yet (0.1.x there lacks " \
+  "job_id and fails later with a confusing error): add `gem \"async-runner\", github: \"webgago/async-runner\"` to " \
+  "your Gemfile"
+
 begin
   require "async/runner/job"
 rescue LoadError => e
-  raise LoadError, "async/kafka/runner needs the async-runner gem (add `gem \"async-runner\"` to your Gemfile): #{e.message}"
+  raise LoadError, "#{requirement} (#{e.message})"
 end
 
 require_relative "../kafka"
 
 unless defined?(Async::Runner::Job)
-  raise LoadError, "async/kafka/runner needs Async::Runner::Job from the async-runner gem"
+  raise LoadError, "#{requirement} (Async::Runner::Job is missing)"
+end
+
+if defined?(Async::Runner::VERSION) && Gem::Version.new(Async::Runner::VERSION) < Gem::Version.new("0.2.0")
+  raise LoadError, "#{requirement} (found async-runner #{Async::Runner::VERSION})"
 end
 
 module Async
@@ -46,12 +54,16 @@ module Async
     # see Interrupt/Terminate.
     module Runner
       ENV_COMMIT = "ASYNC_KAFKA_COMMIT"
-      ENV_BOOTSTRAP = "KAFKA_BOOTSTRAP_SERVERS"
+      ENV_BOOTSTRAP = ClientLifecycle::ENV_BOOTSTRAP_SERVERS
 
       module JobExtension
         # Defaults for every `consume` of the script: bootstrap_servers:, commit:, ordering:, and any other option
-        # of `consume`. Call it at the top of the script or in `setup`.
+        # of `consume`. Call it at the top of the script or in `setup`. The names are checked here, not at the first
+        # `consume`: an unknown one raises ConfigError (with a "did you mean" hint).
         def kafka_defaults(**options)
+          # (the runner handles bootstrap_servers: and static: itself; they are not options of the Processor)
+          Options.partition(options.except(:bootstrap_servers, :static), own: Processor::OPTIONS,
+            rest: [Consumer::OPTIONS, Cluster::OPTIONS])
           @kafka_defaults = (@kafka_defaults || {}).merge(options)
         end
 
@@ -61,15 +73,19 @@ module Async
         # Subscribes to `topics` (a name or an Array) in consumer group `group:` and runs the block for every message.
         # Returns when stopped; see Processor for all options (`commit:`, `ordering:`, `commit_interval:`, ...).
         #
-        # group::             required
+        # group::             required; `group_id:` is accepted as an alias (the core API calls it that)
         # static::            use "<group>-<job_id>" as the static group instance id (else kafka_defaults, else false)
         # bootstrap_servers:: else kafka_defaults, else ENV["KAFKA_BOOTSTRAP_SERVERS"]
         # commit::            :batch or :message; else ENV["ASYNC_KAFKA_COMMIT"] ("batch"/"message"), else
         #                     kafka_defaults, else :batch
-        # on_error::          else kafka_defaults, else the job's rescue_from handlers
-        def consume(topics, group:, static: nil, bootstrap_servers: nil, commit: nil, ordering: nil, on_error: nil,
-          **options, &handler)
+        # on_error::          else kafka_defaults, else the job's rescue_from handlers (the core Processor defaults to
+        #                     :raise instead; here an error nobody rescues stops the instance, as :raise does)
+        def consume(topics, group: nil, group_id: nil, static: nil, bootstrap_servers: nil, commit: nil, ordering: nil,
+          on_error: nil, **options, &handler)
           raise ArgumentError, "consume needs a block taking the message" unless handler
+          raise ArgumentError, "group: and group_id: differ (#{group.inspect} vs #{group_id.inspect}); pass one" if group && group_id && group != group_id
+          group ||= group_id
+          raise ArgumentError, "consume needs group: (or group_id:)" if group.nil?
           defaults = @kafka_defaults || {}
           bootstrap_servers ||= defaults[:bootstrap_servers] || ENV[ENV_BOOTSTRAP]
           if bootstrap_servers.nil? || bootstrap_servers.to_s.empty?

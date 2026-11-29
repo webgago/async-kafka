@@ -62,63 +62,64 @@ describe "Async::Kafka::Partitioner" do
       expect(choose(partitioner, key: "key-1")).to be == 0
     end
 
-    it "keeps keyless records on one partition until the batch is sealed, then rotates" do
+    it "is stateless: it keeps no sticky partition of its own" do
       partitioner = PART::Default.new
-      first = choose(partitioner)
-      5.times {expect(choose(partitioner)).to be == first}
-      partitioner.batch_sealed("t", first)
-      second = choose(partitioner)
-      expect(second).not.to be == first
-      partitioner.batch_sealed("t", first) # a stale notification must not rotate
-      expect(choose(partitioner)).to be == second
-      partitioner.batch_sealed("t", second)
-      third = choose(partitioner)
-      partitioner.batch_sealed("t", third)
-      expect([first, second, third].sort).to be == [0, 1, 2]
-      expect(choose(partitioner)).to be == first
+      expect(partitioner.instance_variables).to be == []
+      expect(choose(partitioner)).to be == choose(partitioner)
+      expect(partitioner).not.to be(:respond_to?, :batch_sealed)
     end
 
-    it "keeps sticky state per topic" do
-      partitioner = PART::Default.new
-      a = choose(partitioner, topic: "a")
-      partitioner.batch_sealed("b", a)
-      expect(choose(partitioner, topic: "a")).to be == a
+    def stick(partitioner, sticky: nil, after: nil, **options)
+      partitioner.call(topic: "t", key: nil, value: "v", partition_count: options.fetch(:count, 3),
+        available_partitions: options.fetch(:available, [0, 1, 2]), sticky: sticky, after: after)
     end
 
-    it "avoids partitions without a leader, but still answers when none has one" do
+    it "starts at the first available partition and returns an open sticky partition" do
+      partitioner = PART::Default.new
+      expect(stick(partitioner)).to be == 0
+      expect(stick(partitioner, sticky: 2, after: 2)).to be == 2
+    end
+
+    it "rotates to the next available partition after the last one once the sticky batch is sealed" do
+      partitioner = PART::Default.new
+      expect(stick(partitioner, after: 0)).to be == 1
+      expect(stick(partitioner, after: 1)).to be == 2
+      expect(stick(partitioner, after: 2)).to be == 0
+    end
+
+    it "rotates over the available partitions only" do
       partitioner = PART::Default.new
       seen = []
-      6.times do
-        seen << choose(partitioner, available: [0, 2])
-        partitioner.batch_sealed("t", seen.last)
-      end
-      expect(seen.uniq.sort).to be == [0, 2]
-      expect(choose(PART::Default.new, available: [])).to be(:between?, 0, 2)
+      after = nil
+      6.times {seen << (after = stick(partitioner, after: after, available: [0, 2]))}
+      expect(seen).to be == [0, 2, 0, 2, 0, 2]
+      expect(stick(PART::Default.new, available: [])).to be(:between?, 0, 2)
     end
 
     it "abandons a sticky partition that lost its leader" do
       partitioner = PART::Default.new
-      expect(choose(partitioner, count: 2, available: [0, 1])).to be == 0
-      expect(choose(partitioner, count: 2, available: [0, 1])).to be == 0
-      # partition 0 lost its leader: only 1 can take records, and the choice sticks to it from now on
-      expect(choose(partitioner, count: 2, available: [1])).to be == 1
-      expect(choose(partitioner, count: 2, available: [1])).to be == 1
-      # partition 0 is back, but 1 is still the sticky one until its batch is sealed
-      expect(choose(partitioner, count: 2, available: [0, 1])).to be == 1
+      expect(stick(partitioner, sticky: 0, after: 0, count: 2, available: [1])).to be == 1
+      # partition 0 is back, but 1 is the sticky one until its batch is sealed
+      expect(stick(partitioner, sticky: 1, after: 1, count: 2, available: [0, 1])).to be == 1
     end
 
     it "keeps the sticky partition while no partition at all has a leader" do
-      partitioner = PART::Default.new
-      sticky = choose(partitioner, count: 2, available: [0, 1])
-      expect(choose(partitioner, count: 2, available: [])).to be == sticky
+      expect(stick(PART::Default.new, sticky: 1, after: 1, count: 2, available: [])).to be == 1
+    end
+
+    it "ignores a sticky partition beyond the (shrunk) partition count" do
+      expect(stick(PART::Default.new, sticky: 5, after: 5, count: 2, available: [0, 1])).to be == 0
     end
 
     it "works with a single partition" do
       partitioner = PART::Default.new
-      3.times do
-        expect(choose(partitioner, count: 1, available: [0])).to be == 0
-        partitioner.batch_sealed("t", 0)
-      end
+      expect(stick(partitioner, count: 1, available: [0])).to be == 0
+      expect(stick(partitioner, after: 0, count: 1, available: [0])).to be == 0
+    end
+
+    it "does not take sticky/after into account for keyed records" do
+      partitioner = PART::Default.new
+      expect(partitioner.call(topic: "t", key: "key-3", partition_count: 12, available_partitions: [0], sticky: 4, after: 4)).to be == 11
     end
   end
 

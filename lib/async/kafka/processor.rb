@@ -3,10 +3,10 @@
 require "async"
 require "async/condition"
 require "async/semaphore"
-require "console"
 
 require_relative "errors"
 require_relative "options"
+require_relative "runtime"
 require_relative "validate"
 require_relative "wakeup"
 require_relative "waiting"
@@ -170,9 +170,7 @@ module Async
           doc: "applied to message keys (see Consumer)"
         schema.option :value_deserializer, nullable: true, check: Validate::CALLABLE, unit: "callable",
           doc: "applied to message values (see Consumer)"
-        schema.option :logger, default: Console, api_private: true, doc: "receives warnings and errors"
-        schema.option :clock, default: Options::MONOTONIC_CLOCK, default_label: "monotonic clock", api_private: true,
-          check: Validate::CALLABLE, doc: "time source returning seconds (test hook)"
+        schema.import Options::COMMON, :logger, :clock, :random
       end
 
       # Everything the processor knows about one assigned partition.
@@ -237,10 +235,12 @@ module Async
         @shutdown_timeout = resolved[:shutdown_timeout]
         @poll_timeout = resolved[:poll_timeout]
         @keepalive_interval = resolved[:keepalive_interval]
-        @logger = resolved[:logger]
+        @runtime = Runtime.from(resolved)
+        @logger = @runtime.logger
         @policy = Processing::CommitPolicy.build(@commit_mode, interval: resolved[:commit_interval],
-          threshold: resolved[:commit_threshold], clock: resolved[:clock])
-        @consumer = build_consumer(consumer, consumer_options)
+          threshold: resolved[:commit_threshold], clock: @runtime.clock)
+        # the runtime the processor was given reaches the consumer it builds (a consumer: passed in keeps its own)
+        @consumer = build_consumer(consumer, consumer_options, own.slice(:logger, :clock, :random))
         # a poll that waits longer than max_poll_interval would itself make the member leave
         if (interval = @consumer.max_poll_interval)
           @poll_timeout = [@poll_timeout, interval / 4.0].min
@@ -336,7 +336,7 @@ module Async
         @commit_lock = Async::Semaphore.new(1)
       end
 
-      def build_consumer(consumer, options)
+      def build_consumer(consumer, options, runtime_options)
         if consumer
           raise ConfigError, "pass either consumer: or consumer options, not both (got #{options.keys.inspect})" unless options.empty?
           raise ConfigError, "consumer must be an Async::Kafka::Consumer" unless consumer.is_a?(Consumer)
@@ -350,7 +350,7 @@ module Async
         if options.fetch(:enable_auto_commit, false)
           raise ConfigError, "the processor commits offsets itself: enable_auto_commit cannot be turned on (use commit: :batch or :message)"
         end
-        options = {max_buffered_records: [4 * @max_queued, 1000].max}.merge(options)
+        options = {max_buffered_records: [4 * @max_queued, 1000].max}.merge(runtime_options).merge(options)
         Consumer.new(**options, enable_auto_commit: false)
       end
 
@@ -428,9 +428,9 @@ module Async
       # dispatcher, which does that while running, is already stopped, and a member that stays silent for
       # max_poll_interval leaves the group and revokes (with revoke_timeout, not shutdown_timeout) under the handlers.
       def drain
-        deadline = Processing::MONOTONIC_CLOCK.call + @shutdown_timeout
+        deadline = @runtime.now + @shutdown_timeout
         until @in_flight.zero?
-          left = deadline - Processing::MONOTONIC_CLOCK.call
+          left = deadline - @runtime.now
           break if left <= 0
           begin
             @consumer.keepalive!

@@ -4,6 +4,7 @@ require "async"
 require "async/condition"
 
 require_relative "../waiting"
+require_relative "../deadline"
 
 module Async
   module Kafka
@@ -49,9 +50,9 @@ module Async
         handles = handles.to_a
         bad = handles.reject {|handle| handle.is_a?(DeliveryHandle)}.first
         raise ArgumentError, "wait_all takes DeliveryHandles (got #{bad.class})" if bad
-        deadline = timeout && Producer::MONOTONIC_CLOCK.call + timeout
+        deadline = timeout && Deadline.now + timeout
         handles.each do |handle|
-          left = deadline && deadline - Producer::MONOTONIC_CLOCK.call
+          left = deadline && deadline - Deadline.now
           handle.wait_settled(left) or
             raise WaitTimeoutError, "#{handles.count {|h| !h.done?}} of #{handles.size} records were not delivered within #{timeout}s"
         end

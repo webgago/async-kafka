@@ -1,16 +1,16 @@
 # frozen_string_literal: true
 
+require_relative "../runtime"
+
 module Async
   module Kafka
     module Processing
-      MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
-
       # When the processor should commit. The processor reports every resolved message (`resolved`), asks `due?`
       # and sleeps `wait_time` seconds (nil: until the next report); it calls `committed!` when it starts a commit,
       # so messages resolved while that commit is in flight count towards the next one. `force!` makes the next
       # `due?` true (shutdown, revoke). Both policies take the clock as a lambda so tests can move time.
       class CommitPolicy
-        def self.build(mode, interval:, threshold:, clock: MONOTONIC_CLOCK)
+        def self.build(mode, interval:, threshold:, clock: Runtime::CLOCK)
           case mode
           when :batch then BatchCommit.new(interval: interval, threshold: threshold, clock: clock)
           when :message then MessageCommit.new
@@ -40,7 +40,7 @@ module Async
       class BatchCommit < CommitPolicy
         attr_reader :interval, :threshold
 
-        def initialize(interval:, threshold:, clock: MONOTONIC_CLOCK)
+        def initialize(interval:, threshold:, clock: Runtime::CLOCK)
           super()
           @interval = interval
           @threshold = threshold

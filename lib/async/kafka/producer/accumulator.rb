@@ -46,10 +46,10 @@ module Async
 
         attr_reader :buffered_records, :buffered_bytes, :inflight_batches
 
-        # `partitioner`, `leader_lookup` (->(topic, partition) { node_id or nil }) and `on_callback`
-        # (->(entry) {}) are collaborators from the producer; `wake` is called when a sender should look again.
+        # `leader_lookup` (->(topic, partition) { node_id or nil }) and `on_settled` (->(entry) {}) are
+        # collaborators from the producer; `wake` is called when a sender should look again.
         def initialize(max_batch_bytes:, linger:, max_records:, max_bytes:, delivery_timeout:, compression:,
-          clock:, wake:, leader_lookup:, on_batch_sealed: nil, on_settled: nil, logger: Console)
+          clock:, wake:, leader_lookup:, on_settled: nil)
           @max_batch_bytes = max_batch_bytes
           @linger = linger
           @max_records = max_records
@@ -59,9 +59,7 @@ module Async
           @clock = clock
           @wake = wake
           @leader_lookup = leader_lookup
-          @on_batch_sealed = on_batch_sealed
           @on_settled = on_settled
-          @logger = logger
           @queues = {}
           # Queues without a leader (an ordered set), so a wakeup does not look at all the others.
           @unled = {}
@@ -74,6 +72,9 @@ module Async
           # them. Forgotten when the producer id changes.
           @retained_sequences = {}
           @topic_queues = Hash.new(0) # topic => number of queues
+          # topic => Sticky: the partition keyless records of the topic currently stick to (see #sticky). Dropped
+          # with the topic's last queue, so it is bounded like the queues.
+          @sticky = {}
           @by_leader = Hash.new {|hash, node| hash[node] = []}
           @buffered_records = 0
           @buffered_bytes = 0
@@ -100,8 +101,8 @@ module Async
 
         # ---- backpressure ----
 
-        # Claims room for one record, waiting (this fiber only) while the buffer is full. `closed_check` is
-        # called before every wait and must raise when the producer is no longer accepting records.
+        # Claims room for one record, waiting (this fiber only) while the buffer is full. The block is called
+        # before every wait and must raise when the producer is no longer accepting records.
         def reserve(size, max_block: nil)
           deadline = max_block && @clock.call + max_block
           if over_limit?(size)
@@ -128,7 +129,25 @@ module Async
         end
 
         def pending? = !@unsettled.empty?
-        def unsettled_count = @unsettled.size
+
+        # ---- sticky partition ----
+
+        # The sticky partition of a topic: the partition keyless records go to until its batch is sealed.
+        # `open` is false once that batch was sealed (the partition then is only where the rotation goes on from).
+        Sticky = Struct.new(:partition, :open)
+
+        # The Sticky of `topic`, or nil when none is known (a new topic, or one whose queues were all evicted).
+        def sticky(topic) = @sticky[topic]
+
+        # Records that keyless records of `topic` now go to `partition` (an open sticky batch).
+        def stick(topic, partition)
+          current = @sticky[topic]
+          if current && current.partition == partition
+            current.open = true
+          else
+            @sticky[topic] = Sticky.new(partition, true)
+          end
+        end
 
         # ---- appending ----
 
@@ -310,7 +329,10 @@ module Async
             move_to_leader(queue, nil)
             @unled.delete(queue)
             queue.expiry_key = queue.timer_key = nil
-            @topic_queues.delete(key[0]) if (@topic_queues[key[0]] -= 1) <= 0
+            if (@topic_queues[key[0]] -= 1) <= 0
+              @topic_queues.delete(key[0])
+              @sticky.delete(key[0])
+            end
             evicted << key
             true
           end
@@ -466,21 +488,14 @@ module Async
           @timers.rebuild(@queues.each_value.filter_map {|queue| [queue.timer_key, queue] if queue.timer_key})
         end
 
-        # Moves the open batch to `ready`. `on_batch_sealed` (internal: the producer wires it only for the
-        # built-in sticky partitioner) is called inline: it is library code that updates a hash, so it cannot
-        # suspend, and nothing is added to the buffer after this point that its failure could corrupt.
+        # Moves the open batch to `ready`. A sealed batch ends the topic's sticky run on its partition.
         def seal(queue)
           batch = queue.open or return
           queue.open = nil
           queue.ready << batch
           rekey(queue)
-          notify_sealed(batch.topic, batch.partition)
-        end
-
-        def notify_sealed(topic, partition)
-          @on_batch_sealed&.call(topic, partition)
-        rescue StandardError => e
-          @logger.warn(self, "on_batch_sealed callback raised (ignored)", e)
+          sticky = @sticky[batch.topic]
+          sticky.open = false if sticky && sticky.partition == batch.partition
         end
 
         # The batch to send next for `queue`, or nil: the head of `ready` once its retry backoff has passed,

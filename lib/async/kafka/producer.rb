@@ -4,7 +4,6 @@ require "set"
 require "async"
 require "async/condition"
 require "async/queue"
-require "console"
 
 require_relative "errors"
 require_relative "topic_partition"
@@ -24,7 +23,6 @@ require_relative "producer/idempotence"
 require_relative "producer/lifecycle"
 require_relative "producer/sender"
 require_relative "producer/dispatcher"
-require_relative "producer/wakeup"
 
 module Async
   module Kafka
@@ -62,8 +60,6 @@ module Async
     class Producer
       include ClientLifecycle
 
-      MONOTONIC_CLOCK = Options::MONOTONIC_CLOCK
-
       # Either `bootstrap_servers:` ("host:port,host:port" or an Array) or an existing `cluster:` (which the
       # producer then does not close). The options are those of OPTIONS (docs/OPTIONS.md lists them with their
       # units and defaults) plus the Cluster's own (request_timeout_overhead:, connect_timeout:,
@@ -91,19 +87,17 @@ module Async
       #                      included; the first attempt always runs, so 0 means a single attempt)
       def initialize(bootstrap_servers: nil, cluster: nil, **options)
         resolved = setup_cluster!("Producer", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
-          options: options, forward: %i[client_id max_in_flight clock])
+          options: options, forward: %i[client_id max_in_flight clock random logger])
         @config = Config.from_resolved(resolved)
-        @logger = resolved[:logger]
+        @runtime = @config.runtime
         @tracker = @cluster.metadata_tracker
         @lifecycle = Lifecycle.new(close_latch)
         @known_topics = {} # topic => when this producer first needed it (it is watched in the tracker until forgotten)
         @partition_cache = {}
-        partitioner = @config.partitioner
         @accumulator = Accumulator.new(max_batch_bytes: @config.max_batch_bytes, linger: @config.linger,
           max_records: @config.max_buffered_records, max_bytes: @config.max_buffered_bytes,
           delivery_timeout: @config.delivery_timeout, compression: @config.compression, clock: @config.clock, wake: -> {@dispatcher.wake}, leader_lookup: method(:leader_of),
-          on_batch_sealed: (partitioner.method(:batch_sealed) if partitioner.is_a?(Partitioner::Default)),
-          on_settled: method(:entry_settled), logger: @logger)
+          on_settled: method(:entry_settled))
         @idempotence = Idempotence.new(@config.idempotent).bind(accumulator: @accumulator, cluster: @cluster,
           owner: self, backoff: @config.backoff, on_refresh: ->(topics) {@dispatcher.stale_metadata(topics)},
           known_topics: -> {@known_topics.keys}, on_fatal: method(:fatal!), wake: -> {@dispatcher.wake})
@@ -235,7 +229,7 @@ module Async
       # An unrecoverable failure: everything pending fails, the producer refuses new records.
       def fatal!(error)
         return unless @lifecycle.fail!(error.is_a?(ProducerFatalError) ? error : self.class.fatal_error("producer failed: #{error.class}: #{error.message}", error))
-        Console.warn(self, "producer failed", @lifecycle.error)
+        @runtime.logger.warn(self, "producer failed", @lifecycle.error)
         @accumulator.fail_all(@lifecycle.error)
         @dispatcher.wake
       end
@@ -293,12 +287,23 @@ module Async
           return explicit if explicit < count
           raise ArgumentError, "partition #{explicit} is out of range for topic #{topic.inspect} (it has #{count}: 0...#{count})"
         end
-        chosen = @config.partitioner.call(topic: topic, key: key, value: value, partition_count: count,
-          available_partitions: available)
+        chosen = run_partitioner(topic, key, value, count, available)
         unless chosen.is_a?(Integer) && chosen >= 0 && chosen < count
           raise ArgumentError, "partitioner #{@config.partitioner.class} chose #{chosen.inspect} for topic #{topic.inspect}, " \
             "which has partitions 0...#{count}"
         end
+        chosen
+      end
+
+      # The built-in Default is handed the topic's sticky partition (kept by the accumulator, which knows when a
+      # batch is sealed); any other partitioner is a plain callable of the documented keywords.
+      def run_partitioner(topic, key, value, count, available)
+        partitioner = @config.partitioner
+        arguments = {topic: topic, key: key, value: value, partition_count: count, available_partitions: available}
+        return partitioner.call(**arguments) unless partitioner.is_a?(Partitioner::Default) && key.nil?
+        sticky = @accumulator.sticky(topic)
+        chosen = partitioner.call(**arguments, sticky: (sticky.partition if sticky&.open), after: sticky&.partition)
+        @accumulator.stick(topic, chosen) if chosen.is_a?(Integer) && chosen >= 0 && chosen < count
         chosen
       end
 
@@ -425,7 +430,7 @@ module Async
           begin
             callback.call(handle)
           rescue StandardError => e
-            Console.warn(self, "delivery callback raised", e)
+            @runtime.logger.warn(self, "delivery callback raised", e)
           end
         end
       end

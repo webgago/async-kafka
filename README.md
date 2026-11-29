@@ -80,7 +80,10 @@ the processor, a consume-transform-produce pipeline and a small benchmark.
 
 ## Producer
 
-A fiber-based producer with batching, Java-compatible partitioning, `acks`, retries and idempotence.
+A fiber-based producer with batching, Java-compatible partitioning, `acks`, retries and idempotence. It must be
+created and used inside an Async reactor (`Sync { ... }`); outside one it raises `ReactorRequiredError`. Without
+`bootstrap_servers:` and `cluster:` the producer (like the consumer and the processor) reads the servers from the
+environment variable `KAFKA_BOOTSTRAP_SERVERS` (`host:port`, comma separated); `Cluster.new` does not.
 `Producer.open` yields a producer and closes it when the block ends, also on an exception; with `Producer.new` you
 call `close` yourself, in an `ensure`.
 
@@ -435,25 +438,29 @@ semaphore: run the block as a concurrent task and block the caller while your ow
 (`shutdown_timeout`, default 30 s, then cancels them), commits what finished below the failed message, leaves the
 group, closes, and `consume` raises the original error (extended with `kafka_topic`/`kafka_partition`/`kafka_offset`).
 `:skip` logs at error level and counts the message as finished. A callable `->(error, message) {}` handles the error
-when it returns and fails the processor when it raises. Cancellation (stopping the task, Interrupt, Terminate) is not
+when it returns and fails the processor when it raises.
+
+Cancellation (stopping the task, Interrupt, Terminate) is not
 an error: it triggers the same graceful shutdown (drain, commit, LeaveGroup, close), then continues.
 
-A dead-letter queue is a callable that produces the failed message elsewhere. If it returns, the message counts as
-handled and its offset advances; if it raises (the DLQ produce failed), the processor fails as with `:raise`:
+A dead-letter queue is a callable that produces the failed message elsewhere (`raw_value` and `raw_key` are the
+original bytes, before any deserializer). If it returns, the message counts as handled and its offset advances; if it
+raises (the DLQ produce failed), the processor fails as with `:raise`, so the message is not lost:
 
 ```ruby
 Sync do
   Async::Kafka::Producer.open(bootstrap_servers: "localhost:9092") do |dlq|
     Async::Kafka.consume(["orders"], bootstrap_servers: "localhost:9092", group_id: "billing",
       on_error: ->(error, message) {
-        dlq.produce_sync("orders.dlq", message.value, key: message.key, headers: {"error" => error.class.name})
+        dlq.produce_sync("orders.dlq", message.raw_value, key: message.raw_key,
+          headers: {"error" => error.class.name, "source" => "#{message.topic}/#{message.partition}/#{message.offset}"})
       }) {|message| handle(message)}
   end
 end
 ```
 
 The default of `on_error:` is `:raise` in the core gem. With async-runner it is the job's `rescue_from` handlers
-(see below).
+(see [Optional: async-runner](#optional-async-runner)).
 
 **Rebalances.** On revoke the queued messages of the revoked partitions are dropped, their running handlers awaited
 (`revoke_timeout`, 80% of `rebalance_timeout`, then cancelled) and their watermarks committed synchronously before the
@@ -552,6 +559,11 @@ run do
   end
 end
 ```
+
+`consume` takes the group as `group:` (or `group_id:`, as in the core API). `kafka_defaults` checks its option names
+when it is called (a misspelling raises `ConfigError` with a "did you mean" hint). Unlike the core, where `on_error:`
+defaults to `:raise`, the runner's default is the job's `rescue_from` handlers (and an error none of them matches
+stops the instance like `:raise` does); `on_error:` in `consume` or `kafka_defaults` overrides it.
 
 Each instance builds its consumer inside `run`; `job_id` makes the client id `<group>-<job_id>` (and with `static:
 true` the static instance id, so a restart keeps its partitions). `-j/--jobs` bounds the concurrent handlers per
