@@ -737,7 +737,8 @@ module Async
       def shutdown(wait_callbacks: true)
         @closed = true
         @tracker.unsubscribe(@tracker_round)
-        @tracker.unwatch(@known_topics.to_a)
+        @tracker.unwatch(@known_topics.to_a) # one release per watch: other clients of the cluster keep theirs
+        @known_topics.clear
         @root.stop
         @accumulator.fail_all(@fatal || ProducerClosedError.new("the producer was closed before the record was delivered"))
         @callbacks.close

@@ -51,7 +51,7 @@ module Async
           @logger = logger
           @seed = seed
           @parent = parent
-          @watched = Set.new
+          @watched = Hash.new(0) # topic => number of watches (one per watcher: see #watch)
           @pending = Set.new # known to be out of date, not yet taken by a round
           @fetched_at = {} # topic => when the round that last fetched it began
           @started_at = {} # topic => when the latest round that covered it began
@@ -79,8 +79,9 @@ module Async
         def epoch = @rounds
         def completed_epoch = @completed
 
-        def watched = @watched.to_a
-        def watching?(topic) = @watched.include?(topic)
+        def watched = @watched.keys
+        def watching?(topic) = @watched.key?(topic)
+        def watchers(topic) = @watched[topic]
         def closed? = @closed
         def refreshing? = !@in_flight.nil?
 
@@ -91,17 +92,22 @@ module Async
         end
 
         # Keeps these topics renewed: any that is older than `max_age` (or has never been fetched) is fetched again
-        # by the background refresher. Starts the refresher on first use.
+        # by the background refresher. Starts the refresher on first use. Watches are counted per topic: every
+        # watcher calls `watch` once for the topics it needs and `unwatch` once for the same topics when it is done,
+        # and a topic is renewed until the last watcher has gone (clients that share a Cluster never unwatch each
+        # other's topics). A topic repeated in one call counts once.
         def watch(topics)
-          topics.each {|topic| @watched << topic}
+          topics.uniq.each {|topic| @watched[topic] += 1}
           nudge
           self
         end
 
+        # Releases one watch of each topic; a topic nobody watches any more stops being renewed. Topics that are not
+        # watched are ignored.
         def unwatch(topics)
-          topics.each do |topic|
-            @watched.delete(topic)
-            @pending.delete(topic)
+          topics.uniq.each do |topic|
+            next unless @watched.key?(topic)
+            @watched.delete(topic) if (@watched[topic] -= 1) <= 0
           end
           nudge
           self
@@ -232,12 +238,12 @@ module Async
         end
 
         def renewals(now)
-          @watched.select {|topic| (fetched = @fetched_at[topic] || seeded(topic)).nil? || now - fetched >= @max_age}
+          @watched.keys.select {|topic| (fetched = @fetched_at[topic] || seeded(topic)).nil? || now - fetched >= @max_age}
         end
 
         # When the first watched topic reaches `max_age` (nil when some is due already or none has a time).
         def renewal_time
-          times = @watched.filter_map {|topic| (fetched = @fetched_at[topic] || seeded(topic)) && fetched + @max_age}
+          times = @watched.keys.filter_map {|topic| (fetched = @fetched_at[topic] || seeded(topic)) && fetched + @max_age}
           times.min
         end
 

@@ -264,6 +264,32 @@ describe "Async::Kafka::Cluster::MetadataTracker" do
     end
   end
 
+  it "counts watches per topic: one watcher leaving does not stop the renewal another needs" do
+    Sync do
+      clock = clock_class.new
+      fetch, calls = recording
+      tracker = build(fetch, clock: clock)
+      tracker.watch(%w[a b]) # first client
+      tracker.watch(%w[a])   # second client
+      settle
+      expect(tracker.watchers("a")).to be == 2
+      tracker.unwatch(%w[a b]) # the first client closes
+      expect(tracker.watching?("a")).to be == true
+      expect(tracker.watching?("b")).to be == false
+      calls.clear
+      clock.now += 301
+      expect(tracker.refresh_due).to be == true
+      expect(calls).to be == [["a"]]
+      tracker.unwatch(%w[a]) # the second one closes
+      expect(tracker.watching?("a")).to be == false
+      clock.now += 301
+      expect(tracker.refresh_due).to be == false
+      tracker.unwatch(%w[a]) # an unmatched unwatch is ignored
+      expect(tracker.watchers("a")).to be == 0
+      tracker.close
+    end
+  end
+
   it "wakes waiters with ClosedError when closed, and refuses new stale! calls" do
     Sync do |task|
       gate = Async::Queue.new
