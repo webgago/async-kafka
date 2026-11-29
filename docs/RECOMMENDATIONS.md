@@ -320,6 +320,15 @@ before, 14 KB now). No other value is copied. Also added: a one-byte fast path i
 so it can own the sticky partition per topic and pass it to `Default` (e.g. `sticky:`). `Default` then has no
 state and the callback disappears.
 
+**Done:** all of it. The accumulator keeps `topic => Sticky(partition, open)`, closes it when it seals the batch of
+that partition and drops it with the topic's last queue (eviction), so it is bounded like the queues. `Default#call`
+takes `sticky:` (the open sticky partition) and `after:` (where the rotation goes on from) and is stateless; the
+rotation is "the next available partition after `after`" instead of a per-topic cursor. Only `Default` (and
+subclasses) receive the extra keywords; every other callable gets the documented ones. `RoundRobin` still keeps a
+cursor per topic ever seen (it is not wired to the producer; left as it is). The stale comments, the
+`producer/wakeup.rb` shim, `unsettled_count` and the dangling fetcher comment are gone; the `_topics` parameter of
+`fetcher.rb` no longer existed. Also removed the `logger:` argument of `Accumulator`, whose only use was the rescue.
+
 #### I-L2. Error codes are hard-coded numbers even though a generated table exists
 
 The constants in `sender.rb:17-26`, `Group::Codes` (`coordinator.rb:15-29`), and literals at
@@ -349,6 +358,13 @@ The logic that admits, parks and replays requests around a re-authentication (`a
 `replay_parked`, `reauthenticate`; `connection.rb:381-420`, `541-615`) lives inside the multiplexer. Move it to
 a `ReauthGate` object that owns `@admitted`, `@parked`, `@drained` and `@slot_freed`. Separately, the success
 path builds diagnostic strings for every request (`connection.rb:168`, `261`); build them only when needed.
+
+**Done:** `Connection::ReauthGate` (`lib/async/kafka/connection/reauth_gate.rb`) owns `@active`, `@admitted`,
+`@parked`, `@drained` and `@slot_freed` and has `admit`, `drain`, `replay`, `release_all`; `Connection` keeps the SASL
+exchange and the timer (`reauthenticate`, `reauth_loop`). `connection.rb` went from 637 to about 570 lines. The
+diagnostics are lazy: `Deadline.within` takes a callable message (called with a `detail` only when the deadline is
+missed) and `perform` / `send_without_response` / `deadline_for` build no text on success (one lambda per request
+instead of up to four interpolated strings).
 
 ---
 
@@ -566,6 +582,9 @@ on_error: ->(error, message) {
 In the runner (`runner.rb:70-85`) the default is the job's `rescue_from`, while the core default is `:raise`.
 State that next to the runner docs.
 
+**Done:** the README (Processing, "Errors") has the dead-letter example and the runner section states the default.
+(The README did not have a dead-letter example before, only a passing mention.)
+
 ### Low
 
 #### A-L1. Seconds and milliseconds are mixed in the record API
@@ -585,6 +604,13 @@ Durations are seconds, but timestamps are milliseconds. `produce(timestamp:)` ac
 - `kafka_defaults` keys are not checked until the first `consume`; check them when they're set.
 - The `LoadError` message in `runner.rb` should name the required async-runner version (>= 0.2.0, GitHub only
   for now); 0.1.x from RubyGems fails later with a confusing `job_id` error.
+
+**Done:** `group_id:` alias; `kafka_defaults` names are checked when set (`Options.partition` against the
+Processor, Consumer and Cluster schemas, so the "did you mean" hint comes for free; values are still checked at
+`consume`); the `LoadError` names async-runner 0.2.0 and the GitHub source, and a loaded async-runner older than
+0.2.0 raises it too (checked with `Async::Runner::VERSION`); `Producer` and `Consumer` default `bootstrap_servers:`
+to `ENV["KAFKA_BOOTSTRAP_SERVERS"]` in `ClientLifecycle#setup_cluster!` (not in `Cluster`, which is the low-level
+object; documented in the README and `docs/OPTIONS.md`). `ASYNC_KAFKA_COMMIT` stays as documented.
 
 #### A-L3. Small naming points
 

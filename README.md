@@ -186,7 +186,9 @@ for TLS contexts while running (build a new `Security`/client), CRL/OCSP checks 
 ## Producer
 
 A fiber-based producer with batching, Java-compatible partitioning, `acks`, retries and idempotence. It must be
-created and used inside an Async reactor (`Sync { ... }`); outside one it raises `ReactorRequiredError`.
+created and used inside an Async reactor (`Sync { ... }`); outside one it raises `ReactorRequiredError`. Without
+`bootstrap_servers:` and `cluster:` the producer (like the consumer and the processor) reads the servers from the
+environment variable `KAFKA_BOOTSTRAP_SERVERS` (`host:port`, comma separated); `Cluster.new` does not.
 
 ```ruby
 require "async/kafka"
@@ -539,7 +541,17 @@ semaphore: run the block as a concurrent task and block the caller while your ow
 (`shutdown_timeout`, default 30 s, then cancels them), commits what finished below the failed message, leaves the
 group, closes, and `consume` raises the original error (extended with `kafka_topic`/`kafka_partition`/`kafka_offset`).
 `:skip` logs at error level and counts the message as finished. A callable `->(error, message) {}` handles the error
-when it returns and fails the processor when it raises. Cancellation (stopping the task, Interrupt, Terminate) is not
+when it returns and fails the processor when it raises. A dead-letter queue is such a callable (here `dlq` is a started
+`Async::Kafka::Producer`):
+
+```ruby
+on_error: ->(error, message) {
+  dlq.produce_sync("orders.dlq", message.raw_value, key: message.raw_key,
+    headers: {"error" => error.class.name, "source" => "#{message.topic}/#{message.partition}/#{message.offset}"})
+}
+```
+
+(If producing to the dead-letter topic raises, the processor fails, so the message is not lost.) Cancellation (stopping the task, Interrupt, Terminate) is not
 an error: it triggers the same graceful shutdown (drain, commit, LeaveGroup, close), then continues.
 
 **Rebalances.** On revoke the queued messages of the revoked partitions are dropped, their running handlers awaited
@@ -578,6 +590,11 @@ run do
   end
 end
 ```
+
+`consume` takes the group as `group:` (or `group_id:`, as in the core API). `kafka_defaults` checks its option names
+when it is called (a misspelling raises `ConfigError` with a "did you mean" hint). Unlike the core, where `on_error:`
+defaults to `:raise`, the runner's default is the job's `rescue_from` handlers (and an error none of them matches
+stops the instance like `:raise` does); `on_error:` in `consume` or `kafka_defaults` overrides it.
 
 Each instance builds its consumer inside `run`; `job_id` makes the client id `<group>-<job_id>` (and with `static:
 true` the static instance id, so a restart keeps its partitions). `-j/--jobs` bounds the concurrent handlers per

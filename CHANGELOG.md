@@ -6,6 +6,35 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+### Changed (producer callbacks, partitioner, runner; I-M5, I-L1, I-L5, A-M7, A-L2)
+
+- **The producer's delivery-callback queue is bounded.** A record's buffer room stays reserved until its delivery
+  callback has been taken off the queue, not only until the broker answered, so a slow callback now applies
+  backpressure to `produce` instead of letting the queue grow without limit. A callback that itself calls `produce`
+  should pass `max_block:` (otherwise it can wait for room that only the callback queue draining can free).
+  `buffered_records` and `buffered_bytes` include records whose callback has not been dequeued yet.
+- **`Partitioner::Default` is stateless (breaking for subclasses).** The `batch_sealed` method is gone (it had been
+  documented as removed, but the producer still called it on `Default` and its subclasses). The producer's
+  accumulator, which knows when it seals a batch, keeps the sticky partition per topic and passes it to `Default#call`
+  as the new `sticky:` and `after:` keywords; custom partitioners (any callable, `RoundRobin`, `Manual`) still get
+  exactly the documented keywords. The sticky state is dropped with the topic's last queue (`metadata_max_idle`), so it
+  is bounded like the queues; the rotation of an evicted topic starts over at its first available partition. A user
+  subclass of `Default` that overrides `call` must accept the two new keywords.
+- Removed internals: `Producer::Accumulator#unsettled_count`, the `on_batch_sealed:` and `logger:` arguments of
+  `Accumulator.new`, and the `async/kafka/producer/wakeup` require shim (`Async::Kafka::Wakeup` is unchanged).
+- `Connection` hands the SASL re-authentication gating (admit, park, replay) to a new `Connection::ReauthGate`;
+  behavior is unchanged. The diagnostic text of a missed deadline (`Deadline.within` now also takes a callable as its
+  message) is built only when the deadline is missed, not for every request.
+- **`bootstrap_servers:` defaults to `ENV["KAFKA_BOOTSTRAP_SERVERS"]`** in `Producer`, `Consumer` (and so `Processor`,
+  `Async::Kafka.consume`) when neither `bootstrap_servers:` nor `cluster:` is given; the runner already did this.
+  `Cluster.new` does not read the environment. The `ConfigError` for "nothing given" names the variable.
+- **Runner:** `consume` also takes `group_id:` as an alias of `group:` (two different values, or neither, raise `ArgumentError`);
+  `kafka_defaults` checks its names when it is called (unknown ones raise `ConfigError` with a "did you mean" hint)
+  instead of at the first `consume`; requiring `async/kafka/runner` raises a `LoadError` that names the needed
+  async-runner version (0.2.0 or newer, GitHub only for now) when async-runner is missing or older.
+- README: a dead-letter `on_error:` example, and a note that the runner's `on_error` default is the job's
+  `rescue_from` handlers while the core default is `:raise`.
+
 ### Performance (I-M7, I-M8)
 
 - Building and decoding record batches is faster: batches are encoded in one buffer, requests are written without

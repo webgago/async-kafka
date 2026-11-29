@@ -273,6 +273,50 @@ if RT_AVAILABLE
       end
     end
 
+    # (RT_OPTIONS[:consumer] carries group_id: "g" itself, so these scripts drop it to control group: / group_id:)
+    def alias_script(group_arguments)
+      <<~RUBY
+        run do
+          consume "t", #{group_arguments}, commit: :message, **RT_OPTIONS[:consumer].except(:group_id) do |message|
+            RT_HANDLER.call(message)
+          end
+        end
+      RUBY
+    end
+
+    it "accepts group_id: as an alias of group:, and refuses two different ones or none" do
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+        pt_fill(broker, {0 => 2})
+        configure(broker, ->(_m) {})
+        job = job_for(alias_script('group_id: "g"'))
+        task = execute(job)
+        expect(ct_until {committed(coordinator) == 2}).to be == true
+        expect(coordinator.group("g")).not.to be == nil
+        job.kafka_processor.stop
+        task.wait
+        both = execute(job_for(alias_script('group: "g", group_id: "other"'))).wait
+        expect(both).to be_a(ArgumentError)
+        expect(both.message).to be(:include?, "differ")
+        neither = execute(job_for(alias_script("**{}"))).wait
+        expect(neither).to be_a(ArgumentError)
+        expect(neither.message).to be(:include?, "group:")
+      end
+    end
+
+    it "checks the kafka_defaults names when they are set, with a did-you-mean hint" do
+      job = job_for(SCRIPT)
+      error = begin
+        job.kafka_defaults(comit: :message)
+      rescue Async::Kafka::ConfigError => e
+        e
+      end
+      expect(error).to be_a(Async::Kafka::ConfigError)
+      expect(error.message).to be(:include?, "commit:")
+      # nothing was stored, and the runner's own keys and every option of the consumer and cluster are accepted
+      expect {job.kafka_defaults(bootstrap_servers: "a:1", static: true, commit: :message, ordering: :key,
+        on_error: :skip, session_timeout: 10, security_protocol: :plaintext)}.not.to raise_exception
+    end
+
     it "takes bootstrap servers and other options from kafka_defaults" do
       gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
         pt_fill(broker, {0 => 2})
