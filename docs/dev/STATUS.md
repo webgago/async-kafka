@@ -1,0 +1,264 @@
+# Status
+
+The current state of `async-kafka`: what exists, what does not, where things live and how to run them. Facts only;
+open work is in [`BACKLOG.md`](BACKLOG.md), detailed findings in [`INVESTIGATIONS.md`](INVESTIGATIONS.md), design in
+[`PLAN.md`](PLAN.md). Code references are `file:line` relative to the repository root and were checked against the tree
+at version 0.2.0 (`07c3069`); lines move, the file and symbol names are the stable part.
+
+## 1. Release state
+
+- `Async::Kafka::VERSION` is `0.2.0` (`lib/async/kafka/version.rb:4`).
+- `CHANGELOG.md` heads the section "0.2.0 (not yet released)" and says that 0.0.1 and 0.1.0 were never published, so
+  0.2.0 is meant to be the first release. Its "Unreleased" section is empty. There is no git tag in the checkout this
+  file was written from, and nothing in the repository shows that a gem was pushed to RubyGems: treat 0.2.0 as
+  prepared, not published.
+- `async-kafka.gemspec`: Ruby `>= 3.3`, one runtime dependency (`async ~> 2.46`), development dependencies `rake` and
+  `sus`, `rubygems_mfa_required`. The gem ships `lib/**`, `README.md`, `CHANGELOG.md`, `LICENSE`, `NOTICE` and
+  `LICENSES/Apache-2.0.txt` (not `docs/`, `examples/` or `test/`).
+- `async-runner` is an optional integration (`lib/async/kafka/runner.rb`). Version 0.2.0 of it (with `job_id`) is not
+  on RubyGems: `gems.rb` takes it from `github: "webgago/async-runner"` or from a local path (see section 4).
+- Size: 122 files under `lib/` (generated message classes included), 102 under `test/`, 13 guides under `docs/`.
+
+## 2. What is built
+
+Derived from the code at `07c3069`. Paths are under `lib/async/kafka/` unless they start elsewhere.
+
+| Area | What exists | Where |
+|---|---|---|
+| Protocol | Codecs generated from the Kafka 4.0.0 message JSON for 18 APIs (Produce, Fetch, ListOffsets, Metadata, OffsetCommit, OffsetFetch, FindCoordinator, JoinGroup, Heartbeat, LeaveGroup, SyncGroup, SaslHandshake, ApiVersions, CreateTopics, DeleteTopics, InitProducerId, DescribeConfigs, SaslAuthenticate) and the two consumer-protocol blobs; header quirks and golden-byte tests; per-broker version choice `min(client preferred max, broker max)` | `protocol/`, `protocol/codegen/apis.rb:9-28`, `versions.rb:11-16` |
+| Record batches | RecordBatch v2 (build, decode, control batches), CRC-32C (pure Ruby slice-by-8, native `digest-crc` picked up when installed, `ASYNC_KAFKA_PURE_CRC32C` forces pure Ruby), gzip built in, plug-in registry for other codecs | `record_batch.rb`, `record_batch/crc32c.rb`, `record_batch/compression.rb:100-101` |
+| Connection | Pipelined requests (`max_in_flight`), one reader fiber and writes serialised by a mutex, per-request deadlines, ApiVersions with the v0 fallback, pool keyed by node and purpose (`normal`, `fetch`, `produce`, `group`), TLS, SASL PLAIN / SCRAM-SHA-256 / SCRAM-SHA-512 / OAUTHBEARER, in-place re-authentication (KIP-368) through `Connection::ReauthGate` | `connection.rb`, `connection/reauth_gate.rb`, `connection_pool.rb`, `security.rb`, `security/` |
+| Cluster | Metadata cache with per-topic freshness; `Cluster::MetadataTracker` (one coalescing refresher, epochs, backoff); the one-flight primitive `SingleFlight` | `cluster.rb`, `cluster/metadata_tracker.rb`, `single_flight.rb` |
+| Producer | Bounded accumulator with linger, Java-compatible Murmur2 partitioner plus sticky partitioning for keyless records, idempotence by default (producer id, per-partition sequences, reset on sequence errors), `acks` 0/1/all, retries bounded by `delivery_timeout`, one sender fiber per leader, client-side batch splitting when a compressed batch exceeds the limit, delivery handles, bounded callback queue, `produce_many`, serializers | `producer.rb`, `producer/` (`Config`, `RecordInput`, `Lifecycle`, `Dispatcher`, `Sender`, `Idempotence`, `Accumulator`, `Batch`, `TimerHeap`, `delivery.rb`), `partitioner.rb` |
+| Consumer | Manual assignment and classic (eager) consumer groups: Range and RoundRobin assignors, static membership, heartbeat fiber, auto and manual commits, `read_committed`, `offsets_for_times`, pause/resume, seek, per-partition state with tokens against late responses | `consumer.rb`, `consumer/` (`Fetcher`, `BrokerFetcher`, `Positions`, `PartitionBuffer`, `FetchParser`, `Offsets`, `Config`, `assignors.rb`), `consumer/group/` (`Coordinator`, `Committer`, `Heartbeat`, `Member`, `TopicWatch`, `CommitHandle`, `Settings`) |
+| Processing | `Async::Kafka.consume` / `Processor`: handler per message, `commit:` `:batch` (default) or `:message`, `ordering:` `:partition` (default), `:key` or `:none`, backpressure, `on_error:`, graceful stop, stats | `processor.rb:110`, `processing/` |
+| async-runner | `consume` helper in the runner DSL, `kafka_defaults`, `ASYNC_KAFKA_COMMIT` | `runner.rb:55` |
+| Admin | `create_topic`, `topics`, `delete_topic` (see B-36 to B-38 for what is missing) | `admin.rb:23` |
+| Shared infrastructure | `Runtime` (logger, clock, random), `ClientLifecycle` (setup, owner watch, close-once), `OwnerWatch`, `Options` and `Validate` (schemas, "did you mean"), `Retry` (`Backoff`, `until_deadline`), `Waiting`, `Wakeup`, `Deadline`, typed public API (`TopicPartition`, `ConsumerRecord`), one error hierarchy under `Async::Kafka::Error` with `transient?` | `runtime.rb`, `client_lifecycle.rb`, `owner_watch.rb`, `options.rb`, `validate.rb`, `retry.rb`, `error.rb`, `errors.rb` |
+
+## 3. What is not built
+
+Each line was re-checked with a search of `lib/` at `07c3069`; the ids point to `BACKLOG.md`.
+
+| Not built | Evidence | Backlog |
+|---|---|---|
+| Snappy, LZ4 and ZSTD codecs (only the registry; `none` and `gzip` are registered) | `record_batch/compression.rb:100-101` | B-07 |
+| KIP-848 (new group protocol): no `ConsumerGroupHeartbeat` message is generated, the only mention is an error-code text | `protocol/codegen/apis.rb:9-28`, `errors/codes.rb:130` | B-18 |
+| Sticky and cooperative-sticky assignors (only `Range` and `RoundRobin`; revokes are eager) | `consumer/assignors.rb:43,66` | B-19 |
+| Rack-aware assignment (`rack_id` is carried in the member record but unused) | `consumer/assignors.rb:22-24` | B-20 |
+| Pattern (regular expression) subscriptions: `subscribe` takes topic names validated by `Validate.topic!` | `consumer.rb:197-205` | B-21 |
+| Producer transactions: `transactional_id` is always `nil`, `InitProducerId` is used for idempotence only (consuming transactional data with `read_committed` works) | `producer/idempotence.rb:160`, `producer/sender.rb:193` | B-12 |
+| GSSAPI/Kerberos (refused with a message), SASLprep, OIDC token acquisition (the OAUTHBEARER token is a user callable) | `security/sasl.rb:13,109`, `security/sasl/scram.rb` (comment on SASLprep), `security/sasl.rb:49` | B-31, B-32, B-33 |
+| Admin beyond create/list/delete topic; no group operations (`DescribeGroups` and `DeleteGroups` are not in the generated API list) | `admin.rb:62,85,94`, `protocol/codegen/apis.rb:9-28` | B-36, B-37 |
+| Fetch sessions, KIP-320 truncation detection, follower fetching, fetch v13+, lag metrics, interrupting a long poll when the assignment changes | `consumer/broker_fetcher.rb:93,100,105-106`, `versions.rb:12` | B-01 to B-06 |
+| Broker-side `MESSAGE_TOO_LARGE` batch splitting (a rejected batch fails; only a client-side split of an oversized compressed batch exists) | `producer/accumulator.rb:525-533,542`, no handling of the code in `producer/sender.rb` | B-13 |
+| Kafka 3.x was never exercised (CI and the codegen use 4.0.0 only) | `docker-compose.yml:6`, `protocol/codegen/apis.rb:34` | B-43 |
+
+## 4. Repository and documentation layout
+
+```text
+lib/async/kafka/        the gem (protocol/messages/ and errors/codes.rb are generated)
+test/async/kafka/       unit tests (sus), incl. the in-process fake broker, fake SASL server and fake group coordinator
+test/integration/       tests against a real broker (inert unless KAFKA_BOOTSTRAP is set); security/ has the TLS/SASL broker scripts
+test/fixtures/          golden encodings and segments written by a real Kafka 4.0.0
+tasks/                  rake tasks: docs.rake, kafka_errors.rake, kafka_schemas.rake
+examples/               eight numbered scripts, consume.rb, consume_standalone.rb, support.rb, its own docker-compose.yml
+docs/                   user guides (below)
+docs/dev/               this knowledge base (README.md is the index)
+config/sus.rb           sets CONSOLE_LEVEL=fatal unless given
+docker-compose.yml      the integration-test broker (section 5)
+```
+
+- **Guides** in `docs/`: `getting-started.md`, `producer.md`, `consumer.md`, `consumer-groups.md`, `processing.md`,
+  `admin.md`, `runner.md`, `errors.md`, `SECURITY.md`, `PERFORMANCE.md`, `INTERNALS.md`, `TESTING.md`, `OPTIONS.md`.
+  `README.md` is a short entry point that links them.
+- **`docs/OPTIONS.md` is generated** from the option schemas in the code (`Options::Schema` in `options.rb`, rendered by
+  `options_reference.rb`): regenerate it with `bundle exec rake docs:options` (`tasks/docs.rake`). A test compares the
+  checked-in file with the generator output (`test/async/kafka/options.rb:84-94`), so adding or changing an option
+  without regenerating fails the unit tests. Edit the schema (the `doc:` and `java:` strings), never the file.
+- **Code generators.** `rake kafka:schemas:fetch kafka:schemas:generate` downloads the message definitions of
+  `KAFKA_TAG` (default 4.0.0) into `tmp/kafka-schemas/` and writes `lib/async/kafka/protocol/messages/`; the API list
+  is `protocol/codegen/apis.rb`. `rake kafka:errors:fetch kafka:errors:generate` does the same for
+  `lib/async/kafka/errors/codes.rb` from Kafka's `Errors.java`. Generated files say which Kafka file they come from.
+- **Licensing.** The code is MIT (`LICENSE`). The generated codecs and the error table derive from Apache Kafka
+  (Apache-2.0); every generated file states its source, `NOTICE` explains it and `LICENSES/Apache-2.0.txt` is shipped
+  in the gem.
+
+## 5. Running things
+
+Dependencies are declared in `gems.rb` (there is no `Gemfile`), the tests use `sus` (not rspec or minitest), the
+main Ruby is the one in `.ruby-version` (3.4.7) and CI runs 3.3 and 3.4. `ruby -w -Ilib -e 'require "async/kafka"'`
+prints nothing.
+
+### Unit tests
+
+```sh
+bundle exec sus          # or: bundle exec rake test; no network, no Docker
+```
+
+They use an in-process fake broker, a TLS listener with certificates made at test time and a SASL server with its own
+SCRAM implementation. `sus` loads `test/**/*.rb` by default, so `docs/dev/repro/` and `examples/` are never picked up.
+Timing-sensitive tests exist (fake broker with delays); running a suite next to other CPU-heavy work can slow them.
+
+### The runner group
+
+`gems.rb:10-16` defines an optional bundler group `runner` with `async-runner`: from a local path when
+`ASYNC_RUNNER_PATH` is set, otherwise from GitHub. Without the group, `bundle exec` still has to resolve the
+Gemfile: in an environment where the GitHub source is not checked out, point `ASYNC_RUNNER_PATH` at a local checkout
+(`ASYNC_RUNNER_PATH=/path/to/async-runner bundle exec sus`), or run `bundle config set --local with runner` / set
+`BUNDLE_WITH=runner` to install it. `test/async/kafka/runner_integration.rb:11-15` rescues the `LoadError` of
+`async/runner/job`, so the runner tests do not run when the library cannot be loaded (the total then drops: compare
+counts against a run with the group; the number of runner tests was reported as 17 in the 2026-11 handoff and not
+re-counted here). CI's integration job sets `BUNDLE_WITH=runner`.
+
+### Integration tests (real broker)
+
+```sh
+docker compose up -d                    # the root docker-compose.yml: apache/kafka:4.0.0, one KRaft node, localhost:9092
+bundle exec rake test:integration       # sets KAFKA_BOOTSTRAP=localhost:9092 if unset
+docker compose down -v
+```
+
+- The rake task runs `bundle exec sus test/integration` (`Rakefile:13-28`). The files are `broker.rb`, `consumer.rb`,
+  `consumer_groups.rb`, `processing.rb`, `producer.rb`, `admin.rb`, `security.rb` and the helper `support.rb`. They
+  create the 3-partition topic `async-kafka-it` (`KAFKA_TEST_TOPIC`) themselves and assume the broker advertises
+  `localhost:9092`.
+- Several tests run Kafka's own CLI tools with `docker exec` in the broker's container, so they need
+  `KAFKA_CONTAINER`. The rake tasks discover the local Compose container (`docker compose ps -q kafka`) only when
+  `KAFKA_BOOTSTRAP` is `localhost:9092` (`Rakefile:19-25,44-51`); for any other broker the variable must be given, so a
+  remote broker is never mixed up with the local container.
+- `rake test:integration:restart` (`Rakefile:39`) runs `broker`, `consumer`, `consumer_groups` and `producer` (one
+  file per process) with `KAFKA_RESTART_TEST=1`, which makes them restart the broker's container mid-test. It needs
+  `KAFKA_CONTAINER` and interrupts everyone using that broker. `processing.rb` and `admin.rb` are not in the restart set.
+- `rake test:integration:security` (`Rakefile:30-37`) runs `test/integration/security.rb` against the broker that
+  `test/integration/security/up.sh DIR` starts (container `asynckafka-m8`, listeners 9092 to 9097 published on loopback;
+  `down.sh` removes it) and needs `KAFKA_SECURITY_DIR=DIR`; `KAFKA_CONTAINER` defaults to `asynckafka-m8` there. It
+  clashes with the main broker on port 9092: stop one before starting the other. `docs/TESTING.md` has the details.
+- Some tests are slow on purpose: a handler longer than the session timeout waits 15 s, the processing tests take a few
+  minutes, the transaction and compaction tests wait up to 40 to 45 s unless the broker is started with faster
+  transaction and log-cleaner settings (`docs/TESTING.md`).
+
+### The two compose files
+
+| | root `docker-compose.yml` | `examples/docker-compose.yml` |
+|---|---|---|
+| For | the integration tests | the examples |
+| Project name | none (taken from the directory) | `name: async-kafka-examples` |
+| Port | `9092:9092` | `127.0.0.1:${KAFKA_PORT:-9092}` |
+| `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS` | `1000` (line 22) | not set (Kafka 4.0 default 6000) |
+| `KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS` | `0` | `0` |
+| `KAFKA_NUM_PARTITIONS` | not set | `3` |
+| Healthcheck | none | yes |
+| Container for `docker exec` | `docker compose ps -q kafka` | `async-kafka-examples-kafka-1` (rake does not auto-discover it) |
+
+Do not run the consumer-group and processing integration tests against a broker started from the examples file: the
+dead-member test in `test/integration/consumer_groups.rb` and the two crash tests in `test/integration/processing.rb`
+use session timeouts of 3 to 4 s, which that broker rejects with `INVALID_SESSION_TIMEOUT` (code 26). Details, the
+verification and the fix in [`INVESTIGATIONS.md`](INVESTIGATIONS.md#3-shared-local-broker-configuration).
+
+### CI
+
+`.github/workflows/test.yaml`: the `test` job runs `bundle exec sus` on Ruby 3.3 and 3.4 for every push to `main`,
+every pull request and manual dispatch. The `integration` job runs only on pushes to `main` and manual dispatch
+(Ruby 3.3 and 3.4, `BUNDLE_WITH=runner`, `LANG=C.UTF-8`): it starts the root compose broker, waits up to 90 s for it and
+runs `KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration`. The security and restart
+suites and the examples are not run by CI. The results of CI runs are not visible from the repository.
+
+### Environment variables
+
+| Variable | Meaning | Read in |
+|---|---|---|
+| `KAFKA_BOOTSTRAP` | broker address for the integration tests; without it they are inert | `test/integration/*.rb` (`support.rb:6-8`), `Rakefile` (default `localhost:9092`) |
+| `KAFKA_CONTAINER` | container of the broker, for the CLI-based checks and restarts | `Rakefile:19-25,33,44-51`, `test/integration/{consumer,consumer_groups,processing,producer,security}.rb` |
+| `KAFKA_RESTART_TEST` | `1` lets tests restart the broker's container | `Rakefile:52`, `test/integration/consumer.rb:505`, `consumer_groups.rb:408`, `producer.rb:282` |
+| `KAFKA_SECURITY_DIR` | directory with the certificates written by `security/up.sh` | `Rakefile:34-35`, `test/integration/security.rb:13-14` |
+| `KAFKA_SECURITY_HOST` | host name the security tests connect to (default `localhost`) | `test/integration/security.rb:16` |
+| `KAFKA_TEST_TOPIC` | name of the shared test topic (default `async-kafka-it`) | `test/integration/support.rb:9` |
+| `KAFKA_LOG_DIR` | where the broker keeps log segments in its container (default `/tmp/kafka-logs`) | `test/integration/producer.rb:20` |
+| `KAFKA_BOOTSTRAP_SERVERS` | default `bootstrap_servers:` of `Producer`, `Consumer`, `Processor`, `consume` and the runner helper (not read by `Admin` or `Cluster.new`) | `lib/async/kafka/client_lifecycle.rb:21,83`, `runner.rb:57,90`; examples (`examples/support.rb:12`) |
+| `ASYNC_KAFKA_COMMIT` | `batch` or `message`; honoured by the runner helper only when the script passes no `commit:` | `runner.rb:56,115-118` |
+| `ASYNC_KAFKA_PURE_CRC32C` | any value but empty or `0` keeps the pure-Ruby CRC-32C even if `digest-crc` is installed | `record_batch/crc32c.rb:41,70` |
+| `ASYNC_RUNNER_PATH` | local checkout of async-runner for the `runner` bundler group | `gems.rb:11-12` |
+| `BUNDLE_WITH` | `runner` enables that group (a bundler setting, used by CI) | `.github/workflows/test.yaml:32` |
+| `KAFKA_TAG` | Kafka version the code generators download (default `4.0.0`) | `tasks/kafka_schemas.rake:7`, `tasks/kafka_errors.rake:7`, `test/async/kafka/protocol/codegen.rb:290,312` |
+| `KAFKA_SCHEMA_CACHE`, `KAFKA_ERRORS_CACHE` | download directories of the generators (default `tmp/kafka-schemas`, `tmp/kafka-errors`) | `tasks/kafka_schemas.rake:8`, `tasks/kafka_errors.rake:8` |
+| `KAFKA_PORT` | host port of the examples broker | `examples/docker-compose.yml`, `examples/support.rb:12` |
+| `CONSOLE_LEVEL` | log level of the `console` gem; the tests default it to `fatal` | `config/sus.rb:3` |
+| `GROUP`, `MAX_MESSAGES`, `COUNT`, `SIZE`, `COMPRESSION` | knobs of individual example scripts | `examples/04`-`07` |
+| `IP_*`, `PT_*` | hand-offs from a test to the child process it starts (`processing.rb`, `runner_integration.rb`); not user-facing | `test/integration/processing.rb:256-261,446-449`, `test/async/kafka/runner_integration.rb:342-350` |
+
+`KAFKA_STORAGE_ERROR` is not an environment variable: it is the name of Kafka error code 56 (`errors/codes.rb:73`).
+
+## 6. Working conventions
+
+- Work in git worktrees under `.worktrees/<branch>` (the directory is in `.gitignore`); `main` is the default branch.
+  Pushing, force-pushing and deleting branches need the owner's go-ahead; secrets and `.env` files are never committed.
+- History is kept with merge commits (not squash): `git log --merges` shows one merge per pull request. All pushes in
+  the project's history were plain fast-forwards.
+- **Stacked pull requests** (a PR whose base is another PR's branch). From the 2026-11 handoff, GitHub behaviour that
+  was not re-checked for this file: GitHub treats them as a stack and refuses `gh pr merge` and the plain REST merge
+  ("part of a stack"). The asynchronous endpoint worked, pinned to the head that was reviewed:
+  `gh api -X PUT repos/OWNER/REPO/pulls/N/merge-async -f merge_method=merge -f sha=FULL_SHA`, then poll
+  `GET .../merge-async/UUID`. It needs the real 40-character SHA. A PR based on `main` is not stacked and
+  `gh pr merge N --merge --match-head-commit FULL_SHA` works.
+- **When a base branch merges**, GitHub rewrote the next branch up (committer "GitHub", same tree, new commit ids) and
+  retargeted its PR to `main`, which left the PR above it conflicting several times. The repair that was used, without
+  a force-push: confirm both trees are identical (`git rev-parse A^{tree} B^{tree}`), merge the rewritten branch into
+  the one above with `git merge -s ours`, check that the tree is unchanged, run the suite, push as a fast-forward. Never
+  use `-X ours` as a blanket strategy for conflicts. Avoid "Update branch" with the rebase option on stacked PRs.
+- Before pushing a fix to a lower branch of a stack, dry-run its effect on the next one:
+  `git merge-tree --write-tree --name-only A B`.
+- Shell traps seen: macOS `bash` 3.2 has no associative arrays; in `zsh`, `$b:lib` is a modifier and unquoted variables
+  are not word-split (use `${b}` and quotes); do not rely on `cd` in scripts, use `git -C PATH` (a failed `cd` once ran
+  a merge in the wrong checkout).
+- On a shared development machine give Compose an explicit project name (`COMPOSE_PROJECT_NAME`), pass
+  `KAFKA_CONTAINER`, and select anything you remove by exact name, never by age or look.
+- Review history: until PR #17 every PR was reviewed by bots over many rounds and each real defect got a regression
+  test that fails without its fix. Bot comments are leads to verify with a failing reproduction, not findings.
+  PRs #20 to #34 are the seven stages of the 0.0.1 code review (see `RECOMMENDATIONS.md`), the idempotent first-batch
+  sequence fix (#28), the SASL re-authentication guard (#31), the docs split and rewrite (#32, #33) and the
+  changelog and version bump (#34).
+
+### Pull request history
+
+Merge commits, one per pull request (`git log --merges`). Numbers are GitHub pull request numbers; #11 was never used.
+
+| PR | Content |
+|---|---|
+| #1 to #9 | The first stack: skeleton and plan; wire primitives and the code generator; RecordBatch v2, CRC-32C and compression; connection, version negotiation, cluster metadata, retries and error codes; producer; low-level consumer; consumer groups; processing and the async-runner integration; TLS, SASL and re-authentication |
+| #10, #12 | CI `actions/checkout` v6; the first handoff document |
+| #13 | Each Producer and consumer fetcher owns its Produce/Fetch connections on a shared Cluster |
+| #14 | Secrets kept out of YAML, `as_json` and Marshal dumps |
+| #15 | The public `batch_sealed` partitioner hook removed (the removal was completed in #20 to #34, see `CHANGELOG.md`) |
+| #16, #17 | Release readiness (Apache-2.0 text in the gem, CHANGELOG); the runnable examples |
+| #20 to #26 | Review stages: errors and primitives, first-run experience, metadata tracker, public types, producer split, `Member` state machine, client lifecycle and option schemas |
+| #27 to #30 | Hot-path performance, the idempotent first-batch sequence fix (#28), encode/decode performance, cleanup |
+| #31 | SASL re-authentication: park requests once the deadline has passed (INVESTIGATIONS section 5) |
+| #32, #33 | Documentation split into `docs/*.md`, README shortened, guides rewritten |
+| #34 | CHANGELOG for 0.2.0 and the version bump; later commits added the CI integration job |
+
+PRs #18 and #19 have no merge commit in the history this table was built from (not looked up).
+
+## 7. Known behaviour limits
+
+Carried over from the 2026-11 handoff (section 5.4) and re-checked where the code allows. They are accepted
+behaviour, not open tasks; the entries that could become work are also in `BACKLOG.md` (B-30).
+
+- A batch that holds a single record larger than `max_batch_bytes` is sent as a singleton batch; only a batch with more
+  than one record is split (`producer/accumulator.rb:532`). Matches the Java client. Re-verified.
+- With idempotence, a partition keeps at most `max_in_flight` (at most 5) batches in flight
+  (`producer/config.rb:118`, `producer/accumulator.rb:216`). The earlier handoff added that more than five distinct
+  batches can be in flight after an unacknowledged one ("no sliding window"); not re-verified.
+- Gzip data followed by trailing bytes is tolerated (a nit left as is). Not re-verified.
+- Replaying parked requests after a SASL re-authentication: the handoff listed "replaying longer than the whole session
+  lifetime" as a residual limit. `docs/SECURITY.md:114-120` now says a long backlog is released in chunks so a replay
+  never runs past the session lifetime (`connection.rb:538` breaks the replay when `reauth_due?`); whether anything
+  residual is left was not re-examined.
+- A commit that is already on the wire is not recalled when a newer one is issued (the pool's waits are FIFO, so an
+  overtaking commit could not be reproduced). A lookup (for example `end_offsets`) that keeps failing after the consumer
+  closed still redials until its own `api_timeout`. Both not re-verified.
+- Processing is at-least-once: records uncommitted at SIGTERM are redelivered; the processing integration test's
+  union assertion relies on that. A client-side ASCII-only check for SCRAM user names was declined (other brokers may
+  accept non-ASCII names).
+- `acks: 0` confirms only that bytes were written to the socket: see `INVESTIGATIONS.md` section 2 (B-11).
+- A `cluster:` passed to a client together with cluster options ignores those options (`client_lifecycle.rb:75,94`; B-23).
