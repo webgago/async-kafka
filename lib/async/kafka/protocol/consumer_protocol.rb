@@ -37,9 +37,9 @@ module Async
             generation_id: message.generation_id, rack_id: message.rack_id)
         end
 
-        # `partitions` is [[topic, partition], ...]
+        # `partitions` is [[topic, partition], ...] (or anything whose elements answer to_ary, such as TopicPartition)
         def encode_assignment(partitions, user_data: nil, version: 0)
-          entries = partitions.group_by(&:first).map do |topic, tps|
+          entries = partitions.map(&:to_ary).group_by(&:first).map do |topic, tps|
             ASSIGNMENT::TopicPartition.new(topic: topic, partitions: tps.map(&:last))
           end
           body = ASSIGNMENT.new(assigned_partitions: entries, user_data: user_data)

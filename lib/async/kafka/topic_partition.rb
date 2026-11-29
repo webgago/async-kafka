@@ -60,6 +60,7 @@ module Async
       alias_method :deconstruct, :to_ary
 
       def to_s = "#{topic}-#{partition}"
+      def inspect = "#<Async::Kafka::TopicPartition #{self}>"
 
       def <=>(other)
         return nil unless other.is_a?(TopicPartition)

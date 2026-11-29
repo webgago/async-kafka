@@ -10,14 +10,14 @@ module Async
       #
       # A custom assignor is any object with
       #   #name                          -> the protocol name members advertise ("range", "my-assignor", ...)
-      #   #assign(members, partitions)   -> {member_id => [[topic, partition], ...]}
-      # where `members` is an Array of Assignors::Member (every member of the group, with its subscription) and
-      # `partitions` is {topic => partition count} for the subscribed topics that exist. The result must have an
+      #   #assign(members, partitions)   -> {member_id => [TopicPartition, ...]}
+      # (["topic", 0] pairs are accepted too) where `members` is an Array of Assignors::Member (every member of the
+      # group, with its subscription) and `partitions` is {topic => partition count} for the subscribed topics that exist. The result must have an
       # entry for every member; a partition may go to at most one member. The leader calls it only for the protocol
       # the broker chose, and only the leader needs it to behave: followers just receive what it decided.
       module Assignors
-        # `user_data` is the subscription's opaque bytes (for custom assignors); `owned_partitions` and
-        # `generation_id` are only known for members that speak consumer protocol v1+ (Java).
+        # `user_data` is the subscription's opaque bytes (for custom assignors); `owned_partitions` (an Array of
+        # TopicPartition) and `generation_id` are only known for members that speak consumer protocol v1+ (Java).
         Member = Data.define(:member_id, :group_instance_id, :topics, :user_data, :owned_partitions, :generation_id,
           :rack_id) do
           def initialize(member_id:, topics:, group_instance_id: nil, user_data: nil, owned_partitions: [],
@@ -54,7 +54,7 @@ module Async
               subscribers.each_with_index do |member, i|
                 start = per * i + [i, extra].min
                 length = per + (i < extra ? 1 : 0)
-                length.times {|k| result[member.member_id] << [topic, start + k]}
+                length.times {|k| result[member.member_id] << TopicPartition.new(topic, start + k)}
               end
             end
             result
@@ -76,7 +76,7 @@ module Async
               count = partitions[topic] or next
               count.times do |partition|
                 cursor += 1 until ring[cursor % ring.size].topics.include?(topic)
-                result[ring[cursor % ring.size].member_id] << [topic, partition]
+                result[ring[cursor % ring.size].member_id] << TopicPartition.new(topic, partition)
                 cursor += 1
               end
             end

@@ -567,7 +567,7 @@ module Async
             @snapshot_topics = topics
             @snapshot = counts
             members.map do |m|
-              tps = result.fetch(m.member_id) {[]}
+              tps = result.fetch(m.member_id) {[]}.map {|tp| TopicPartition.wrap(tp)}
               SYNC::SyncGroupRequestAssignment.new(member_id: m.member_id,
                 assignment: Protocol::ConsumerProtocol.encode_assignment(tps))
             end
@@ -576,7 +576,7 @@ module Async
           def member_from(entry)
             sub = Protocol::ConsumerProtocol.decode_subscription(entry.metadata)
             Assignors::Member.new(member_id: entry.member_id, group_instance_id: entry.group_instance_id,
-              topics: sub.topics, user_data: sub.user_data, owned_partitions: sub.owned_partitions,
+              topics: sub.topics, user_data: sub.user_data, owned_partitions: sub.owned_partitions.map {|tp| TopicPartition.wrap(tp)},
               generation_id: sub.generation_id, rack_id: sub.rack_id)
           rescue Protocol::Error => e
             raise Error, "group #{@group.group_id.inspect}: the subscription of member #{entry.member_id.inspect} " \
@@ -611,7 +611,7 @@ module Async
 
           def finish_join(sync)
             assignment = Protocol::ConsumerProtocol.decode_assignment(sync.assignment)
-            partitions = assignment.partitions.uniq
+            partitions = assignment.partitions.map {|tp| TopicPartition.wrap(tp)}.uniq
             start_heartbeat
             begin
               committed = @committer.fetch(partitions)

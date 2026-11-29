@@ -3,6 +3,7 @@
 require "async"
 
 require_relative "errors"
+require_relative "topic_partition"
 require_relative "owner_watch"
 require_relative "cluster"
 require_relative "record_batch"
@@ -18,7 +19,7 @@ module Async
     #
     #   Sync do
     #     consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", auto_offset_reset: :earliest)
-    #     consumer.assign([["orders", 0], ["orders", 1]])
+    #     consumer.assign([TopicPartition["orders", 0], TopicPartition["orders", 1]])
     #     loop do
     #       consumer.poll(timeout: 1.0).each {|record| puts "#{record.partition}/#{record.offset}: #{record.value}"}
     #     end
@@ -66,7 +67,6 @@ module Async
       OFFSET_RESETS = %i[earliest latest none].freeze
       MIB = 1024 * 1024
       MAX_OFFSET = 2**63 - 1 # offsets travel as signed int64
-      TOPIC_NAME = /\A[a-zA-Z0-9._-]{1,249}\z/
 
       OffsetAndTimestamp = Offsets::OffsetAndTimestamp
       DEFAULT_ASSIGNORS = %i[range roundrobin].freeze
@@ -210,8 +210,9 @@ module Async
       # True from the moment `close` starts.
       def closed? = @closed || @closing
 
-      # Replaces the assignment with `partitions` ([["topic", 0], ...]). Partitions that stay keep their position
-      # and buffered records; new ones start at their entry in `offsets:` ({["topic", 0] => 42}) or where
+      # Replaces the assignment with `partitions` (an Array of TopicPartition, or of ["topic", 0] pairs). Partitions
+      # that stay keep their position and buffered records; new ones start at their entry in `offsets:`
+      # ({TopicPartition["topic", 0] => 42}) or where
       # auto_offset_reset says (resolved lazily); removed ones are dropped. Callable at any time, from any fiber.
       # Not allowed on a consumer that subscribed (StateError): the group decides the assignment then.
       def assign(partitions, offsets: nil)
@@ -222,8 +223,8 @@ module Async
         end
         tps = normalize_all(partitions)
         offsets = (offsets || {}).to_h do |tp, offset|
-          tp = normalize_tp(tp)
-          raise ArgumentError, "offset for #{tp.join("-")} is not in the assignment" unless tps.include?(tp)
+          tp = TopicPartition.wrap(tp)
+          raise ArgumentError, "offset for #{tp} is not in the assignment" unless tps.include?(tp)
           [tp, validate_offset(offset)]
         end
         @mode = :manual
@@ -234,6 +235,7 @@ module Async
 
       # Joins the consumer group (`group_id:` is required) for `topics`, an Array of names; the broker-chosen
       # leader assigns the partitions. Can be called again to change the topics (a rebalance follows).
+      # The callbacks receive an Array of TopicPartition.
       # Callbacks run in the group's member fiber, one at a time, each bounded by rebalance_timeout; an exception
       # is logged and does not stop the member:
       #   on_revoked(partitions)   before the partitions are given up for a rebalance (and on close); the delivered
@@ -249,12 +251,7 @@ module Async
         end
         topics = Array(topics)
         raise ArgumentError, "subscribe needs at least one topic" if topics.empty?
-        topics = topics.map do |topic|
-          unless topic.is_a?(String) && TOPIC_NAME.match?(topic)
-            raise ArgumentError, "invalid topic name #{topic.inspect}"
-          end
-          topic.dup.freeze
-        end.uniq.freeze
+        topics = topics.map {|topic| TopicPartition.check_topic!(topic).dup.freeze}.uniq.freeze
         callbacks = {on_assigned: on_assigned, on_revoked: on_revoked, on_lost: on_lost}.compact
         callbacks.each do |name, callback|
           raise ArgumentError, "#{name} must respond to #call" unless callback.respond_to?(:call)
@@ -277,7 +274,7 @@ module Async
         self
       end
 
-      # Stores offsets for the group: {[topic, partition] => next offset to read}. Without `offsets` it stores the
+      # Stores offsets for the group: {TopicPartition => next offset to read} (keys may also be ["topic", 0] pairs). Without `offsets` it stores the
       # positions the application has been handed (what auto-commit stores). Offsets equal to what this consumer
       # already committed are skipped. With `sync: true` (default) it waits for the broker and returns the stored
       # offsets; retriable coordinator errors are retried for up to api_timeout seconds; CommitFailedError says the
@@ -302,7 +299,8 @@ module Async
         handle
       end
 
-      # {[topic, partition] => committed offset, or nil when the group has none}, read from the coordinator.
+      # {TopicPartition => committed offset, or nil when the group has none}, read from the coordinator.
+      # `partitions` is an Array of TopicPartition (or ["topic", 0] pairs). Look the result up with a TopicPartition.
       def committed(partitions)
         check_open!
         require_group!("committed")
@@ -344,40 +342,43 @@ module Async
 
       def group_leader? = @member ? @member.leader? : false
 
-      # The assigned [topic, partition] pairs, in assignment order.
+      # The assigned TopicPartitions, in assignment order.
       def assignment = @fetcher.positions.assignment
 
-      # Makes `offset` the next offset `poll` returns for the partition; buffered and in-flight data is discarded.
-      def seek(topic, partition, offset)
+      # Makes `offset` the next offset `poll` returns for the partition `tp` (a TopicPartition or a ["topic", 0]
+      # pair); buffered and in-flight data is discarded.
+      def seek(tp, offset)
         check_open!
-        @fetcher.seek(normalize_tp([topic, partition]), validate_offset(offset))
+        @fetcher.seek(TopicPartition.wrap(tp), validate_offset(offset))
         self
       end
 
       # Lazily (resolved by the next fetch or `position`) moves partitions to the first / next-to-be-written offset.
+      # Without arguments: every assigned partition (like Java).
       def seek_to_beginning(*partitions) = reset(partitions, :earliest)
       def seek_to_end(*partitions) = reset(partitions, :latest)
 
       # The offset of the next record `poll` will return. Looks it up (blocking only the calling fiber) when the
       # partition has no position yet. Raises NoOffsetError for that case with auto_offset_reset: :none.
-      def position(topic, partition)
+      def position(tp)
         check_open!
-        @fetcher.position(normalize_tp([topic, partition]))
+        @fetcher.position(TopicPartition.wrap(tp))
       end
 
-      # {[topic, partition] => position} for the partitions whose position is known (no I/O).
+      # {TopicPartition => position} for the partitions whose position is known (no I/O).
       def positions = @fetcher.snapshot
 
       # Stops fetching the partitions and drops what is buffered for them; `resume` refetches from the position.
+      # `pause(tp1, tp2)`: each argument a TopicPartition or a ["topic", 0] pair.
       def pause(*partitions)
         check_open!
-        @fetcher.pause(normalize_args(partitions))
+        @fetcher.pause(wrap_all(partitions))
         self
       end
 
       def resume(*partitions)
         check_open!
-        @fetcher.resume(normalize_args(partitions))
+        @fetcher.resume(wrap_all(partitions))
         self
       end
 
@@ -427,20 +428,20 @@ module Async
         end
       end
 
-      # {[topic, partition] => offset} of the first available offset / the offset after the last record (the
+      # {TopicPartition => offset} of the first available offset / the offset after the last record (the
       # last stable offset under :read_committed). Leader-routed, retried like fetches; raises when a partition
       # stays unavailable for `api_timeout` seconds.
       def beginning_offsets(partitions) = lookup_offsets(partitions, Offsets::EARLIEST).transform_values(&:offset)
       def end_offsets(partitions) = lookup_offsets(partitions, Offsets::LATEST).transform_values(&:offset)
 
-      # {tp => timestamp (ms)} -> {tp => OffsetAndTimestamp(offset:, timestamp:, leader_epoch:)}: the earliest
+      # {TopicPartition => timestamp (ms)} -> {TopicPartition => OffsetAndTimestamp(offset:, timestamp:, leader_epoch:)}: the earliest
       # offset whose timestamp is at or after the given one, nil when there is none.
       def offsets_for_times(timestamps)
         check_open!
         wanted = timestamps.to_h do |tp, ts|
           raise ArgumentError, "timestamp for #{tp.inspect} must be a non-negative Integer (ms)" unless
             ts.is_a?(Integer) && ts >= 0
-          [normalize_tp(tp), ts]
+          [TopicPartition.wrap(tp), ts]
         end
         found = @fetcher.offsets.lookup(wanted)
         found.transform_values do |result|
@@ -530,9 +531,9 @@ module Async
       end
 
       def normalize_offsets(offsets)
-        raise ArgumentError, "offsets must be a Hash of [topic, partition] => offset" unless offsets.is_a?(Hash)
+        raise ArgumentError, "offsets must be a Hash of TopicPartition => offset" unless offsets.is_a?(Hash)
         offsets.to_h do |tp, offset|
-          [normalize_tp(tp), validate_offset(offset)]
+          [TopicPartition.wrap(tp), validate_offset(offset)]
         end
       end
 
@@ -585,7 +586,8 @@ module Async
 
       def reset(partitions, strategy)
         check_open!
-        @fetcher.reset(normalize_args(partitions), strategy)
+        tps = partitions.empty? ? @fetcher.positions.assignment : wrap_all(partitions)
+        @fetcher.reset(tps, strategy)
         self
       end
 
@@ -613,25 +615,17 @@ module Async
         offset
       end
 
-      # `pause(["t", 0], ["t", 1])` and `pause([["t", 0], ["t", 1]])` are both fine.
-      def normalize_args(args)
-        args = args.first if args.size == 1 && args.first.is_a?(Array) && args.first.first.is_a?(Array)
-        normalize_all(args)
+      # The partitions of a call like `pause(tp, tp)`: each a TopicPartition or a ["topic", 0] pair.
+      def wrap_all(partitions)
+        partitions.map {|tp| TopicPartition.wrap(tp)}.uniq
       end
 
+      # `partitions` as one Array argument (`assign`, `committed`, `beginning_offsets`, ...).
       def normalize_all(partitions)
         unless partitions.is_a?(Array)
-          raise ArgumentError, "partitions must be an Array of [topic, partition] pairs (got #{partitions.class})"
+          raise ArgumentError, "partitions must be an Array of TopicPartition (got #{partitions.class})"
         end
-        partitions.map {|tp| normalize_tp(tp)}.uniq
-      end
-
-      def normalize_tp(tp)
-        topic, partition = tp if tp.is_a?(Array) && tp.size == 2
-        unless topic.is_a?(String) && TOPIC_NAME.match?(topic) && partition.is_a?(Integer) && partition >= 0
-          raise ArgumentError, "invalid topic-partition #{tp.inspect} (expected [\"topic\", partition])"
-        end
-        [topic.dup.freeze, partition].freeze
+        wrap_all(partitions)
       end
     end
   end

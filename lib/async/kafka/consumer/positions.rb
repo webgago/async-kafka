@@ -25,7 +25,7 @@ module Async
         def initialize(topic, partition, fetch_size:, on_change: nil)
           @topic = topic
           @partition = partition
-          @tp = [topic, partition].freeze
+          @tp = TopicPartition.new(topic, partition)
           @buffer = PartitionBuffer.new(on_change: on_change)
           @base_fetch_size = fetch_size
           @fetch_size = fetch_size
@@ -128,7 +128,7 @@ module Async
           added = []
           wanted.each do |tp|
             next if @states.key?(tp)
-            state = @states[tp] = PartitionState.new(tp[0], tp[1], fetch_size: @fetch_size, on_change: method(:adjust))
+            state = @states[tp] = PartitionState.new(tp.topic, tp.partition, fetch_size: @fetch_size, on_change: method(:adjust))
             added << state
             start_unpositioned(state)
           end

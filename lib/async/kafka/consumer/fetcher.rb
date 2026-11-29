@@ -263,12 +263,13 @@ module Async
             error = Errors.exception_for(response.error_code, "Fetch from node #{node_id}")
             return fetch_failed(entries, error, sent_at)
           end
-          index = {}
+          index = {} # {topic => {partition => data}}: no TopicPartition built per partition of a hot response
           response.responses.each do |topic|
-            topic.partitions.each {|data| index[[topic.topic, data.partition_index]] = data}
+            by_partition = (index[topic.topic] ||= {})
+            topic.partitions.each {|data| by_partition[data.partition_index] = data}
           end
           entries.each do |entry|
-            data = index[entry.state.tp] or next
+            data = index.dig(entry.state.topic, entry.state.partition) or next
             partition_completed(node_id, entry, data, sent_at)
           end
         end
@@ -294,7 +295,7 @@ module Async
         end
 
         def state_for(tp)
-          @positions[tp] or raise NotAssignedError.new(*tp)
+          @positions[tp] or raise NotAssignedError.new(tp.topic, tp.partition)
         end
 
         # Something changed that the fibers must look at.

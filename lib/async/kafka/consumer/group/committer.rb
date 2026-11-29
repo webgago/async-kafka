@@ -169,7 +169,7 @@ module Async
             fatal = nil
             response.topics.each do |topic|
               topic.partitions.each do |part|
-                tp = [topic.name, part.partition_index]
+                tp = TopicPartition.new(topic.name, part.partition_index)
                 next unless pending.key?(tp)
                 code = part.error_code
                 if code.zero?
@@ -181,9 +181,9 @@ module Async
                   fatal ||= membership_failure(code, identity)
                 elsif RETRIABLE_COMMIT.include?(code)
                   @coordinator.error_seen(code)
-                  retriable ||= Errors.exception_for(code, "OffsetCommit of group #{group_id.inspect} for #{tp.join("-")}")
+                  retriable ||= Errors.exception_for(code, "OffsetCommit of group #{group_id.inspect} for #{tp}")
                 else
-                  fatal ||= Errors.exception_for(code, "OffsetCommit of group #{group_id.inspect} for #{tp.join("-")}")
+                  fatal ||= Errors.exception_for(code, "OffsetCommit of group #{group_id.inspect} for #{tp}")
                 end
               end
             end
@@ -241,12 +241,12 @@ module Async
               group = response.groups.find {|g| g.group_id == group_id}
               code = group ? group.error_code : Codes::COORDINATOR_NOT_AVAILABLE
               group&.topics&.each do |t|
-                t.partitions.each {|p| results[[t.name, p.partition_index]] = [p.committed_offset, p.error_code]}
+                t.partitions.each {|p| results[TopicPartition.new(t.name, p.partition_index)] = [p.committed_offset, p.error_code]}
               end
             else
               code = version >= 2 ? response.error_code : 0
               response.topics.each do |t|
-                t.partitions.each {|p| results[[t.name, p.partition_index]] = [p.committed_offset, p.error_code]}
+                t.partitions.each {|p| results[TopicPartition.new(t.name, p.partition_index)] = [p.committed_offset, p.error_code]}
               end
             end
             check_fetch_code(code, nil)
@@ -260,20 +260,20 @@ module Async
           def check_fetch_code(code, tp)
             return if code.nil? || code.zero?
             @coordinator.error_seen(code)
-            what = "OffsetFetch of group #{group_id.inspect}#{tp && " for #{tp.join("-")}"}"
+            what = "OffsetFetch of group #{group_id.inspect}#{tp && " for #{tp}"}"
             raise Errors.exception_for(code, what)
           end
 
           def fetch_request(tps, version)
             if version >= 8
-              topics = tps.group_by(&:first).map do |name, list|
-                FETCH::OffsetFetchRequestTopics.new(name: name, partition_indexes: list.map(&:last))
+              topics = tps.group_by(&:topic).map do |name, list|
+                FETCH::OffsetFetchRequestTopics.new(name: name, partition_indexes: list.map(&:partition))
               end
               group = FETCH::OffsetFetchRequestGroup.new(group_id: group_id, topics: topics)
               FETCH.new(groups: [group], require_stable: true)
             else
-              topics = tps.group_by(&:first).map do |name, list|
-                FETCH::OffsetFetchRequestTopic.new(name: name, partition_indexes: list.map(&:last))
+              topics = tps.group_by(&:topic).map do |name, list|
+                FETCH::OffsetFetchRequestTopic.new(name: name, partition_indexes: list.map(&:partition))
               end
               FETCH.new(group_id: group_id, topics: topics, require_stable: version >= 7)
             end

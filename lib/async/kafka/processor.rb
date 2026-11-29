@@ -24,7 +24,8 @@ module Async
       def kafka_offset = kafka_record&.offset
     end
 
-    # What Processor#stats returns. Offsets are "next offset to read" (what a commit stores).
+    # What Processor#stats returns. Offsets are "next offset to read" (what a commit stores). `committed_offsets` and
+    # `watermarks` are keyed by TopicPartition; `paused` and `assigned` are Arrays of TopicPartition.
     ProcessorStats = Data.define(:delivered, :processed, :failed, :skipped, :in_flight, :queued, :commits,
       :stale_commits, :committed_offsets, :watermarks, :paused, :assigned)
 
@@ -247,6 +248,7 @@ module Async
 
       def init_state
         @partitions = {}
+        @topic_partitions = {} # {topic => {partition => TopicPartition}}, see topic_partition_of
         @ready = []
         @running = {}
         @cancelled = {}.compare_by_identity # handler tasks stopped by us: whatever they report afterwards is void
@@ -426,11 +428,18 @@ module Async
         raise unless @stopping
       end
 
+      # The record's TopicPartition, one shared instance per partition (no allocation or validation per record).
+      def topic_partition_of(record)
+        by_partition = (@topic_partitions[record.topic] ||= {})
+        by_partition[record.partition] ||= TopicPartition.new(record.topic, record.partition)
+      end
+
       # No yielding in here: revocation (another fiber) never sees a half-routed batch.
       def route(records)
         touched = {}
         records.each do |record|
-          part = (@partitions[[record.topic, record.partition]] ||= PartitionState.new([record.topic, record.partition].freeze))
+          tp = topic_partition_of(record)
+          part = (@partitions[tp] ||= PartitionState.new(tp))
           next if part.closed
           part.tracker.delivered(record.offset)
           lane = lane_for(part, record)
