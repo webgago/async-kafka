@@ -407,4 +407,42 @@ it "does not expose an echoed unpadded Base64url form of the password" do
       expect(error.message).to be(:include?, "invalid_token")
     end
   end
+
+  describe "password and user name encodings" do
+    def plain_connect(password:, username: "alice", broker_user: "alice", stored: "p\u00E9")
+      FakeBroker.run(topics: {"a" => 1}, sasl: FakeSasl.new(users: {broker_user => stored})) do |broker|
+        security = AKS::Security.new(protocol: :sasl_plaintext,
+          sasl: {mechanism: :plain, username: username, password: password})
+        sec_outcome {sec_connection(broker, security: security).connect}
+      end
+    end
+
+    it "authenticates a PLAIN password held in ISO-8859-1 as its UTF-8 bytes" do
+      expect(plain_connect(password: "p\xE9".dup.force_encoding(Encoding::ISO_8859_1))).not.to be_a(Exception)
+    end
+
+    it "treats a binary (ASCII-8BIT) password as UTF-8 bytes" do
+      expect(plain_connect(password: "p\u00E9".b)).not.to be_a(Exception)
+    end
+
+    it "authenticates an ISO-8859-1 user name as UTF-8" do
+      user = "j\xF6rg".dup.force_encoding(Encoding::ISO_8859_1)
+      expect(plain_connect(username: user, broker_user: "j\u00F6rg", stored: "pw", password: "pw")).not.to be_a(Exception)
+    end
+
+    it "rejects a password that is not valid text in its encoding as an AuthenticationError" do
+      error = plain_connect(password: "p\xE9")
+      expect(error).to be_a(AKS::AuthenticationError)
+    end
+
+    it "derives the same SCRAM proof from an ISO-8859-1 password as from the UTF-8 one" do
+      proof = lambda do |password|
+        config = AKS::Security::Sasl::Config.new(mechanism: :scram_sha_256, username: "user", password: password)
+        client = AKS::Security::Sasl::Scram.new(config, digest: :scram_sha_256, nonce: -> {"abc"})
+        client.initial_response
+        client.receive("r=abcdef,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+      end
+      expect(proof.call("p\xE9".dup.force_encoding(Encoding::ISO_8859_1))).to be == proof.call("p\u00E9")
+    end
+  end
 end

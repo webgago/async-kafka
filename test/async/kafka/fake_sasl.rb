@@ -220,6 +220,7 @@ class FakeSasl
 
     def step(bytes)
       _authzid, @user, password = bytes.split("\0", 3)
+      @user = @user&.dup&.force_encoding(Encoding::UTF_8) # (the wire bytes are UTF-8)
       expected = @users[@user]
       return [:error, "bad credentials"] unless expected && password && expected.bytesize == password.bytesize &&
         OpenSSL.fixed_length_secure_compare(expected, password)

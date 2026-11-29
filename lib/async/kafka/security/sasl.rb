@@ -21,6 +21,17 @@ module Async
         DEFAULT_SCRAM_MAX_ITERATIONS = 1_000_000
         MAX_SCRAM_ITERATIONS = 2**31 - 1 # what OpenSSL's PBKDF2 accepts
 
+        # The text as a UTF-8 String (what PLAIN and SCRAM put on the wire): other encodings are transcoded, a binary
+        # (ASCII-8BIT) String is taken to hold UTF-8 bytes, and text that is not valid in its encoding is refused.
+        def self.utf8(value, what)
+          text = value.to_s
+          text = text.encoding == Encoding::BINARY ? text.dup.force_encoding(Encoding::UTF_8) : text.encode(Encoding::UTF_8)
+          return text if text.valid_encoding?
+          raise ConfigError, "sasl: the #{what} is not valid UTF-8 text"
+        rescue EncodingError
+          raise ConfigError, "sasl: the #{what} is not valid #{value.encoding} text"
+        end
+
         # A bearer token and its optional KIP-342 extensions (RFC 7628 key/value pairs).
         Token = Data.define(:value, :extensions) do
           def initialize(value:, extensions: {}) = super
@@ -46,8 +57,8 @@ module Async
           def initialize(mechanism: nil, username: nil, password: nil, authzid: nil, token: nil, extensions: {},
             scram_min_iterations: DEFAULT_SCRAM_MIN_ITERATIONS, scram_max_iterations: DEFAULT_SCRAM_MAX_ITERATIONS)
             @mechanism = normalize(mechanism)
-            @username = username&.to_s&.dup&.freeze
-            @authzid = authzid&.to_s&.dup&.freeze
+            @username = username && Sasl.utf8(username, "username").freeze
+            @authzid = authzid && Sasl.utf8(authzid, "authzid").freeze
             @password = Secret.wrap(password)
             @token = Secret.wrap(token)
             @extensions = validate_extensions(extensions)
@@ -61,8 +72,8 @@ module Async
           def scram? = @mechanism == :scram_sha_256 || @mechanism == :scram_sha_512
           def oauthbearer? = @mechanism == :oauthbearer
 
-          # The current password; resolved from the callable if there is one. Used by the mechanisms only.
-          def password = @password.reveal
+          # The current password as UTF-8; resolved from the callable if there is one. Used by the mechanisms only.
+          def password = Sasl.utf8(@password.reveal, "password")
 
           # The current token as a Token (the callable is invoked every time; nothing is cached).
           def token

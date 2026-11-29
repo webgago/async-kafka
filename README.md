@@ -143,7 +143,8 @@ Advertised listeners must therefore carry names your certificates cover. A failu
 `code`, the broker's `server_message`; never the secret). It is not retriable: `produce`/`poll`/`commit` raise it, a
 producer batch fails with it. A mechanism the broker did not enable lists the ones it did. SCRAM verifies the server
 signature (a server that does not know the password is refused) and refuses fewer than `scram_min_iterations`.
-Non-ASCII passwords are sent as UTF-8 without SASLprep. OAUTHBEARER never caches: `token:` is called on every
+Non-ASCII passwords and user names are sent as UTF-8 without SASLprep: a String in another encoding (say ISO-8859-1)
+is transcoded, a binary String is taken to hold UTF-8 bytes, and text that is invalid in its encoding is refused. OAUTHBEARER never caches: `token:` is called on every
 (re)authentication, which is how you refresh; getting the token (OIDC, client credentials) is the application's job.
 Authorization failures (`TOPIC_/GROUP_/CLUSTER_/TRANSACTIONAL_ID_AUTHORIZATION_FAILED`) are non-retriable
 `Async::Kafka::Errors::*` errors from `produce`, `poll`, `commit` and the Processor.
