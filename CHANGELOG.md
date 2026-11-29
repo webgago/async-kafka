@@ -40,6 +40,29 @@ All notable changes to this project are recorded here. The format follows
   stay on one partition until its batch is sealed, then move), now wired internally. An explicit `partition:` still
   bypasses the partitioner.
 
+### Changed (public types, breaking)
+
+- **`Async::Kafka::TopicPartition`** (`Data.define(:topic, :partition)`) replaces the bare `["orders", 0]` Array
+  everywhere the consumer and the processor name a partition. It validates the topic name (the producer's rule, so
+  `.` and `..` are refused) and a non-negative Integer partition with `ArgumentError`, destructures like the pair
+  (`to_ary`, `deconstruct`), prints as `orders-0`, is `Comparable` (topic, then partition), and
+  `TopicPartition.wrap` normalizes a `TopicPartition` or a two-element Array.
+- Input stays flexible: `seek`, `position`, `pause`, `resume`, `seek_to_beginning`, `seek_to_end`, `assign`,
+  `committed`, `commit(offsets)`, `beginning_offsets`, `end_offsets` and `offsets_for_times` accept `TopicPartition`s
+  or `["orders", 0]` pairs. The return values are always `TopicPartition`s: `assignment`, `positions`, `paused`,
+  `buffered_partitions`, the keys of `committed`, `commit`, `beginning_offsets`, `end_offsets`,
+  `offsets_for_times`, `Processor#committed_offsets`, `#watermarks`, `ProcessorStats#committed_offsets`,
+  `#watermarks`, `#paused`, `#assigned`, and the arguments of `on_assigned`, `on_revoked` and `on_lost`. Built-in
+  assignors return `TopicPartition`s too (custom ones may still return pairs).
+- **Breaking:** the Hashes above are keyed by `TopicPartition`, and a plain Array no longer finds an entry
+  (`consumer.positions[["t", 0]]` is `nil`; use `TopicPartition["t", 0]`). `seek(topic, partition, offset)` and
+  `position(topic, partition)` are gone (use `seek(tp, offset)` and `position(tp)`), and so is the heuristic that told
+  one pair from a list of pairs in `pause`/`resume`/`seek_to_*`: they take one partition per argument, so
+  `pause([tp1, tp2])` is an error, use `pause(tp1, tp2)` or `pause(*list)`. Invalid input now raises
+  `ArgumentError` that names the `TopicPartition` form and the topic-name rule.
+- `seek_to_beginning` and `seek_to_end` without arguments now move every assigned partition (as in Java); they used
+  to do nothing. `subscribe` refuses the topic names `.` and `..` like the producer does.
+
 ### Changed (error hierarchy, breaking)
 
 - `Error#transient?` (defaults to `retriable?`; always true for `ConnectionError` and `NoBrokerAvailableError`) is the
