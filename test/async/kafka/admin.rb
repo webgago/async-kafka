@@ -177,5 +177,19 @@ describe "Async::Kafka::Admin" do
         expect {admin.delete_topic("a b")}.to raise_exception(PK::ConfigError)
       end
     end
+
+    # DeleteTopics v1-v5 carry names in `topic_names`; v6+ carry `topics` states. The generated request refuses
+    # the wrong field for the version, so the request must be built for the version the broker negotiates.
+    [5, 1].each do |max|
+      it "deletes a topic on a broker that only speaks DeleteTopics up to v#{max}" do
+        ranges = PK::Protocol::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+        ranges[20] = (0..max)
+        ad_run(topics: {"orders" => 1, "keep" => 1}, ranges: ranges) do |admin, broker|
+          expect(admin.delete_topic("orders")).to be == nil
+          expect(broker.directory.topics.keys).to be == ["keep"]
+          expect(broker.requests_for(20).map(&:version)).to be == [max]
+        end
+      end
+    end
   end
 end

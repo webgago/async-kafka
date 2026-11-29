@@ -94,9 +94,10 @@ module Async
       def delete_topic(name)
         check_open!
         validate_name!(name)
-        state = Protocol::Messages::DeleteTopicsRequest::DeleteTopicState.new(name: name)
-        request = -> {Protocol::Messages::DeleteTopicsRequest.new(topics: [state], topic_names: [name], timeout_ms: @request_timeout_ms)}
-        check_result(with_controller {|node| @cluster.request(node, request.call)}.responses.first, "DeleteTopics #{name.inspect}")
+        response = with_controller do |node|
+          @cluster.request(node, delete_topics_request(name, @cluster.connection(node).version_for(Protocol::Messages::DeleteTopicsRequest)))
+        end
+        check_result(response.responses.first, "DeleteTopics #{name.inspect}")
         wait_for_metadata(name) {|info| info.nil? || info.error_code == Errors::Code::UNKNOWN_TOPIC_OR_PARTITION}
         nil
       end
@@ -135,6 +136,17 @@ module Async
 
       # Sends to the controller (any broker when the metadata does not name one we know); on NOT_CONTROLLER the
       # metadata is refreshed and the request goes once more to the new controller.
+      # DeleteTopics v6+ names topics in `topics` (DeleteTopicState); v1-v5 use `topic_names`, and the generated
+      # request refuses the field that does not belong to the version, so build it for the negotiated one.
+      def delete_topics_request(name, version)
+        if version >= 6
+          state = Protocol::Messages::DeleteTopicsRequest::DeleteTopicState.new(name: name)
+          Protocol::Messages::DeleteTopicsRequest.new(topics: [state], timeout_ms: @request_timeout_ms)
+        else
+          Protocol::Messages::DeleteTopicsRequest.new(topic_names: [name], timeout_ms: @request_timeout_ms)
+        end
+      end
+
       def with_controller
         attempts = 0
         begin
