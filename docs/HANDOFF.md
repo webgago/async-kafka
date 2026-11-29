@@ -1,9 +1,11 @@
 # async-kafka handoff
 
-Snapshot: 2026-11-29, `main` at `0c27643` (merge of PR #9). All ten pull requests (#1 to #10) are merged and none
-are open. This document is for whoever picks the project up next (a person or another agent): what exists, how it was
-built and reviewed, what is still open, and what to be careful about. Read `docs/PLAN.md` for the design decisions
-and per-milestone notes, and `README.md` for the user-facing documentation; this file does not repeat them.
+Snapshot: 2026-11-29, `main` at `c2a92ba` (merge of PR #15) plus the pull request that brought this version of the
+file. Pull requests #1 to #10 and #12 to #15 are merged (#11 was never used) and none are open. This document is for
+whoever picks the project up next (a person or another agent): what exists, how it was built and reviewed, what is
+still open, and what to be careful about. Read `docs/PLAN.md` for the design decisions and per-milestone notes,
+`README.md` for the user-facing documentation, and `CHANGELOG.md` for the behaviour changes; this file does not repeat
+them.
 
 ## 1. What this is
 
@@ -19,11 +21,15 @@ delivery timeout); consumer (manual assignment, fetch loop, read_committed) and 
 protocol, static membership, commit modes); a processing layer (`Async::Kafka.consume`, commit policies, ordering,
 backpressure) with the runner integration; TLS and SASL (PLAIN, SCRAM, OAUTHBEARER, re-authentication).
 
-Not built: compression codecs for snappy, lz4 and zstd (plug-in registry exists), KIP-848 (new group protocol),
+Not built: compression codecs for snappy, lz4 and zstd (the plug-in registry exists), KIP-848 (new group protocol),
 cooperative-sticky rebalancing, transactions (producer side), admin API. See `docs/PLAN.md` sections 6 and 7.
 
-Size: 104 files under `lib/`, 75 under `test/`. About 1,180 unit tests at this snapshot (1182 on `security`'s last
-tip).
+Size: about 100 files under `lib/` and about 75 under `test/`; 1,222 unit tests at `c2a92ba`. The version in
+`lib/async/kafka/version.rb` is still `0.0.1` and nothing has been published.
+
+Licensing: the code is MIT (`LICENSE`). The generated message codecs and the error-code table derive from Apache
+Kafka's Apache-2.0 sources; every generated file states its source, `NOTICE` explains it, and the Apache-2.0 text is in
+`LICENSES/Apache-2.0.txt` (shipped in the gem).
 
 ## 2. Running things
 
@@ -44,6 +50,11 @@ Tooling quirks that cost time:
   broker container. `README.md` section "Tests" documents the environment variables in full.
 - The Rake tasks only auto-discover the local Compose container when `KAFKA_BOOTSTRAP` is `localhost:9092`;
   otherwise `KAFKA_CONTAINER` must be set (so a remote broker is never mixed up with the local container).
+- On a shared development machine: give Compose an explicit project name (`COMPOSE_PROJECT_NAME=asynckafka-it`) and
+  pass `KAFKA_CONTAINER`, and select anything you remove by that name, never by age or appearance (the machine this
+  was built on also ran unrelated Compose stacks and about twenty anonymous volumes belonging to them). The security
+  broker (`up.sh`) publishes ports 9092 to 9097 on loopback, so it clashes with the main broker on 9092: stop one
+  before starting the other. `down.sh` removes only the container `asynckafka-m8`.
 
 Timing-sensitive tests exist (fake broker with delays). A whole-suite run alongside other suites can flake; run suites
 one at a time. Known one-off flakes seen and not reproduced afterwards: `producer.rb` "groups the batches of all
@@ -52,7 +63,8 @@ loaded CI runner), and `group_lifecycle.rb:27` (a heartbeat-count assertion, onc
 
 ## 3. How the code got here
 
-The work was done as a stack of nine pull requests, each based on the previous branch, then reviewed by bots:
+The work was done as a stack of nine pull requests, each based on the previous branch, then reviewed by bots, followed
+by smaller pull requests on top of `main`:
 
 | PR | Content |
 |---|---|
@@ -66,9 +78,13 @@ The work was done as a stack of nine pull requests, each based on the previous b
 | #8 | Message processing and async-runner integration |
 | #9 | TLS, SASL, re-authentication |
 | #10 | CI: `actions/checkout` v6 |
+| #12 | This handoff document (first version) |
+| #13 | Each Producer and consumer fetcher owns its Produce/Fetch connections on a shared Cluster |
+| #14 | Secrets kept out of YAML, `as_json` and Marshal dumps; more credential-leak coverage |
+| #15 | The public `batch_sealed` partitioner hook removed; sticky partitioning kept internally |
 
 Merge commits (not squash) were used throughout. Every PR was reviewed by the ChatGPT Codex connector first and then by
-GitHub Copilot over about twenty rounds; roughly a hundred real defects were found and fixed, each with a regression
+GitHub Copilot over about twenty rounds; over a hundred real defects were found and fixed, each with a regression
 test that fails without its fix. Findings judged invalid or accepted as limits got a reply with evidence in the thread.
 
 ### The review loop that worked
@@ -89,8 +105,10 @@ test that fails without its fix. Findings judged invalid or accepted as limits g
   is satisfied with, but not always.
 - It re-lists items that were fixed or declined. Check what remains before changing code.
 - Summaries sometimes carry a headline such as "Needs a closer look ... unpublished findings", with no comment behind
-  it. Treat these as leads, not findings. One (empty OAuth extension values) turned out to be a real defect; others
-  never became concrete (see section 5).
+  it. Treat these as leads, not findings, and check them: the empty OAuth extension value hint and the shared-cluster
+  teardown hint were real defects; the non-ASCII SCRAM user name hint was not (Kafka itself only allows ASCII SCRAM
+  user names); the password-leak hint found one real leak (serialisation); "stale leader handling" never became
+  concrete.
 - Every change tends to draw a fresh, narrower comment. Expect diminishing returns and decide when to stop.
 
 ## 4. GitHub and git hazards (read before touching branches)
@@ -99,7 +117,7 @@ test that fails without its fix. Findings judged invalid or accepted as limits g
   merge are refused ("part of a stack"). Merge with the asynchronous endpoint, pinned to the head you checked:
   `gh api -X PUT repos/OWNER/REPO/pulls/N/merge-async -f merge_method=merge -f sha=FULL_SHA`, then poll
   `GET .../merge-async/UUID`. Use the real 40-character SHA (a made-up one is rejected with "head branch was
-  modified").
+  modified"). A PR based on `main` is not stacked: `gh pr merge N --merge --match-head-commit FULL_SHA` works.
 - **Automatic rebases.** Right after a stacked PR merges, GitHub rewrites the next branch up (committer "GitHub",
   same tree, new commit IDs) and retargets its PR to `main`. That left the PR above it conflicting several times.
   Repair it without a force-push: merge the rewritten branch into the one above with `git merge -s ours` after
@@ -115,67 +133,54 @@ test that fails without its fix. Findings judged invalid or accepted as limits g
   unquoted variables are not word-split (use `${b}` and quotes). Never rely on `cd` for git in scripts (a failed `cd`
   once ran a merge in the wrong checkout; use `git -C PATH`).
 - A "fact-forcing" hook asks for a short statement of facts before the first write or destructive-looking command in
-  a session; state them and retry.
+  a session; state them and retry. It can keep refusing a command such as `git reset --hard` even with the facts
+  stated; do not work around it, ask the owner to run the command.
 - An agent once deleted three dangling Docker volumes it had guessed were its own. Keep Docker use to one named
-  container and `docker rm -fv` on it only.
+  container and remove only what you can name exactly.
 
 ## 5. Leftovers
 
-### 5.1 Local housekeeping (not on GitHub)
+### 5.1 Housekeeping
 
-- **Local `main` is wrong.** It sits on a stray merge, `adb7ae3`, that an agent made by mistake in the primary checkout
-  and that was never pushed. `origin/main` is `0c27643`. To fix:
-  `cd /Users/antonsozontov/Work/OpenSource/async-kafka && git reset --hard origin/main` (nothing of value is lost; the
-  stray commit only merged a branch that is already in `main`). Not done because the project rules forbid touching
-  `main` without being asked.
-- **About 124 worktrees under `.worktrees/` and 101 local branches**, almost all throwaway: `fix2-*` to `fix15-*`,
-  `verify*`, `scratch*`, `m14`/`m17`/`m22`, `rb-*`, `handoff-doc` (this document), plus the original stage worktrees
-  (`skeleton`, `codegen`, `recordbatch`, `connection`, `producer`, `consumer`, `groups`, `processing`, `security`) and
-  `ci-checkout-v6`. The remote has only `main` now; GitHub deleted the PR branches. The 17 local branches that
-  `git branch --no-merged origin/main` lists (stale stage branches, `verify2-*`, `verify3-*`) all differ from `main`,
-  because their content was superseded by later fixes or rewritten by GitHub; check
-  `git diff origin/main BRANCH` before deleting any of them. Use `git worktree remove` and `git branch -d` (the safe
-  delete), not `-D`. Nothing was deleted without being asked.
-- The review-loop notes, verdicts and fix summaries from this session are under the session scratchpad
-  (`.../scratchpad/overnight/`, with `STATE.md` as the log). That directory is temporary and can disappear. The
-  important content is in this file and in the PR threads.
+- **Local `main`** may be behind `origin/main`; bringing it up to date is a fast-forward.
+- **Branches.** Everything merged is still on GitHub as a branch: `handoff-doc`, `s2-security`, `s3-teardown`,
+  `remove-batch-sealed` and the branch of the pull request that brought this file. They can be deleted on GitHub
+  (deleting a remote branch needs the owner's say-so). The worktrees and local branches for them are throwaway and can
+  be removed with `git worktree remove` and `git branch -d` once the pull requests are merged.
+- **Archive.** The original gated reproduction tests from the review loop (53 files) and a git bundle of the branches
+  `verify2-a..d` and `verify3-a..d` are in `/Users/antonsozontov/Work/OpenSource/async-kafka-review-archive/`
+  (outside the repository, with a README). Everything of value from them is in the normal test suite.
+- **Docker.** No containers, volumes or networks from this project are left; the other Compose stacks on that machine
+  are not ours.
+- The review-loop notes and verdicts from the build session are in a temporary session scratchpad that can
+  disappear; the important content is in this file, `CHANGELOG.md` and the pull-request threads.
 
-### 5.2 Not validated against a real broker
+### 5.2 Validation against a real broker
 
-Integration tests (Docker) were run during milestone work, before the review rounds, and **not re-run afterwards**:
-the review fixes were verified by the unit suite and the fake broker only. Two changes are explicitly unvalidated and
-are in `main`:
+Run on 2026-11-29 against `apache/kafka:4.0.0` at `main` `41357d0`, one container at a time: the main integration suite
+56 of 56, the restart suite (broker restarted mid-test) 10/10, 12/12, 9/9 and 11/11, and the TLS/SASL suite 20 of 20.
+That also validated the Compose `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000` setting and the `processed > 0` assertion in
+`test/integration/processing.rb`. **Not re-run since:** #13 (per-client Produce/Fetch connections), #14 and #15 (hook
+removal) changed producer and consumer internals after that run, and only the unit suite and fake broker cover them.
+Re-run the three suites before a release.
 
-- `docker-compose.yml` sets `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000` (the integration tests use 3 to 4 s sessions,
-  Kafka's default minimum is 6 s).
-- `test/integration/processing.rb` (backpressure test) now asserts `processed` is positive.
+### 5.3 Open leads from the reviews
 
-Run `docker compose up -d`, `KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration`, the
-`:security` and `:restart` tasks, and fix whatever the review changes broke.
+Closed: the shared-cluster teardown hint (a real defect, #13), the non-ASCII SCRAM user name hint (not a defect),
+the password-leakage hint (one real leak, #14) and the "unpublished findings" license note on the first PR (the
+Apache-2.0 text was missing from the repository, now added). Still open:
 
-### 5.3 Open leads from the reviews (unverified)
+- **"Stale leader handling"** (a Copilot summary on #9, no detail at all). Never investigated; probably look at how
+  the producer reacts to NOT_LEADER responses and metadata that names a stale leader.
+- **Retired senders are never removed** when broker IDs churn (a Copilot comment on #5 that was merged unfixed): each
+  sender keeps a fiber, so a long-running producer on a cluster that keeps replacing broker IDs slowly grows its task
+  count. Removing empty leader buckets in the accumulator and stopping senders with no partitions and no in-flight
+  requests would close it.
 
-- **#7, Copilot summary:** "critical shared-cluster teardown risks can disrupt surviving clients' in-flight Fetch and
-  Produce requests, potentially causing ambiguous producer retries." Several variants were fixed (offset lookups,
-  FindCoordinator, metadata refresh now use owned connections or a cluster-owned flight); the Fetch and Produce
-  connections were not audited. Read-only check: close one client on a shared, injected `Cluster` and see whether
-  another client's in-flight requests fail.
-- **#9, Copilot summary:** "password leakage in authentication diagnostics" and "rejection of valid non-ASCII SCRAM
-  usernames". The credential redaction in `sasl/authenticator.rb` only covers literal echoes of the password, token and
-  their Base64 forms. The user-name hint points at the UTF-8 normalization added just before merge (`Sasl.utf8`);
-  valid non-ASCII names should pass but SCRAM `=`/`,` escaping and SASLprep were not checked for non-ASCII input.
-- **#9, Copilot summary:** "stale leader handling" (no detail at all).
-- **#2, Copilot summary:** "unpublished findings identify incorrect protocol defaults, silent data loss, and unmet
-  license-distribution requirements". The generated message code derives from the Kafka 4.0.0 schemas (Apache-2.0);
-  license headers and `NOTICE` were kept on purpose. Nobody has checked whether that satisfies the license.
+### 5.4 Decisions made and limits accepted
 
-### 5.4 Decisions parked for the owner
-
-- **The producer's `batch_sealed` hook** (custom partitioner extension point) produced about seven review findings
-  across rounds, each fix adding machinery (deferred delivery, a notifier fiber per sender, a closer fiber outside
-  the root task). The last two comments on it were merged unfixed: a suspending hook can delay `flush`/`close`
-  past their timeout, and retired senders are never removed when broker IDs churn. Consider simplifying the hook to a
-  fire-and-forget notification or dropping it.
+- **The producer's `batch_sealed` hook was removed** (#15) after it caused about seven review findings; a custom
+  partitioner that defines it is ignored, the built-in sticky partitioner is wired internally.
 - **Matches Java, left as is:** a batch holding a single oversized record is sent as an expanded singleton batch; more
   than five distinct batches can be in flight after an unacknowledged one (no sliding window).
 - **Nit, left as is:** gzip data followed by trailing bytes is tolerated.
@@ -183,35 +188,20 @@ Run `docker compose up -d`, `KAFKA_CONTAINER=$(docker compose ps -q kafka) bundl
   on the wire is not recalled when a newer one is issued (the pool waits are FIFO, so overtaking could not be
   reproduced); a lookup that keeps failing after a consumer closed still redials until its own `api_timeout`.
 - **Declined as not a defect:** the processing integration test's union assertion (processing is at-least-once, so
-  redelivery of records uncommitted at SIGTERM is legitimate).
+  redelivery of records uncommitted at SIGTERM is legitimate); a client-side ASCII-only check for SCRAM user names
+  (other brokers may accept them).
 
-### 5.5 Behaviour changes made during review (worth a changelog entry)
+### 5.5 Behaviour changes
 
-These are stricter than the first version and can break callers that relied on loose input:
-
-- `Connection`/`Cluster`: `max_in_flight` must be an Integer >= 1; bootstrap ports parse in base 10.
-- Consumer: `fetch_min_bytes`, `fetch_max_bytes`, `max_partition_fetch_bytes`, `fetch_max_wait` must be Integers
-  within int32; offsets for `seek`/`assign` must be within 0..2**63-1.
-- Security: `verify:` must be exactly true or false; `security:` and `security_protocol:` treat only `nil` as omitted
-  (so `false` raises); `authzid:` is rejected for OAUTHBEARER; an OAUTHBEARER extension with an empty or nil value is
-  rejected; passwords, user names and authzids are normalized to UTF-8 and text that is invalid in its own encoding is
-  rejected instead of being sent as raw bytes.
-- Producer: with `idempotent: false, retry_ambiguous: false`, the broker errors that mean the batch may already be
-  stored (NOT_ENOUGH_REPLICAS_AFTER_APPEND and REQUEST_TIMED_OUT) fail the batch instead of retrying (Java retries
-  them; this is a deliberately stricter at-most-once mode). A producer batch that was written fails as "outcome
-  unknown" after a later setup failure, which can cost an extra producer-id reset.
-- `Consumer#close` shares one absolute deadline across settling async commits and the member's graceful shutdown; a
-  consumer that closes while membership is lost reports `on_lost`, not `on_revoked`.
-- Consumer byte backpressure now keeps a chunk's whole byte charge until the chunk is fully drained (no proration).
-- A metadata request that waited on a slot used to be able to raise `ArgumentError`; it now raises the timeout error.
+Everything that became stricter during review, and the removal of the `batch_sealed` hook, is listed in
+`CHANGELOG.md` under "Unreleased".
 
 ### 5.6 Suggested next steps, in order
 
-1. `git reset --hard origin/main` in the primary checkout (see 5.1).
-2. Run the Docker integration suites (5.2) and fix whatever the review fixes broke.
-3. Check the open leads in 5.3, starting with non-ASCII SCRAM user names (code changed shortly before merge).
-4. Decide on the `batch_sealed` hook (5.4).
+1. Merge the pull request that brought this file, then delete the throwaway worktrees, local branches and (with the
+   owner's say-so) the merged remote branches.
+2. Re-run the Docker integration suites on the current `main` (5.2).
+3. Close the two open leads in 5.3 if they matter for your use.
+4. Decide the version (`0.0.1` today, `0.1.0` is the natural first release), then prepare publishing.
 5. Add the missing compression codecs (snappy with Xerial framing, lz4, zstd), then KIP-848 (milestone 9) and
    transactions/admin (milestone 10).
-6. Clean up the worktrees and local branches (5.1) once nothing is needed from them.
-7. Write a changelog from 5.5 before a release; `Async::Kafka::VERSION` has not been bumped or published.
