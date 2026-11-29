@@ -63,6 +63,9 @@ module Async
           doc: "bound on decoded records not yet returned by poll (an estimate: key + value + headers + 128 per record; soft)"
         schema.option :max_buffered_records, default: 50_000, check: Validate::POSITIVE, unit: "records",
           doc: "bound on decoded records not yet returned by poll (soft)"
+        schema.option :connections_max_idle, default: 600, check: Validate::POSITIVE, unit: "seconds",
+          java: "connections.max.idle.ms (here only for brokers that lead none of the assigned partitions)",
+          doc: "a broker that led none of the assigned partitions for this long gets its fetch fiber and connection released (they come back if it leads one again)"
         schema.option :api_timeout, default: 30, check: Validate::POSITIVE, unit: "seconds", java: "default.api.timeout.ms",
           doc: "how long beginning_offsets & co. keep retrying retriable errors"
         schema.option :client_id, default: "async-kafka-consumer", unit: "string", java: "client.id",
@@ -123,7 +126,7 @@ module Async
         def settings(options)
           options => {isolation_level:, auto_offset_reset:, fetch_min_bytes:, fetch_max_wait:, fetch_max_bytes:,
             max_partition_fetch_bytes:, max_buffered_bytes:, max_buffered_records:, request_timeout:, retry_backoff:,
-            retry_backoff_max:, metadata_wait:, api_timeout:, clock:, random:}
+            retry_backoff_max:, metadata_wait:, api_timeout:, clock:, random:, connections_max_idle:}
           if fetch_max_wait >= request_timeout
             raise ConfigError, "fetch_max_wait (#{fetch_max_wait}) must be shorter than request_timeout (#{request_timeout})"
           end
@@ -132,7 +135,7 @@ module Async
             max_partition_fetch_bytes: max_partition_fetch_bytes, max_buffered_bytes: max_buffered_bytes,
             max_buffered_records: max_buffered_records, request_timeout: request_timeout,
             retry_backoff: retry_backoff, retry_backoff_max: retry_backoff_max, metadata_wait: metadata_wait,
-            api_timeout: api_timeout, clock: clock, random: random)
+            api_timeout: api_timeout, clock: clock, random: random, connections_max_idle: connections_max_idle)
         end
 
         # nil without a group_id (then no group option is validated, but group_instance_id is refused).

@@ -133,6 +133,11 @@ module Async
         @pool.close_where {|key| key.size == 3 && key[2].equal?(owner)}
       end
 
+      # Closes the one connection `owner` holds to `node_id` for `purpose` (see #connection).
+      def close_owner_connection(node_id, purpose, owner)
+        @pool.close_where {|key| key.size == 3 && key[0] == node_id && key[1] == purpose && key[2].equal?(owner)}
+      end
+
       def request(node_id, message, purpose: :normal, version: nil, timeout: nil, owner: nil)
         connection(node_id, purpose: purpose, owner: owner).request(message, version: version, timeout: timeout)
       end

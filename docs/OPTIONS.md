@@ -64,6 +64,7 @@ Test hooks (`@api private`): `logger`, `owner_check_interval`, `clock`, `random`
 | `max_partition_fetch_bytes` | 1048576 | bytes | max.partition.fetch.bytes | per partition and request; also the size at which a partition's buffer counts as full. A larger batch makes the consumer ask for more (doubling) before RecordTooLargeError |
 | `max_buffered_bytes` | 67108864 | bytes |  | bound on decoded records not yet returned by poll (an estimate: key + value + headers + 128 per record; soft) |
 | `max_buffered_records` | 50000 | records |  | bound on decoded records not yet returned by poll (soft) |
+| `connections_max_idle` | 600 | seconds | connections.max.idle.ms (here only for brokers that lead none of the assigned partitions) | a broker that led none of the assigned partitions for this long gets its fetch fiber and connection released (they come back if it leads one again) |
 | `api_timeout` | 30 | seconds | default.api.timeout.ms | how long beginning_offsets & co. keep retrying retriable errors |
 | `client_id` | "async-kafka-consumer" | string | client.id | sent to the brokers in every request |
 | `request_timeout` | 30 | seconds | request.timeout.ms | seconds for non-fetch requests (ListOffsets) |

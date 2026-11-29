@@ -137,3 +137,53 @@ describe "Async::Kafka::Consumer wakes only the broker whose partitions were dra
     end
   end
 end
+
+describe "Async::Kafka::Consumer evicts the fetch fibers of brokers that lead nothing (connections_max_idle)" do
+  it "stops the fiber and closes the connection of a broker that lost all its partitions, and starts them again when it leads one" do
+    directory = FakeBroker::Directory.new({"t" => [1, 2]})
+    FakeBroker.run(directory: directory, node_id: 1) do |one, task|
+      two = FakeBroker.new(node_id: 2, directory: directory).start(task)
+      consumer = CK::Consumer.new(bootstrap_servers: one.address, **ct_options(connections_max_idle: 0.4))
+      begin
+        directory.log("t", 0).append(%w[a0])
+        directory.log("t", 1).append(%w[a1])
+        consumer.assign([TP["t", 0], TP["t", 1]])
+        fetcher = consumer.fetcher
+        expect(ct_collect(consumer, 2).map(&:value).sort).to be == %w[a0 a1]
+        expect(fetcher.broker_nodes.sort).to be == [1, 2]
+        to_node_two = -> {consumer.cluster.connections.count {|c| c.node_id == 2}}
+        with_fetch = to_node_two.call
+        directory.move_leader("t", 1, 1) # node 2 leads nothing now
+        directory.log("t", 1).append(%w[b1])
+        expect(ct_collect(consumer, 1).map(&:value)).to be == %w[b1] # routed to node 1
+        expect(ct_until(4) {fetcher.broker_nodes == [1]}).to be == true
+        expect(ct_until(2) {to_node_two.call == with_fetch - 1}).to be == true # its Fetch connection is closed
+
+        directory.move_leader("t", 1, 2) # and back
+        directory.log("t", 1).append(%w[c1])
+        expect(ct_collect(consumer, 1, seconds: 5).map(&:value)).to be == %w[c1]
+        expect(fetcher.broker_nodes.sort).to be == [1, 2]
+      ensure
+        consumer.close
+        two.stop
+      end
+    end
+  end
+
+  it "keeps a broker that still leads a partition, and validates the option" do
+    directory = FakeBroker::Directory.new({"t" => [1, 2]})
+    FakeBroker.run(directory: directory, node_id: 1) do |one, task|
+      two = FakeBroker.new(node_id: 2, directory: directory).start(task)
+      consumer = CK::Consumer.new(bootstrap_servers: one.address, **ct_options(connections_max_idle: 0.2))
+      begin
+        consumer.assign([TP["t", 0], TP["t", 1]])
+        sleep 1.0
+        expect(consumer.fetcher.broker_nodes.sort).to be == [1, 2]
+      ensure
+        consumer.close
+        two.stop
+      end
+    end
+    expect {CK::Consumer::OPTIONS.resolve({connections_max_idle: 0})}.to raise_exception(CK::ConfigError)
+  end
+end
