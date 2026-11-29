@@ -308,7 +308,6 @@ module Async
           end
 
           def tick
-            return orphaned! unless Async::Task.current.parent.equal?(@parent)
             if @state != :stable || @rejoin_reason
               rebalance
             else
@@ -330,7 +329,6 @@ module Async
           end
 
           def manual_tick
-            return orphaned! unless Async::Task.current.parent.equal?(@parent)
             now = @clock.call
             @next_commit_at ||= now + @group.auto_commit_interval
             auto_commit(now)

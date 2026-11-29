@@ -17,7 +17,6 @@ module Async
         #   rebalance!        the group is rebalancing (REBALANCE_IN_PROGRESS): rejoin
         #   lost!(reason)     the generation or member id is gone, or no heartbeat succeeded for `session_timeout`
         #   fatal!(error)     fenced instance id and other errors that cannot be recovered from
-        #   orphaned!         the task that owns the consumer is gone: stop without leaving the group
         # After lost! and fatal! the fiber ends; after rebalance! it keeps heartbeating (the member may still run
         # its revoke callbacks, which can take long) until the Member stops it before sending JoinGroup.
         class Heartbeat
@@ -40,7 +39,6 @@ module Async
           end
 
           def start(parent)
-            @owner = parent
             @task = parent.async(transient: true, annotation: "kafka heartbeat #{@group.group_id}") {run}
             self
           end
@@ -58,9 +56,6 @@ module Async
             failures = 0
             until @stopped
               sleep(@group.heartbeat_interval) if failures.zero?
-              # Transient fibers outlive a stopped parent (async moves them up); a heartbeat must not keep a member
-              # of the group alive after the task that owns the consumer is gone.
-              return @handler.orphaned! unless Async::Task.current.parent.equal?(@owner)
               if @clock.call - @last_success >= @group.session_timeout
                 return @handler.lost!(:session_timeout)
               end
