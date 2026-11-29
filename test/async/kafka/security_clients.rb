@@ -132,12 +132,10 @@ describe "Async::Kafka clients over TLS and SASL" do
       security = AKS::Security.new(protocol: :sasl_ssl, ssl: TestPki.client_options, sasl: sec_sasl(mechanism: :scram_sha_512))
       consumer_task = task.async do
         AKS.consume(["t"], bootstrap_servers: broker.address, security: security, commit: :batch,
-          **gt_options(client_id: "sec-consume", request_timeout_overhead: 2)) do |message, processor|
-          seen << message.value
-          processor.stop if seen.size == 3
-        end
+          **gt_options(client_id: "sec-consume", request_timeout_overhead: 2)) {|message| seen << message.value}
       end
-      consumer_task.wait
+      expect(ct_until(5) {seen.size == 3}).to be == true
+      consumer_task.stop
       expect(seen).to be == %w[0:0 0:1 0:2]
       coordinator.stop
     end

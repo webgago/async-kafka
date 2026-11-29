@@ -109,62 +109,53 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
   end
 
   with "Async::Kafka.consume" do
-    it "runs the block, hands the processor to a two-argument block, and returns the stats after stop" do
+    it "runs the block for every message and shuts down gracefully when the surrounding task is stopped" do
       gt_run(topics: {"t" => 2}) do |broker, coordinator, _events|
         pt_fill(broker, {0 => 5, 1 => 5})
         seen = []
-        stats = Async::Kafka.consume(["t"], bootstrap_servers: broker.address, **gt_options(client_id: "c"),
-          commit: :message) do |message, processor|
-          seen << message.value
-          processor.stop if seen.size == 10
+        task = Async::Task.current.async do
+          Async::Kafka.consume(["t"], bootstrap_servers: broker.address, **gt_options(client_id: "c"),
+            commit: :message) {|message| seen << message.value}
         end
-        expect(stats.processed).to be == 10
+        expect(ct_until(5) {seen.size == 10}).to be == true
+        task.stop
+        task.wait
         expect(seen.sort).to be == (0..1).flat_map {|p| (0...5).map {|i| "#{p}:#{i}"}}.sort
         expect(pt_offsets(coordinator)).to be == {["t", 0] => 5, ["t", 1] => 5}
       end
     end
 
-    it "hands the processor to a handler with an optional second parameter, and only to those with two or more" do
-      handlers = {
-        lambda_optional: ->(m, processor = nil) {[m, processor]},
-        proc_optional: proc {|m, processor = nil| [m, processor]},
-        lambda_required: ->(m, processor) {[m, processor]},
-        proc_required: proc {|m, processor| [m, processor]},
-        lambda_rest: ->(m, processor, *rest) {[m, processor]},
-        method_object: method(:consume_handler_method)
-      }
-      handlers.each do |name, handler|
-        expect(Async::Kafka.send(:takes_processor?, handler)).to be == true
-      end
-      {
-        lambda_one: ->(m) {m},
-        proc_one: proc {|m| m},
-        proc_zero: proc {nil},
-        symbol: :upcase.to_proc,
-        lambda_rest_only: ->(*args) {args},
-        message_and_rest: ->(m, *rest) {m},
-        keyword: ->(m, processor: nil) {m}
-      }.each do |name, handler|
-        expect(Async::Kafka.send(:takes_processor?, handler)).to be == false
+    it "calls the handler with exactly one argument, whatever its signature" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events|
+        pt_fill(broker, {0 => 3})
+        calls = []
+        seen = 0
+        handler = proc do |*args|
+          calls << args
+          seen += 1
+        end
+        task = Async::Task.current.async do
+          Async::Kafka.consume(["t"], bootstrap_servers: broker.address, **gt_options(client_id: "c"), &handler)
+        end
+        expect(ct_until(5) {seen == 3}).to be == true
+        task.stop
+        task.wait
+        expect(calls.map(&:size)).to be == [1, 1, 1]
+        expect(calls.flatten.all?(Async::Kafka::ConsumerRecord)).to be == true
       end
     end
 
-    def consume_handler_method(message, processor = nil) = [message, processor]
-
-    it "calls a handler with an optional second parameter with the Processor" do
-      gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events|
-        pt_fill(broker, {0 => 1})
-        got = []
-        handler = proc {|m, processor = nil| got << processor; processor&.stop}
-        task = Async::Task.current.async do
-          Async::Kafka.consume(["t"], bootstrap_servers: broker.address, **gt_options(client_id: "c"), &handler)
-        rescue StandardError => e
-          e
+    it "is stopped through the Processor that the caller owns" do
+      gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
+        pt_fill(broker, {0 => 5})
+        processor = pt_processor(broker, "c", commit: :message)
+        seen = 0
+        stats = processor.run do |_m|
+          seen += 1
+          processor.stop if seen == 2
         end
-        expect(ct_until(5) {got.size == 1}).to be == true
-        expect(got.first).to be_a(Async::Kafka::Processor)
-        task.stop # (only needed when the handler did not get a Processor to stop)
-        task.wait
+        expect(stats.processed).to be >= 2
+        expect(seen).to be >= 2
       end
     end
 

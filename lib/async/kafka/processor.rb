@@ -75,6 +75,18 @@ module Async
     # the heartbeat is independent anyway (see Consumer). The consumer's own fetch buffer is capped too
     # (`max_buffered_records`, default 4 x max_queued_records).
     #
+    # Handler contract: the handler is called as `handler.call(message)` with exactly one argument, a ConsumerRecord
+    # (also named Async::Kafka::Message); it never receives the processor. Code that needs it (`stop`, `stats`,
+    # `commit_now`) creates the Processor itself and calls `run`: `processor = Processor.new(...);
+    # processor.run {|message| ... processor.stop ...}`.
+    #
+    # Deserializers (`key_deserializer:`, `value_deserializer:`, callables taking the bytes of a non-nil key / value):
+    # applied in the handler's task right before the handler runs, so the handler gets `message.value` deserialized
+    # (`raw_value` keeps the bytes) and a deserializer that raises (DeserializationError, with the original error as
+    # `cause`) fails that one message like a failing handler would: it goes to `on_error` with the undeserialized
+    # message and the other messages are not affected. (Not applied to the Consumer you pass as `consumer:`; give that
+    # one its own deserializers, then a failure is raised from its `poll` and fails the processor.)
+    #
     # Errors (`on_error:`): a StandardError from the handler is passed to `on_error`.
     # * `:raise` (default): unhandled. The processor stops dispatching, lets the running handlers finish (bounded by
     #   `shutdown_timeout`), commits what finished below the failed message, leaves the group, closes, and `run`
@@ -143,7 +155,7 @@ module Async
         commit_interval: 5, commit_threshold: 1000, shutdown_timeout: 30, on_error: :raise, spawn: nil,
         max_queued_records: nil, max_lane_records: nil, max_outstanding_records: nil, revoke_timeout: nil, poll_timeout: 0.5,
         keepalive_interval: 1.0, on_assigned: nil, on_revoked: nil, on_lost: nil, logger: Console, clock: Processing::MONOTONIC_CLOCK,
-        **consumer_options)
+        key_deserializer: nil, value_deserializer: nil, **consumer_options)
         @commit_mode = commit.respond_to?(:to_sym) ? commit.to_sym : commit
         @ordering = ordering.respond_to?(:to_sym) ? ordering.to_sym : ordering
         raise ConfigError, "commit must be :batch or :message (got #{commit.inspect})" unless COMMIT_MODES.include?(@commit_mode)
@@ -173,6 +185,11 @@ module Async
         end
         @topics = topics
         @on_error = on_error
+        {key_deserializer: key_deserializer, value_deserializer: value_deserializer}.each do |name, callable|
+          raise ConfigError, "#{name} must respond to #call (got #{callable.inspect})" unless callable.nil? || callable.respond_to?(:call)
+        end
+        @key_deserializer = key_deserializer
+        @value_deserializer = value_deserializer
         @spawn = spawn
         @concurrency = concurrency
         @shutdown_timeout = shutdown_timeout
@@ -540,7 +557,7 @@ module Async
         resolved = false
         handled = false
         begin
-          @handler.call(record)
+          @handler.call(record.deserialize(key_deserializer: @key_deserializer, value_deserializer: @value_deserializer))
           handled = true
           resolved = true
         rescue StandardError => e
@@ -734,21 +751,14 @@ module Async
     end
 
     # Subscribes to `topics` as a group member and runs the block for every message; see Processor for the options.
-    # A block with two parameters (`|message, processor|`) also gets the Processor, e.g. to `processor.stop`.
-    # Returns the processor's stats after a stop (or raises the cancellation when the surrounding task is stopped,
-    # after the graceful shutdown), raises when a handler failed (`on_error: :raise`) or the consumer failed.
+    # The block is called with exactly one argument, the message (a ConsumerRecord). To stop the processor from
+    # inside, or to read its stats, create it yourself: `processor = Async::Kafka::Processor.new(topics, **options)`
+    # and `processor.run {|message| ...}`. `consume` runs until the surrounding task is stopped (it then shuts down
+    # gracefully and re-raises the cancellation) and raises when a handler failed (`on_error: :raise`) or the
+    # consumer failed.
     def self.consume(topics, **options, &handler)
       raise ArgumentError, "consume needs a block taking the message" unless handler
-      processor = Processor.new(topics, **options)
-      processor.run(&(takes_processor?(handler) ? ->(message) {handler.call(message, processor)} : handler))
+      Processor.new(topics, **options).run(&handler)
     end
-
-    # Whether the handler declares a second positional parameter (required or optional) for the Processor. Decided
-    # from the parameters, not the arity: `proc {|m, processor = nil|}` has arity 1 and `->(m, processor = nil)` -2.
-    # A lone rest (`&:sym`, `|*args|`) or `|m, *rest|` is not a request for the processor.
-    def self.takes_processor?(handler)
-      handler.parameters.count {|type, _| type == :req || type == :opt} >= 2
-    end
-    private_class_method :takes_processor?
   end
 end
