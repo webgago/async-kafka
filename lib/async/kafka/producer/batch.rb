@@ -33,6 +33,9 @@ module Async
         attr_reader :topic, :partition, :created_at, :bytes, :entries
         attr_accessor :serial, :gap, :attempts, :retry_at, :last_error, :sent_at, :encoded, :producer_id,
           :producer_epoch, :base_sequence
+        # Set once a Produce request holding this batch started to be written: from then on the broker may have
+        # stored it (with the sequence it carries) even if no answer ever came back.
+        attr_writer :written
 
         def initialize(topic, partition, serial, created_at)
           @topic = topic
@@ -59,6 +62,7 @@ module Async
 
         def size = @entries.size
         def empty? = @entries.empty?
+        def written? = @written == true
         def sequenced? = !@base_sequence.nil?
         def end_sequence = Sequence.add(@base_sequence, size)
         def to_s = "#{@topic}-#{@partition}"
@@ -71,7 +75,7 @@ module Async
         end
 
         def drop_encoding!
-          @encoded = @producer_id = @producer_epoch = @base_sequence = nil
+          @encoded = @producer_id = @producer_epoch = @base_sequence = @written = nil
         end
       end
     end

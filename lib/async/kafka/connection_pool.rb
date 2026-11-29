@@ -58,6 +58,9 @@ module Async
 
       def size = @connections.size
 
+      # The connections currently held (for diagnostics and tests).
+      def connections = @connections.values
+
       def close
         @closed = true
         connections = @connections.values

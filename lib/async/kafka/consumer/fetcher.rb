@@ -412,7 +412,7 @@ module Async
           return unless state.current?(token)
           state.error_count += 1
           state.backoff_until = clock + backoff(state)
-          if error.retriable? || error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError)
+          if Retry.retriable_error?(error) || error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError)
             mark_stale(state, sent_at)
             Console.debug(self, "#{state}: #{error.class}: #{error.message}")
           else
@@ -530,6 +530,7 @@ module Async
             refresh_done(seq, topics)
           rescue StandardError => e
             Console.debug(self, "metadata refresh failed", e)
+            surface_refresh_failure(topics, e)
             @refresh_failures += 1
             @refresh_not_before = clock + Retry.backoff(@refresh_failures, @settings.retry_backoff,
               @settings.retry_backoff_max, 2, 0.2, @settings.random)
@@ -538,10 +539,20 @@ module Async
             @refresh_task = nil
             @wakeup.set
           end
-          # Async runs a child eagerly up to its first suspension: one that already finished (and cleared the slot
-          # in its ensure) must not be stored, or a dead task would suppress every later refresh.
+          # The task runs at once and may already be over (a factory that raises before any I/O): its ensure has
+          # cleared the field, so the finished task must not be stored again or no refresh would ever start.
           @refresh_task = task if task.alive?
           nil
+        end
+
+        # Broker trouble is retried quietly; anything else (authentication, TLS, authorization) is handed to
+        # poll through the partitions that were waiting for the metadata, and the refresh is retried with backoff.
+        def surface_refresh_failure(topics, error)
+          return if error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || Retry.retriable_error?(error)
+          @positions.states.each do |state|
+            state.error ||= error if topics.include?(state.topic)
+          end
+          @events.notify
         end
 
         def refresh_done(seq, _topics)

@@ -87,6 +87,44 @@ module Async
       def retriable? = true
     end
 
+    # --- Security errors ---
+
+    # SASL authentication failed or could not be attempted (wrong credentials, mechanism not enabled on the broker,
+    # a broker that rejected a re-authentication, an unusable token). Never retriable: repeating the same
+    # credentials cannot succeed. Carries the mechanism and broker address, never the secret.
+    class AuthenticationError < Error
+      attr_reader :mechanism, :host, :port, :code, :server_message
+
+      def initialize(message = nil, mechanism: nil, host: nil, port: nil, code: nil, server_message: nil)
+        @mechanism = mechanism
+        @host = host
+        @port = port
+        @code = code
+        @server_message = server_message
+        super(message)
+      end
+    end
+
+    # The TLS handshake failed in a way a retry cannot fix: untrusted or expired certificate, host name mismatch,
+    # no common protocol version, a rejected client certificate. Not a ConnectionError, so the producer and
+    # consumer surface it instead of retrying forever.
+    class TlsError < Error
+      attr_reader :host, :port
+
+      def initialize(message = nil, host: nil, port: nil)
+        @host = host
+        @port = port
+        super(message)
+      end
+    end
+
+    # The peer closed the connection before answering anything, which is what a broker does when the client
+    # speaks TLS to a plaintext listener or plaintext to a TLS listener. Still a ConnectionError (a restarting
+    # broker looks the same), but the message names the likely misconfiguration.
+    class SecurityProtocolMismatchError < ConnectionError
+      def initialize(message = nil, **) = super(message, request_sent: false, **)
+    end
+
     # Version negotiation found no version both sides support (or the broker lacks the API).
     class UnsupportedVersionError < Error; end
 

@@ -896,6 +896,97 @@ describe "Async::Kafka::Producer metadata_wait" do
     end
   end
 end
+describe "Async::Kafka::Producer metadata refresh failures" do
+  MetaMessages = Async::Kafka::Protocol::Messages unless defined?(MetaMessages)
+
+  def topic_error_metadata(broker, topic, code)
+    resp = MetaMessages::MetadataResponse
+    resp.new(brokers: [resp::MetadataResponseBroker.new(node_id: 1, host: "127.0.0.1", port: broker.port)],
+      topics: [resp::MetadataResponseTopic.new(name: topic, error_code: code, partitions: [])])
+  end
+
+  # A producer with one batch queued for a partition that has no leader. The block is called once the batch is
+  # queued, with a lambda that replaces what the broker answers to Metadata from then on.
+  def with_leaderless_batch(delivery_timeout:)
+    directory = FakeBroker::Directory.new({"t" => [-1]})
+    pt_run(directory: directory, idempotent: false, delivery_timeout: delivery_timeout, request_timeout: 0.1) do |producer, broker|
+      mode = :normal
+      broker.on(3) do |request|
+        case mode
+        when :normal then broker.send(:metadata, request)
+        when :unauthorized then topic_error_metadata(broker, "t", 29)
+        when :unknown then topic_error_metadata(broker, "t", 3)
+        when :garbage then FakeBroker::GarbageBody.new
+        end
+      end
+      handle = producer.produce("t", "v", partition: 0)
+      yield producer, handle, ->(value) {mode = value}
+    end
+  end
+
+  it "fails queued leaderless batches with TopicAuthorizationFailed when a successful refresh reports it" do
+    with_leaderless_batch(delivery_timeout: 1.5) do |_producer, handle, switch|
+      switch.call(:unauthorized)
+      started = pt_now
+      error = pt_outcome {handle.wait(timeout: 5)}
+      expect(error).to be_a(PK::Errors::TopicAuthorizationFailed)
+      expect(pt_now - started).to be < 1.0
+    end
+  end
+
+  it "keeps batches waiting when the refresh only says the topic is unknown (retriable)" do
+    with_leaderless_batch(delivery_timeout: 0.6) do |_producer, handle, switch|
+      switch.call(:unknown)
+      error = pt_outcome {handle.wait(timeout: 5)}
+      expect(error).to be_a(PK::DeliveryTimeoutError)
+    end
+  end
+
+  it "classifies a Protocol::DecodeError as non-retriable instead of raising NoMethodError" do
+    pt_run(topics: {"t" => 1}, idempotent: false) do |producer|
+      decode = PK::Protocol::DecodeError.new("bad metadata")
+      expect(decode.retriable?).to be == false
+      expect(producer.send(:transient?, decode)).to be == false
+    end
+  end
+
+  it "fails queued leaderless batches with the decode error when the Metadata body is garbled" do
+    with_leaderless_batch(delivery_timeout: 1.5) do |_producer, handle, switch|
+      switch.call(:garbage)
+      started = pt_now
+      error = pt_outcome {handle.wait(timeout: 5)}
+      expect(error).to be_a(PK::Protocol::DecodeError)
+      expect(pt_now - started).to be < 1.0
+    end
+  end
+
+describe "Async::Kafka::Producer metadata refresh with a failing socket_factory" do
+  it "fails the queued leaderless batch with the factory's own error instead of losing it in the refresh task" do
+    failing = false
+    factory = lambda do |host, port, connect_timeout:|
+      raise "custom factory failure" if failing
+      PK::Connection::DEFAULT_SOCKET_FACTORY.call(host, port, connect_timeout: connect_timeout)
+    end
+    directory = FakeBroker::Directory.new({"t" => [-1]})
+    pt_run(directory: directory, idempotent: false, delivery_timeout: 3, request_timeout: 0.1, socket_factory: factory) do |producer, _broker|
+      handle = producer.produce("t", "v", partition: 0)
+      failing = true # every later metadata refresh has to dial again, and the factory raises
+      started = pt_now
+      error = pt_outcome {handle.wait(timeout: 5)}
+      expect(error).to be_a(RuntimeError)
+      expect(error.message).to be(:include?, "custom factory failure")
+      expect(pt_now - started).to be < 2.0
+    end
+  end
+
+  it "classifies an error that does not answer retriable? as not transient" do
+    pt_run(topics: {"t" => 1}, idempotent: false) do |producer|
+      expect(producer.send(:transient?, RuntimeError.new("x"))).to be == false
+      expect(producer.send(:transient?, PK::ConnectFailedError.new("x"))).to be == true
+    end
+  end
+end
+end
 
 describe "Async::Kafka::Producer background metadata renewal" do
   def partitions_of_a_after(partial_refreshes:)

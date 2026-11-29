@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require_relative "group_support"
+require_relative "producer_support"
+require_relative "security_support"
 
 # async moves the transient children of a stopped task to its parent instead of stopping them; the clients watch
 # for that and shut themselves down.
@@ -9,6 +11,22 @@ describe "Clients whose creating task is stopped without close" do
 
   def expect_gone(root, broker)
     expect(ct_until(5) {kafka_tasks(root).empty? && broker.open_connections.zero?}).to be == true
+  end
+
+  it "stops a SASL client whose connections hold a re-authentication timer: no fibers, no sockets" do
+    sasl = FakeSasl.new(users: {"alice" => "alice-secret-pw"}, session_lifetime_ms: 5000)
+    FakeBroker.run(topics: {"t" => 1}, sasl: sasl) do |broker, root|
+      owner = root.async do
+        producer = PK::Producer.new(bootstrap_servers: broker.address, security_protocol: :sasl_plaintext,
+          sasl: {mechanism: :scram_sha_256, username: "alice", password: "alice-secret-pw"}, owner_check_interval: 0.05,
+          request_timeout_overhead: 2)
+        producer.produce("t", "x").wait(timeout: 5)
+        sleep
+      end
+      expect(ct_until {kafka_tasks(root).any? {|t| t.annotation.to_s.start_with?("kafka reauth")}}).to be == true
+      owner.stop
+      expect_gone(root, broker)
+    end
   end
 
   it "stops a manually assigning consumer: no fibers, no sockets" do

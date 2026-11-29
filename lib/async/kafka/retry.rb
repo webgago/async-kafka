@@ -46,9 +46,14 @@ module Async
         end
       end
 
+      # Whether `error` says it is worth another attempt. Only the library's own errors answer `retriable?`; any
+      # other StandardError (a custom socket_factory raising RuntimeError, ...) is not retriable and never raises
+      # NoMethodError when asked.
+      def self.retriable_error?(error) = error.respond_to?(:retriable?) && error.retriable?
+
       def self.retryable?(error, idempotent)
         return false if NEVER_RETRIED.any? {|klass| error.is_a?(klass)}
-        return true if error.respond_to?(:retriable?) && error.retriable?
+        return true if retriable_error?(error)
         idempotent && error.respond_to?(:maybe_delivered?) && error.maybe_delivered?
       end
 

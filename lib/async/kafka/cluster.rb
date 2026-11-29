@@ -7,6 +7,7 @@ require_relative "errors"
 require_relative "metadata"
 require_relative "connection"
 require_relative "connection_pool"
+require_relative "security"
 
 module Async
   module Kafka
@@ -52,13 +53,20 @@ module Async
       end
       private_constant :Flight
 
-      attr_reader :bootstrap_servers, :client_id, :metadata_max_age
+      attr_reader :bootstrap_servers, :client_id, :metadata_max_age, :security
 
       # `parent` is the task that owns connection reader fibers (default: the task constructing the cluster).
+      #
+      # Connection security (the same for every connection, including those to brokers found through metadata):
+      # `security:` a ready Async::Kafka::Security, or `security_protocol:` (:plaintext, :ssl, :sasl_plaintext,
+      # :sasl_ssl) with `ssl:` and `sasl:` option Hashes; see Security. An explicit `socket_factory:` replaces
+      # the socket the security protocol would build.
       def initialize(bootstrap_servers:, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
         request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: Connection::MAX_FRAME_SIZE,
-        metadata_min_age: 5, metadata_max_age: 300, clock: MONOTONIC_CLOCK, parent: Async::Task.current?)
+        metadata_min_age: 5, metadata_max_age: 300, clock: MONOTONIC_CLOCK, parent: Async::Task.current?,
+        security: nil, security_protocol: nil, ssl: nil, sasl: nil)
         @bootstrap_servers = self.class.parse_servers(bootstrap_servers).freeze
+        @security = Security.resolve(security: security, security_protocol: security_protocol, ssl: ssl, sasl: sasl)
         Connection.validate_max_in_flight!(max_in_flight)
         @client_id = client_id
         @metadata_min_age = metadata_min_age
@@ -73,7 +81,7 @@ module Async
         @pool = ConnectionPool.new do |host, port, node_id|
           Connection.new(host, port, node_id: node_id, client_id: client_id, socket_factory: socket_factory,
             connect_timeout: connect_timeout, request_timeout_overhead: request_timeout_overhead,
-            max_in_flight: max_in_flight, max_frame_size: max_frame_size, parent: parent)
+            max_in_flight: max_in_flight, max_frame_size: max_frame_size, parent: parent, security: @security)
         end
       end
 
@@ -172,6 +180,9 @@ module Async
       end
 
       def closed? = @pool.closed?
+
+      # The open connections (diagnostics).
+      def connections = @pool.connections
 
       private
 

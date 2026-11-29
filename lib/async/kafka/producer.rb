@@ -678,7 +678,7 @@ module Async
         topics.each {|topic| @refresh_started[topic] = now}
         @refresh_inflight.replace(topics)
         task = @root.async(annotation: "kafka metadata refresh") do
-          @cluster.refresh_metadata!(topics: topics, force: true)
+          fail_topics_with_errors(@cluster.refresh_metadata!(topics: topics, force: true), topics)
           @refresh_failures = 0
           @refresh_retry_at = 0
         rescue StandardError => e
@@ -689,16 +689,42 @@ module Async
           @refresh_failures += 1
           @refresh_retry_at = @clock.call + Retry.backoff(@refresh_failures, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
           Console.debug(self, "metadata refresh failed", e)
+          fail_leaderless(topics, e) unless transient?(e)
         ensure
           @refresh_inflight.clear
           @refresh_coalesced.clear
           @refresh_task = nil
           @wakeup.set
         end
-        # Async runs a child eagerly up to its first suspension: one that already finished (and cleared the slot
-        # in its ensure) must not be stored, or a dead task would suppress every later refresh.
-        @refresh_task = task if task.alive?
+        @refresh_task = task if task.alive? # it may be over already (see the consumer's fetcher)
         deadline
+      end
+
+      # Errors a later refresh may get past: broker trouble and anything marked retriable. The rest
+      # (authentication, TLS, authorization) would only repeat.
+      def transient?(error)
+        error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || Retry.retriable_error?(error)
+      end
+
+      # A refresh that succeeded can still say that a topic is not usable: its batches that wait for a leader fail
+      # with that error (TOPIC_AUTHORIZATION_FAILED, INVALID_TOPIC_EXCEPTION, ...) instead of timing out. Retriable
+      # codes (UNKNOWN_TOPIC_OR_PARTITION, LEADER_NOT_AVAILABLE) keep waiting for the topic to appear.
+      def fail_topics_with_errors(snapshot, topics)
+        topics.each do |topic|
+          code = snapshot.topics[topic]&.error_code
+          next if code.nil? || code.zero? || Errors.for_code(code).retriable?
+          fail_leaderless([topic], Errors.exception_for(code, "metadata for topic #{topic.inspect}"))
+        end
+      end
+
+      # Batches that wait for a leader whose metadata cannot be fetched fail with the reason instead of
+      # timing out as "no leader is known".
+      def fail_leaderless(topics, error)
+        @accumulator.expire_leaderless(topics) do |batch|
+          reset_producer_id(error) if batch.sequenced?
+          @accumulator.settle_batch(batch, error: error)
+        end
+        wake
       end
 
       # ---- idempotence: acquiring and renewing the producer id ----

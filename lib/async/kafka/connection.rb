@@ -1,13 +1,17 @@
 # frozen_string_literal: true
 
 require "socket"
+require "openssl"
 require "async"
 require "async/semaphore"
+require "async/condition"
+require "console"
 
 require_relative "version"
 require_relative "errors"
 require_relative "protocol"
 require_relative "versions"
+require_relative "security"
 require_relative "deadline"
 
 module Async
@@ -20,7 +24,11 @@ module Async
     # inside an Async task. A Connection is single-use: once closed, create a new one.
     #
     # `socket_factory` is called as `factory.call(host, port, connect_timeout:)` and must return an IO-like
-    # object (read(n), write, close); it is the hook for TLS later.
+    # object (read(n), write, close); the default is a TCP socket, and a `security:` with a TLS protocol supplies a
+    # factory that returns a handshaken OpenSSL::SSL::SSLSocket. With a SASL `security:` every new connection
+    # authenticates right after ApiVersions and before it is handed to anyone, and re-authenticates in place before
+    # the broker's session lifetime ends (KIP-368): requests in flight finish first, new requests wait in arrival
+    # order and are sent in that order afterwards.
     class Connection
       API_VERSIONS = 18
       UNSUPPORTED_VERSION = 35
@@ -42,7 +50,19 @@ module Async
       Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot, :write_started, :on_write)
       private_constant :Pending
 
-      attr_reader :host, :port, :node_id, :client_id, :versions
+      # A request parked during re-authentication: `go` releases it (:go or :closed), `written` tells the replay
+      # that its frame is on the wire (or that it gave up), which keeps the replay in arrival order.
+      Ticket = Struct.new(:go, :written)
+      private_constant :Ticket
+
+      # Re-authenticate after this fraction of the session lifetime (a random point in the range, as franz-go does).
+      REAUTH_FRACTION = (0.85..0.95)
+
+      # The first bytes of a TLS record (alert, handshake, application data; version 3.x): what a TLS listener says
+      # to a client that does not speak TLS, mistaken for a Kafka frame length.
+      TLS_RECORD = /\A[\x14-\x17]\x03[\x00-\x04]/n
+
+      attr_reader :host, :port, :node_id, :client_id, :versions, :session_lifetime_ms, :reauthentications
 
       # A non-positive window would make every request wait forever for a semaphore slot.
       def self.validate_max_in_flight!(value)
@@ -51,12 +71,17 @@ module Async
       end
 
       def initialize(host, port, node_id: nil, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
-        request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: MAX_FRAME_SIZE, parent: nil)
+        request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: MAX_FRAME_SIZE, parent: nil, security: nil,
+        random: Random)
         @host = host
         @port = port
         @node_id = node_id
         @client_id = client_id
-        @socket_factory = socket_factory || DEFAULT_SOCKET_FACTORY
+        @security = security
+        @socket_factory = socket_factory || security&.socket_factory || DEFAULT_SOCKET_FACTORY
+        @authenticator = security&.sasl? ? Security::Sasl::Authenticator.new(security.sasl, host: host, port: port) : nil
+        @logger = security&.logger || Console
+        @random = random
         @connect_timeout = connect_timeout
         @request_timeout_overhead = request_timeout_overhead
         @max_frame_size = max_frame_size
@@ -69,12 +94,26 @@ module Async
         @correlation_id = 0
         @ready = false
         @closed = false
+        @setup_error = nil
+        @client_closed = false
+        @frames_read = 0
+        @session_lifetime_ms = 0
+        @reauthentications = 0
+        @reauthenticating = false
+        @authenticated_at = nil
+        @reauth_deadline = nil
+        @admitted = 0
+        @parked = []
+        @drained = Async::Condition.new
+        @slot_freed = Async::Condition.new
       end
 
       def address = "#{@host}:#{@port}"
       def closed? = @closed
       def connected? = @ready && !@closed
       def in_flight = @in_flight.size
+      def authenticated? = !@authenticator.nil? && connected?
+      def reauthenticating? = @reauthenticating
 
       # Dials the broker and negotiates API versions. Idempotent; concurrent callers share one attempt.
       # If it fails the connection is closed for good.
@@ -91,10 +130,18 @@ module Async
             end
             @io = socket
             start_reader
-            @versions = negotiate_versions
+            @versions = negotiate_versions_checked
+            authenticate if @authenticator
             @ready = true
+            start_reauth_timer
           rescue Exception => error # rubocop:disable Lint/RescueException
-            terminate(setup_error(error))
+            failure = setup_error(error)
+            # What every other caller of this attempt (queued on the mutex, or arriving later) must see: the
+            # setup failure itself, not a bare "closed" (an AuthenticationError or TlsError is not retriable).
+            # The reader or the writer may have closed the connection first (a TLS 1.3 client-certificate alert
+            # arrives after the handshake): then `terminate` is a no-op, but the failure is still the setup's
+            # and must be cached too. Only a close by the client itself keeps its plain "closed" answer.
+            @setup_error = failure if terminate(failure) || !@client_closed
             raise
           end
         end
@@ -122,7 +169,7 @@ module Async
         Deadline.within(left(limit), "#{what} exceeded its #{budget}s budget while connecting") {connect}
         version ||= version_for(message.class)
         return perform(message, version, timeout, limit, budget, on_write) if response
-        send_without_response(message, version, timeout, limit, on_write)
+        send_without_response(message, version, timeout, limit, budget, on_write)
       end
 
       # Highest version of `request_class` both sides support, optionally capped.
@@ -133,6 +180,7 @@ module Async
 
       # Idempotent. Fails every request in flight with ConnectionClosedError and stops the reader fiber.
       def close
+        @client_closed = true
         terminate(ConnectionClosedError.new("connection to #{address} was closed by the client", host: @host, port: @port))
         self
       end
@@ -155,6 +203,36 @@ module Async
         @reader = parent.async(transient: true, annotation: "kafka reader #{address}") {read_loop}
       end
 
+      # A peer that closes before sending a single byte back is, most often, a listener of the other kind
+      # (TLS vs plaintext); say so, as the cause is otherwise hard to guess.
+      def negotiate_versions_checked
+        negotiate_versions
+      rescue ConnectionError => e
+        closed_early = e.is_a?(ConnectionClosedError) || e.instance_of?(ConnectionError)
+        raise unless @frames_read.zero? && closed_early && !e.is_a?(RequestTimeoutError)
+        raise SecurityProtocolMismatchError.new(mismatch_text(e), host: @host, port: @port)
+      end
+
+      def mismatch_text(error)
+        if @security&.tls?
+          "#{address} closed the connection right after the TLS handshake, before answering the first request " \
+            "(#{error.message}). The listener may not be a TLS listener, or it rejected the client certificate " \
+            "(mutual TLS); check security_protocol and the ssl: client certificate"
+        else
+          "#{address} closed the connection before answering the first request (#{error.message}). The listener " \
+            "probably expects TLS: check that security_protocol (:ssl or :sasl_ssl for a TLS listener) matches the " \
+            "broker listener"
+        end
+      end
+
+      def authenticate
+        @session_lifetime_ms = @authenticator.authenticate(@versions) do |message, version|
+          perform(message, version, nil, nil, gated: false)
+        end
+        schedule_reauthentication
+        @logger.debug("kafka #{address}") {"authenticated with SASL #{@authenticator.mechanism_name}"}
+      end
+
       def negotiate_versions
         version = ClientVersions.range(API_VERSIONS).end
         loop do
@@ -173,32 +251,43 @@ module Async
         end
       end
 
-      def perform(message, version, timeout, limit, budget = nil, on_write = nil)
+      # `gated: false` is for the SASL exchange itself, which must run while ordinary requests are held back.
+      # `limit` is the absolute end of the caller's budget (nil: none): it bounds the wait parked behind a
+      # re-authentication, the wait for an in-flight slot and the wire time together.
+      def perform(message, version, timeout, limit, budget = nil, on_write = nil, gated: true)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
         what = "#{ClientVersions.api_name(api_key)} v#{version} request to #{address}"
-        Deadline.within(left(limit), "#{what} exceeded its #{budget}s budget waiting for an in-flight slot") do
-          @semaphore.acquire
-        end
-        begin
-          raise_closed! if @closed
-          pending = Pending.new(nil, api_key, version, Protocol::Messages::REGISTRY.fetch(api_key)[:response],
-            Protocol::ResponseHeader.version_for(api_key, version), Thread::Queue.new, false, on_write)
-          deadline = deadline_for(message, timeout, limit, "#{what} exceeded its #{budget}s budget before it was sent")
-          exchange(pending, api_key, version, body, deadline)
-        ensure
-          @semaphore.release
+        admitted(gated, limit, "#{what} exceeded its #{budget}s budget parked behind a re-authentication") do |ticket|
+          Deadline.within(left(limit), "#{what} exceeded its #{budget}s budget waiting for an in-flight slot") do
+            @semaphore.acquire
+          end
+          begin
+            raise_closed! if @closed
+            pending = Pending.new(nil, api_key, version, Protocol::Messages::REGISTRY.fetch(api_key)[:response],
+              Protocol::ResponseHeader.version_for(api_key, version), Thread::Queue.new, false, on_write)
+            deadline = deadline_for(message, timeout, limit, "#{what} exceeded its #{budget}s budget before it was sent")
+            exchange(pending, api_key, version, body, deadline, ticket)
+          ensure
+            @semaphore.release
+          end
         end
       end
 
-      def send_without_response(message, version, timeout, limit, on_write = nil)
+      def send_without_response(message, version, timeout, limit, budget = nil, on_write = nil)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
-        deadline = deadline_for(message, timeout, limit, "write of #{ClientVersions.api_name(api_key)} to #{address} exceeded its budget")
+        what = "write of #{ClientVersions.api_name(api_key)} to #{address}"
         pending = Pending.new(nil, api_key, version, nil, nil, nil, false, on_write)
-        Async::Task.current.with_timeout(deadline, DeadlineExceeded) {write_request(pending, body, track: false)}
+        deadline = nil
+        admitted(true, limit, "#{what} exceeded its #{budget}s budget parked behind a re-authentication") do |ticket|
+          deadline = deadline_for(message, timeout, limit, "#{what} exceeded its #{budget}s budget before it was sent")
+          Async::Task.current.with_timeout(deadline, DeadlineExceeded) do
+            write_request(pending, body, track: false, ticket: ticket)
+          end
+        end
         nil
       rescue DeadlineExceeded
         error = RequestTimeoutError.new(
@@ -211,9 +300,9 @@ module Async
         raise error
       end
 
-      def exchange(pending, api_key, version, body, deadline)
+      def exchange(pending, api_key, version, body, deadline, ticket)
         Async::Task.current.with_timeout(deadline, DeadlineExceeded) do
-          write_request(pending, body)
+          write_request(pending, body, ticket: ticket)
           kind, value = pending.slot.pop
           raise value if kind == :error
           value
@@ -260,7 +349,7 @@ module Async
         0
       end
 
-      def write_request(pending, body, track: true)
+      def write_request(pending, body, track: true, ticket: nil)
         @write_mutex.synchronize do
           raise_closed! if @closed
           id = pending.correlation_id = next_correlation_id
@@ -273,8 +362,10 @@ module Async
             pending.write_started = true
             pending.on_write&.call
             @io.write(frame)
-          rescue IOError, SystemCallError => e
-            error = ConnectionError.new("write to #{address} failed: #{e.message}", host: @host, port: @port)
+          rescue IOError, SystemCallError, OpenSSL::SSL::SSLError => e
+            # An SSLError on an established TLS connection (a record-layer failure, a fatal alert) is a transport
+            # failure like a reset: it fails the connection, not the caller's request for good.
+            error = transport_failure("write to", e)
             terminate(error)
             raise error
           rescue Exception # rubocop:disable Lint/RescueException
@@ -283,6 +374,49 @@ module Async
             raise
           end
         end
+      ensure
+        ticket&.written&.push(true)
+      end
+
+      # Counts the request as in flight for the drain before a re-authentication; while one is under way the
+      # request waits in line first (ticket) and is released in arrival order.
+      def admitted(gated, limit, parked_message)
+        return yield(nil) unless gated
+        ticket = nil
+        counted = false
+        begin
+          ticket = park(limit, parked_message) if @reauthenticating
+          @admitted += 1
+          counted = true
+          yield ticket
+        ensure
+          ticket&.written&.push(true)
+          if counted
+            @admitted -= 1
+            @slot_freed.signal
+            @drained.signal if @admitted.zero?
+          end
+        end
+      end
+
+      # Waits for the replay to release the request, at most until `limit`: a request that runs out of budget parked
+      # leaves the line and fails with RequestTimeoutError (nothing was sent, the connection is left alone).
+      def park(limit, message)
+        ticket = Ticket.new(Thread::Queue.new, Thread::Queue.new)
+        @parked << ticket
+        begin
+          verdict = Deadline.within(left(limit), message) {ticket.go.pop}
+        rescue Exception # rubocop:disable Lint/RescueException
+          # Cancelled (or out of budget) while parked: leave the line. When the replay already released this ticket
+          # (it is no longer in the line) it is waiting for the frame to be written, so tell it nothing will come.
+          ticket.written << true unless @parked.delete(ticket)
+          raise
+        end
+        if verdict == :closed || @closed
+          ticket.written << true
+          raise_closed!
+        end
+        ticket
       end
 
       def next_correlation_id
@@ -293,8 +427,8 @@ module Async
         loop {dispatch(read_frame)}
       rescue ConnectionError => e
         terminate(e)
-      rescue IOError, SystemCallError => e
-        terminate(ConnectionError.new("read from #{address} failed: #{e.message}", host: @host, port: @port))
+      rescue IOError, SystemCallError, OpenSSL::SSL::SSLError => e
+        terminate(transport_failure("read from", e))
       rescue StandardError => e
         terminate(ConnectionError.new("unexpected #{e.class} reading from #{address}: #{e.message}",
           host: @host, port: @port))
@@ -307,6 +441,12 @@ module Async
         raise closed_by_peer("before a response frame") if prefix.nil?
         raise closed_by_peer("inside a frame length") if prefix.bytesize < 4
         length = prefix.unpack1("l>")
+        if @frames_read.zero? && prefix.match?(TLS_RECORD)
+          raise SecurityProtocolMismatchError.new(
+            "#{address} answered with what looks like a TLS record instead of a Kafka response. The listener " \
+            "expects TLS: set security_protocol to :ssl or :sasl_ssl", host: @host, port: @port
+          )
+        end
         if length > @max_frame_size
           raise FrameTooLargeError.new("#{address} sent a frame of #{length} bytes (limit #{@max_frame_size})",
             host: @host, port: @port)
@@ -316,7 +456,28 @@ module Async
         end
         payload = @io.read(length)
         raise closed_by_peer("inside a #{length}-byte frame") if payload.nil? || payload.bytesize < length
+        @frames_read += 1
         payload
+      end
+
+      # A fatal TLS alert about the certificates that arrives while the connection is being set up (TLS 1.3 reports a
+      # missing or rejected client certificate only after the handshake returned on the client) is a configuration
+      # error that no retry fixes, like the same failure inside the handshake; every other failure to read or write is
+      # a transport failure.
+      CERTIFICATE_ALERT = Regexp.union(
+        /alert (?:certificate required|bad certificate|unsupported certificate|certificate revoked)/i,
+        /alert (?:certificate expired|certificate unknown|unknown ca)/i,
+        /SSL alert number (?:42|43|44|45|46|48|116)\b/i
+      )
+      private_constant :CERTIFICATE_ALERT
+
+      def transport_failure(what, error)
+        if !@ready && error.is_a?(OpenSSL::SSL::SSLError) && error.message.match?(CERTIFICATE_ALERT)
+          return TlsError.new("#{address} rejected the TLS connection after the handshake (#{error.message}): it " \
+            "probably requires a client certificate or does not accept the one sent; check the ssl: certificate and " \
+            "key", host: @host, port: @port)
+        end
+        ConnectionError.new("#{what} #{address} failed: #{error.message}", host: @host, port: @port)
       end
 
       def closed_by_peer(where)
@@ -364,9 +525,11 @@ module Async
           copy = error.is_a?(ConnectionError) ? error.with_request_sent(pending.write_started) : error.dup
           pending.slot << [:error, copy]
         end
-        reader = @reader
+        parked, @parked = @parked, []
+        parked.each {|ticket| ticket.go << :closed}
+        current = Async::Task.current?
         begin
-          reader.stop if reader && !reader.equal?(Async::Task.current?)
+          [@reader, @reauth_task].each {|task| task.stop if task && !task.equal?(current)}
         ensure
           # Also when this fiber is itself being stopped (a cancelled request terminates its connection): the
           # socket must never stay open on a connection that is already marked closed.
@@ -375,19 +538,96 @@ module Async
         true
       end
 
+      # The re-authentication timer: one fiber owned by the connection (stopped by `terminate`).
+      def start_reauth_timer
+        return unless @authenticator && @session_lifetime_ms.positive?
+        parent = @parent || Async::Task.current
+        @reauth_task = parent.async(transient: true, annotation: "kafka reauth #{address}") {reauth_loop}
+      end
+
+      def reauth_loop
+        while @session_lifetime_ms.positive? && !@closed
+          wait = @reauth_deadline - monotonic_now
+          Async::Task.current.sleep(wait) if wait.positive? # no yield when already due: nothing slips in unauthenticated
+          reauthenticate
+        end
+      rescue StandardError => e
+        terminate(ConnectionClosedError.new("re-authentication of #{address} failed unexpectedly: #{e.class}: #{e.message}",
+          host: @host, port: @port))
+      end
+
+      # The broker's session starts when the authentication succeeds, so the next one is due a jittered fraction of
+      # the lifetime after that moment, not after whatever (replaying parked requests) happens to follow it.
+      def schedule_reauthentication
+        @authenticated_at = monotonic_now
+        @reauth_deadline = @authenticated_at + reauth_delay
+      end
+
+      def monotonic_now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+      def reauth_delay
+        low = REAUTH_FRACTION.begin
+        @session_lifetime_ms / 1000.0 * (low + @random.rand * (REAUTH_FRACTION.end - low))
+      end
+
+      # KIP-368: wait until requests in flight are answered, authenticate again on this connection, then let the
+      # requests that arrived meanwhile through, in arrival order. Any failure closes the connection (the parked
+      # requests fail with ConnectionClosedError and their callers reconnect, which authenticates from scratch).
+      def reauthenticate
+        @reauthenticating = true
+        loop do
+          @drained.wait until @admitted.zero? || @closed
+          return if @closed
+          @session_lifetime_ms = @authenticator.authenticate(@versions) do |message, version|
+            perform(message, version, nil, nil, gated: false)
+          end
+          schedule_reauthentication # before the replay: a slow replay must not push the next one past the session
+          @reauthentications += 1
+          @logger.debug("kafka #{address}") {"re-authenticated with SASL #{@authenticator.mechanism_name}"}
+          break if replay_parked
+        end
+        @reauthenticating = false
+      rescue AuthenticationError => e
+        @logger.warn("kafka #{address}") {"re-authentication failed, closing the connection: #{e.message}"}
+        terminate(e)
+      rescue ConnectionError
+        nil # perform already closed the connection
+      end
+
+      # Entries are released one at a time, each only after its frame is on the wire, so requests that arrive
+      # during the replay queue up behind the ones still waiting. A long replay (a big backlog of slow requests) must
+      # not outlast the new session: once the next re-authentication is due the replay stops, and returns false so
+      # that the caller drains what was released, authenticates again and continues with the rest. At least one
+      # entry is released per round, so the replay always makes progress. An entry is only released when a request
+      # slot is free, so that it goes out at once and the deadline is checked against the moment it is sent.
+      def replay_parked
+        released = 0
+        until @parked.empty?
+          @slot_freed.wait while @semaphore.blocking? && !@closed
+          # (a session without expiry has no deadline to respect: one re-authentication, then the whole backlog)
+          return false if released.positive? && @session_lifetime_ms.positive? && monotonic_now >= @reauth_deadline
+          ticket = @parked.shift or break # (a parked caller may have given up while we waited for a slot)
+          ticket.go << :go
+          ticket.written.pop
+          released += 1
+        end
+        true
+      end
+
       def close_quietly(io)
         io&.close
-      rescue IOError, SystemCallError
+      rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
         nil
       end
 
       def setup_error(error)
-        return error if error.is_a?(ConnectionError)
+        return error if error.is_a?(ConnectionError) || error.is_a?(AuthenticationError) || error.is_a?(TlsError)
         ConnectionClosedError.new("connection to #{address} failed during setup: #{error.class}: #{error.message}",
           host: @host, port: @port)
       end
 
       def raise_closed!
+        raise @setup_error.dup if @setup_error # the connection never became ready: say why, for every caller
         reason = @close_error ? " (#{@close_error.message})" : ""
         raise ConnectionClosedError.new("connection to #{address} is closed#{reason}", host: @host, port: @port,
           request_sent: false)

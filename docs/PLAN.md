@@ -90,7 +90,7 @@ Each runs in its own worktree under `.worktrees/`. Nothing is pushed without app
 5. Producer MVP, then idempotence. **Done** (see notes below).
 6. Consumer MVP (manual assignment, **6a done**, see notes below), then groups (classic eager protocol, **6b done**, see notes below), then `commit:` and `ordering:` plus the runner integration (**6c done**, see notes below).
 7. Runner integration and `examples/consume.rb`, tested with `--forked` and `--threaded`. **Done in 6c.**
-8. Compression, TLS and SASL.
+8. TLS and SASL (PLAIN, SCRAM, OAUTHBEARER, re-authentication). **Done** (see notes below). Compression codecs for snappy/lz4/zstd remain.
 9. KIP-848 (new group protocol), then cooperative-sticky rebalancing if needed.
 10. Transactions and admin.
 
@@ -254,6 +254,41 @@ Milestones 2 and 3 are independent and can run in parallel.
   tasks children of the calling task (Barrier without a parent), which is why the scheduler outlives the handlers.
 - Not done (remaining milestones): KIP-848, cooperative-sticky rebalancing (revokes are eager), TLS/SASL, compression
   gems (snappy/lz4/zstd), transactions and admin.
+
+### Milestone 8 notes (TLS, SASL, re-authentication)
+
+- Layout: `Security` (immutable config, `Security.resolve` turns `security:` / `security_protocol:`+`ssl:`+`sasl:` into one
+  object; `Security::Secret` masks), `Security::Tls` (`Config` builds the SSLContext, `Tls.connect` dials, handshakes
+  and verifies), `Security::Sasl` (`Config`, `Authenticator`, `Plain`, `Scram`, `OAuthBearer`). `Cluster` accepts the
+  options and hands one `Security` to every `Connection` it creates (all pool purposes and the bootstrap
+  connections), so Producer, Consumer, Processor, `Async::Kafka.consume` and the runner helpers get it through their
+  existing `**cluster_options`.
+- TLS: `OpenSSL::SSL::SSLSocket` works under the fiber scheduler of Ruby 3.4.7 + async 2.46 without any
+  `*_nonblock` code (verified: a stalled handshake does not stop other fibers; several-MB frames and pipelined
+  requests pass). Host name verification is done explicitly after the handshake (`post_connection_check`), because the
+  built-in check silently needs `hostname=` and SNI must not carry IP literals. `OP_IGNORE_UNEXPECTED_EOF` is set
+  (Kafka frames detect truncation themselves).
+- SASL runs inside `Connection#connect` after ApiVersions, under the connect mutex: concurrent callers share one
+  authentication and nobody sees the connection before it is authenticated; a failed one closes it.
+  SaslHandshake v1 (v0 refused), SaslAuthenticate v2 preferred.
+- Re-authentication: one timer fiber per authenticated connection (stopped by `terminate`); `@reauthenticating`
+  parks new requests (a `Ticket` with two queues each), the timer waits for `@admitted` to reach zero (drain), runs
+  the SASL exchange with `gated: false`, then replays the parked requests one at a time, each only after its frame
+  is written, while later arrivals keep queuing behind them (strict arrival order, also for `max_in_flight`
+  smaller than the backlog). Failure: `terminate(AuthenticationError)`; parked requests get a retriable
+  ConnectionClosedError.
+- Error design (deviation from "KafkaError family"): `AuthenticationError` and `TlsError` derive from `Error`, NOT
+  from `ConnectionError`, because every retry loop in the producer/consumer/group code retries ConnectionErrors forever.
+  `SecurityProtocolMismatchError` IS a ConnectionError (an EOF on the first read also happens when a broker restarts).
+- Bugs fixed on the way (separate commit): the producer sender retried any non-retriable `Error` raised while
+  dialing a broker until the delivery timeout; a background metadata refresh that failed for good was only logged at
+  debug level (producer: batches waited for the delivery timeout, consumer: polls waited silently). They now fail the
+  batches / surface from `poll`.
+- Verified live (apache/kafka 4.0.0, `test/integration/security/`): every protocol and mechanism including
+  OAUTHBEARER with the broker's default unsecured JWT validator, mutual TLS, wrong CA, wrong host name, protocol
+  mismatches, three or more re-authentications with a 5 s lifetime, ACL denial; see the milestone report for numbers.
+- Not done: GSSAPI, delegation tokens, SASLprep, TLS context reload, session resumption tuning, per-broker
+  overrides, OAUTHBEARER token acquisition (OIDC), `sasl_authzid` for OAUTHBEARER, compression gems, KIP-848.
 
 ## 7. Unverified
 
