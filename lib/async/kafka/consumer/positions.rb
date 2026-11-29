@@ -17,14 +17,16 @@ module Async
       # that is still in flight would no longer be valid (seek, pause, resume, revoke, the leader moved, ...), so
       # a late response is recognised and dropped.
       class PartitionState
-        attr_reader :topic, :partition, :buffer, :tp
-        attr_accessor :position, :fetch_offset, :reset_strategy, :token, :paused, :leader, :leader_epoch,
+        attr_reader :topic, :partition, :buffer, :tp, :leader
+        attr_accessor :position, :fetch_offset, :reset_strategy, :token, :paused, :leader_epoch,
           :backoff_until, :error_count, :error, :halted, :deferred, :await_epoch, :fetch_size, :unavailable_since,
           :reset_inflight, :revoked, :high_watermark, :held, :committable
 
-        # `on_buffered` is called with (self, true/false) when the buffer starts or stops holding data.
-        def initialize(topic, partition, fetch_size:, on_change: nil, on_buffered: nil)
+        # `on_buffered` is called with (self, true/false) when the buffer starts or stops holding data,
+        # `on_leader` with (self, old node, new node) when the leader changes.
+        def initialize(topic, partition, fetch_size:, on_change: nil, on_buffered: nil, on_leader: nil)
           @topic = topic
+          @on_leader = on_leader
           @partition = partition
           @tp = TopicPartition.new(topic, partition)
           @buffer = PartitionBuffer.new(on_change: on_change,
@@ -39,6 +41,14 @@ module Async
           @revoked = false
           @held = false
           @committable = false
+        end
+
+        # The broker (node id) to fetch from, or nil when unrouted.
+        def leader=(node)
+          return if @leader == node
+          previous = @leader
+          @leader = node
+          @on_leader&.call(self, previous, node)
         end
 
         def to_s = "#{topic}-#{partition}"
@@ -108,6 +118,7 @@ module Async
           @fetch_size = fetch_size
           @default_reset = default_reset
           @states = {}
+          @by_leader = {} # node => {state => true}: the partitions to fetch from that broker (ordered sets)
           @buffered = {} # the states whose buffer holds data (an ordered set), kept by the buffers' callbacks
           @order = []
           @cursor = 0
@@ -120,6 +131,11 @@ module Async
         def [](tp) = @states[tp]
         def assigned?(tp) = @states.key?(tp)
         def assignment = @order.map(&:tp)
+
+        # The states routed to broker `node`, in the order they were routed. No scan of the assignment.
+        def led_by(node) = (set = @by_leader[node]) ? set.keys : []
+        # The brokers that lead at least one assigned partition.
+        def leader_nodes = @by_leader.keys
 
         # The partitions that have data waiting for `take`, without scanning the assignment.
         def buffered_states = @buffered.keys
@@ -137,7 +153,7 @@ module Async
           wanted.each do |tp|
             next if @states.key?(tp)
             state = @states[tp] = PartitionState.new(tp.topic, tp.partition, fetch_size: @fetch_size, on_change: method(:adjust),
-              on_buffered: method(:track_buffered))
+              on_buffered: method(:track_buffered), on_leader: method(:track_leader))
             added << state
             start_unpositioned(state)
           end
@@ -216,9 +232,21 @@ module Async
           state.revoked = true
           state.buffer.clear
           @buffered.delete(state)
+          unindex_leader(state, state.leader)
           state.invalidate!
           @cursor = 0
           state
+        end
+
+        def track_leader(state, previous, node)
+          unindex_leader(state, previous)
+          (@by_leader[node] ||= {})[state] = true if node
+        end
+
+        def unindex_leader(state, node)
+          return unless node && (set = @by_leader[node])
+          set.delete(state)
+          @by_leader.delete(node) if set.empty?
         end
 
         def track_buffered(state, buffered)

@@ -231,17 +231,15 @@ module Async
         def fetchable(node_id, now, rotation)
           return [] if @positions.over_limits?(@settings.max_buffered_bytes, @settings.max_buffered_records)
           cap = @settings.max_partition_fetch_bytes
-          list = @positions.states.select do |s|
-            s.leader == node_id && s.fetchable?(now) && s.buffer.bytes < cap
-          end
+          list = @positions.led_by(node_id).select {|s| s.fetchable?(now) && s.buffer.bytes < cap}
           list.rotate(rotation % [list.size, 1].max)
         end
 
         # Seconds until a partition of `node_id` that is waiting out a backoff may fetch again (nil: nothing is).
         def idle_timeout(node_id, now)
           soonest = nil
-          @positions.states.each do |s|
-            next unless s.leader == node_id && s.fetchable?(Float::INFINITY) && s.backoff_until > now
+          @positions.led_by(node_id).each do |s|
+            next unless s.fetchable?(Float::INFINITY) && s.backoff_until > now
             wait = s.backoff_until - now
             soonest = wait if soonest.nil? || wait < soonest
           end
@@ -305,10 +303,22 @@ module Async
         end
 
         def take(max_records)
+          was_over = over_limits?
           records, touched = @positions.take(max_records)
           touched.each {|state| apply_deferred(state) if state.deferred && state.buffer.empty?}
-          wake_brokers unless touched.empty?
+          wake_after_take(touched, was_over) unless touched.empty?
           records
+        end
+
+        def over_limits? = @positions.over_limits?(@settings.max_buffered_bytes, @settings.max_buffered_records)
+
+        # Room was freed. A broker that stopped because of the global buffer limits is told when they are no longer
+        # hit; otherwise only the brokers of the partitions that were drained can have something new to fetch.
+        def wake_after_take(touched, was_over)
+          return wake_brokers if was_over && !over_limits?
+          nodes = {}
+          touched.each {|state| nodes[state.leader] = true if state.leader}
+          nodes.each_key {|node| @brokers[node]&.wake}
         end
 
         # ---- responses ----
@@ -539,8 +549,7 @@ module Async
         end
 
         def ensure_brokers
-          @positions.states.each do |state|
-            node = state.leader or next
+          @positions.leader_nodes.each do |node|
             @brokers[node] ||= BrokerFetcher.new(self, node).start(@root)
           end
         end
