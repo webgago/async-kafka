@@ -207,7 +207,7 @@ module Async
 
           def fatal!(error) = fail!(error)
 
-          # The task that created the consumer is gone (see Heartbeat): drop everything without LeaveGroup or a
+          # The task that created the consumer is gone (see OwnerWatch): drop everything without LeaveGroup or a
           # commit, so the broker's session timeout evicts the member like any dead process.
           def orphaned!
             return if @closing
@@ -215,37 +215,23 @@ module Async
               "closing it; abandoning the membership (the broker evicts it after session_timeout)")
             @closing = true
             transition!(:closed)
-            stop_heartbeat
+            stop_fibers
             @on_abandon&.call
-            @task.stop if @task && !@task.equal?(Async::Task.current?)
           end
 
           # Leaves the group (see Consumer#unsubscribe) and forgets the subscription; the member can be used again.
           def unsubscribe
-            current = Async::Task.current?
-            if @in_callback || (@task && @task.equal?(current))
+            if @in_callback || (@task && @task.equal?(Async::Task.current?))
               raise StateError, "unsubscribe cannot be called from a rebalance callback"
             end
             return if @mode == :none || @closing
             mode = @mode
-            stop_heartbeat
-            midway = MIDWAY_STATES.include?(@state)
-            task = @task
-            @task = nil
-            task&.stop
-            @coordinator.drop_connection! if midway
+            stop_fibers(drop_connection: true, forget_task: true)
             begin
               Async::Task.current.with_timeout(@group.close_timeout, CallbackTimeout) do
-                partitions = @fetcher.positions.assignment
-                close_callback = membership_lost? ? :on_lost : :on_revoked
-                joined = mode == :manual || (COMMIT_STATES.include?(@state) && @generation >= 0)
-                unless partitions.empty?
-                  @fetcher.hold(partitions)
-                  run_callback_for_close(partitions, close_callback) if mode == :subscribed && joined && @state != :rebalancing
-                  commit_on_revoke if joined
-                  @fetcher.revoke(partitions)
-                  @committer.forget(partitions)
-                end
+                joined = joined?(mode)
+                give_up_assignment(callback: (closing_callback if mode == :subscribed && joined && @state != :rebalancing),
+                  commit: joined && @group.enable_auto_commit, check_closing: false)
                 leave_group("the consumer unsubscribed", closing: true) if mode == :subscribed && !@member_id.empty?
               end
             rescue CallbackTimeout
@@ -272,11 +258,7 @@ module Async
             @closing = true
             return unless Async::Task.current?
             @wakeup.set
-            in_member = @task && @task.equal?(Async::Task.current?)
-            stop_heartbeat
-            midway = MIDWAY_STATES.include?(@state)
-            @task.stop unless in_member || @task.nil?
-            @coordinator.drop_connection! if midway && !in_member
+            stop_fibers(drop_connection: true)
             final_steps(commit, deadline)
           ensure
             transition!(:closed) if @closing && @state != :failed
@@ -291,9 +273,7 @@ module Async
             @closing = true
             transition!(:closed) unless @state == :failed
             @wakeup.set
-            stop_heartbeat
-            task = @task
-            task.stop if task && !task.equal?(Async::Task.current?)
+            stop_fibers
           end
 
           def describe_state
@@ -368,13 +348,7 @@ module Async
           def auto_commit(now)
             return unless @group.enable_auto_commit && now >= @next_commit_at
             @next_commit_at = now + @group.auto_commit_interval
-            offsets = @committer.changed(@fetcher.committable_positions)
-            return if offsets.empty?
-            @committer.commit(offsets)
-          rescue CommitFailedError => e
-            Console.warn(self, "auto-commit failed: #{e.message}")
-          rescue Error => e
-            Console.warn(self, "auto-commit of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
+            safe_commit("auto-commit")
           end
 
           # A subscribed topic that gained partitions (or appeared) needs a new assignment.
@@ -419,7 +393,7 @@ module Async
             Console.warn(self, "group #{@group.group_id.inspect}: poll was not called for #{@group.max_poll_interval}s " \
               "(max_poll_interval); leaving the group, it is rejoined by the next poll")
             transition!(:rebalancing)
-            revoke_assignment(lost: false)
+            give_up_assignment(callback: :on_revoked, commit: @group.enable_auto_commit)
             stop_heartbeat
             leave_group("consumer poll timeout has expired")
             reset_identity
@@ -436,38 +410,42 @@ module Async
             @rejoin_reason = nil
             transition!(:rebalancing)
             lost = reason == :lost
-            revoke_assignment(lost: lost)
+            give_up_assignment(callback: lost ? :on_lost : :on_revoked, commit: !lost && @group.enable_auto_commit)
             reset_identity if lost
             join_and_sync
           end
 
-          def revoke_assignment(lost:)
+          # Gives the assigned partitions up: stops fetching them, runs `callback` (:on_revoked, :on_lost or nil),
+          # commits what was delivered (`commit`) and, with `release`, drops them from the fetcher and the committer
+          # (a closing member keeps them: the fetcher closes next). `check_closing` ends the member fiber when the
+          # callback closed the consumer.
+          def give_up_assignment(callback:, commit:, release: true, check_closing: true)
             partitions = @fetcher.positions.assignment
             return if partitions.empty?
-            @fetcher.hold(partitions)
-            if lost
-              run_callback(:on_lost, partitions)
-            else
-              run_callback(:on_revoked, partitions)
-              commit_on_revoke
-            end
+            @fetcher.hold(partitions) if release || callback
+            invoke_callback(callback, partitions, check_closing: check_closing) if callback
+            safe_commit(release ? "commit before the rebalance" : "commit while closing") if commit
+            return unless release
             @fetcher.revoke(partitions)
             @committer.forget(partitions)
           end
 
-          # Like Java, only with enable_auto_commit: an application that commits itself commits what it processed
-          # (typically from its on_revoked callback, which runs first).
-          def commit_on_revoke
-            return unless @group.enable_auto_commit
+          # Commits what was delivered and changed. A failure is only logged: `context` names the occasion.
+          def safe_commit(context)
             offsets = @committer.changed(@fetcher.committable_positions)
             return if offsets.empty?
             @committer.commit(offsets)
           rescue CommitFailedError => e
-            Console.warn(self, "commit before the rebalance of group #{@group.group_id.inspect} failed: #{e.message}")
+            Console.warn(self, "#{context} of group #{@group.group_id.inspect} failed: #{e.message}")
           rescue Error => e
-            Console.warn(self, "commit before the rebalance of group #{@group.group_id.inspect} failed: " \
-              "#{e.class}: #{e.message}")
+            Console.warn(self, "#{context} of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
           end
+
+          # The callback that tells the application how its partitions end: :on_lost when the membership is gone.
+          def closing_callback = membership_lost? ? :on_lost : :on_revoked
+
+          # Whether the member holds an assignment it can commit under (a manual one always).
+          def joined?(mode = @mode) = mode == :manual || (COMMIT_STATES.include?(@state) && @generation >= 0)
 
           def reset_identity
             @lost = false
@@ -654,7 +632,7 @@ module Async
             now = @clock.call
             @next_commit_at = now + @group.auto_commit_interval
             @next_check_at = now + @group.metadata_check_interval
-            run_callback(:on_assigned, partitions)
+            invoke_callback(:on_assigned, partitions)
             return if membership_lost? # lost during on_assigned: stay held, the rebalance runs on_lost
             @fetcher.release(partitions)
           end
@@ -713,12 +691,25 @@ module Async
             heartbeat.stop
           end
 
+          # Stops the heartbeat and the member fiber (unless this is that fiber); `drop_connection` also closes the
+          # coordinator connection when the fiber was in the middle of a join, `forget_task` lets `start` begin again.
+          def stop_fibers(drop_connection: false, forget_task: false)
+            stop_heartbeat
+            midway = MIDWAY_STATES.include?(@state)
+            task = @task
+            @task = nil if forget_task
+            in_member = task && task.equal?(Async::Task.current?)
+            task.stop unless in_member || task.nil?
+            @coordinator.drop_connection! if drop_connection && midway && !in_member
+          end
+
           # ---- callbacks ----
 
-          def run_callback(name, partitions)
-            callback = @callbacks[name]
-            return unless callback
-            @in_callback = true
+          # Runs one callback with the partitions, bounded by rebalance_timeout; it raising or timing out is only
+          # logged. `check_closing` ends the member fiber when the callback closed the consumer.
+          def invoke_callback(name, partitions, check_closing: true)
+            callback = @callbacks[name] or return
+            @in_callback = true # the callback must not unsubscribe (that would run it again)
             begin
               Async::Task.current.with_timeout(@group.rebalance_timeout, CallbackDeadline) {callback.call(partitions.dup)}
             rescue CallbackDeadline
@@ -731,7 +722,7 @@ module Async
             ensure
               @in_callback = false
             end
-            check_closing!
+            check_closing! if check_closing
           end
 
           def check_closing!
@@ -773,47 +764,19 @@ module Async
             raise CallbackTimeout if left <= 0 # the earlier steps of close used all of close_timeout
             Async::Task.current.with_timeout(left, CallbackTimeout) do
               if @mode == :subscribed
-                joined = COMMIT_STATES.include?(@state) && @generation >= 0
-                partitions = @fetcher.positions.assignment
+                joined = joined?
                 # (a rebalance in progress already ran on_revoked)
-                if joined && !partitions.empty? && !@in_callback && @state != :rebalancing
-                  @fetcher.hold(partitions)
-                  # membership already lost (e.g. heartbeat loss while housekeeping): the partitions are no longer ours
-                  run_callback_for_close(partitions, membership_lost? ? :on_lost : :on_revoked)
-                end
-                commit_now if commit && joined
+                callback = closing_callback if joined && !@in_callback && @state != :rebalancing
+                give_up_assignment(callback: callback, commit: commit && joined, release: false, check_closing: false)
                 leave_group("the consumer is closing", closing: true) unless @member_id.empty?
                 reset_identity
               elsif commit
-                commit_now
+                give_up_assignment(callback: nil, commit: true, release: false)
               end
             end
           rescue CallbackTimeout
             Console.warn(self, "closing group #{@group.group_id.inspect} took longer than close_timeout " \
               "(#{@group.close_timeout}s); giving up")
-          end
-
-          def run_callback_for_close(partitions, name = :on_revoked)
-            callback = @callbacks[name] or return
-            @in_callback = true # the callback must not unsubscribe (that would run it again)
-            Async::Task.current.with_timeout(@group.rebalance_timeout, CallbackDeadline) {callback.call(partitions.dup)}
-          rescue CallbackDeadline
-            Console.warn(self, "#{name} callback took longer than rebalance_timeout during close")
-          rescue CallbackTimeout
-            raise # the outer close_timeout deadline, not this callback's own
-          rescue StandardError => e
-            Console.warn(self, "#{name} callback raised #{e.class}: #{e.message}", e)
-          ensure
-            @in_callback = false
-          end
-
-          def commit_now
-            offsets = @committer.changed(@fetcher.committable_positions)
-            @committer.commit(offsets) unless offsets.empty?
-          rescue CommitFailedError => e
-            Console.warn(self, "commit while closing group #{@group.group_id.inspect} failed: #{e.message}")
-          rescue Error => e
-            Console.warn(self, "commit while closing group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
           end
 
           def fail!(error)
