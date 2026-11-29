@@ -76,6 +76,7 @@ module Async
             @coordinator = coordinator
             @committer = committer
             @settings = settings
+            @backoff = Retry::Backoff.from(settings)
             @group = group
             @parent = parent
             @on_abandon = on_abandon
@@ -478,8 +479,7 @@ module Async
           end
 
           def pause(failures)
-            sleep(Retry.backoff(failures, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2,
-              @settings.random))
+            sleep(@backoff.delay(failures))
           end
 
           def join_group

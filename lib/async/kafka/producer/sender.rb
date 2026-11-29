@@ -292,8 +292,7 @@ module Async
             fail_batch(batch, error, applied: :unknown)
             return
           end
-          batch.retry_at = clock + Retry.backoff(batch.attempts, @producer.retry_backoff, @producer.retry_backoff_max,
-            2, 0.2, @producer.random)
+          batch.retry_at = clock + @producer.backoff.delay(batch.attempts)
           accumulator.requeue(batch)
           @producer.request_refresh([batch.topic], sent_at: batch.sent_at) if refresh
           @producer.wake

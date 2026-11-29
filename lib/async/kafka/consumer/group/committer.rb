@@ -43,6 +43,7 @@ module Async
             @closed = closed
             @coordinator = coordinator
             @settings = settings
+            @backoff = Retry::Backoff.from(settings)
             @identity = identity
             @on_membership_error = on_membership_error
             @committed = {}
@@ -110,7 +111,7 @@ module Async
               return stored if pending.empty?
               last_error = error
               attempt += 1
-              delay = Retry.backoff(attempt, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2, @settings.random)
+              delay = @backoff.delay(attempt)
               if @settings.clock.call - started + delay > timeout
                 raise error || Error.new("committing offsets of group #{group_id.inspect} did not complete in #{timeout}s")
               end
@@ -144,7 +145,7 @@ module Async
                 raise unless e.transient?
                 last_error = e
                 attempt += 1
-                delay = Retry.backoff(attempt, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2, @settings.random)
+                delay = @backoff.delay(attempt)
                 raise e if @settings.clock.call - started + delay > timeout
                 sleep(delay)
                 check_open!("the consumer was closed before the read of the committed offsets finished")

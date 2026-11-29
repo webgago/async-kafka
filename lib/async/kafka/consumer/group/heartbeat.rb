@@ -29,6 +29,7 @@ module Async
           def initialize(coordinator:, settings:, group:, identity:, handler:)
             @coordinator = coordinator
             @settings = settings
+            @backoff = Retry::Backoff.from(settings)
             @group = group
             @identity = identity
             @handler = handler
@@ -82,8 +83,7 @@ module Async
                 # a retry delay.
                 return @handler.lost!(:session_timeout) if @clock.call - @last_success >= @group.session_timeout
                 failures += 1
-                delay = Retry.backoff(failures, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2,
-                  @settings.random)
+                delay = @backoff.delay(failures)
                 # Not past the end of the session: the next pass reports the loss.
                 sleep([delay, [@group.session_timeout - (@clock.call - @last_success), 0].max].min)
               else

@@ -64,8 +64,8 @@ module Async
       private_constant :ACKS_UNSET
 
       # @api private -- read by the sender fibers.
-      attr_reader :cluster, :accumulator, :idempotence, :clock, :random, :acks, :retries, :request_timeout,
-        :retry_backoff, :retry_backoff_max, :retry_ambiguous, :max_in_flight, :max_request_bytes, :partition_limit,
+      attr_reader :cluster, :accumulator, :idempotence, :clock, :backoff, :acks, :retries, :request_timeout,
+        :retry_ambiguous, :max_in_flight, :max_request_bytes, :partition_limit,
         :delivery_timeout
 
       def self.open(**options)
@@ -154,6 +154,7 @@ module Async
         @partition_limit = @idempotent ? max_in_flight : 1
         @clock = clock
         @random = random
+        @backoff = Retry::Backoff.new(initial: retry_backoff, maximum: retry_backoff_max, random: random)
         @partitioner = partitioner || Partitioner::Default.new
         raise ConfigError, "partitioner must respond to call" unless @partitioner.respond_to?(:call)
 
@@ -512,7 +513,7 @@ module Async
             raise unavailable_error(topic, last_error)
           end
           attempt += 1
-          delay = Retry.backoff(attempt, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
+          delay = @backoff.delay(attempt)
           raise unavailable_error(topic, last_error) if @clock.call + delay > deadline
           sleep(delay)
         end
@@ -633,7 +634,7 @@ module Async
         elsif now >= @leaderless_refresh_at
           leaderless.each {|topic| @refresh_topics << topic}
           @leaderless_attempts += 1
-          @leaderless_refresh_at = now + Retry.backoff(@leaderless_attempts, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
+          @leaderless_refresh_at = now + @backoff.delay(@leaderless_attempts)
         end
         deadline = @leaderless_refresh_at unless leaderless.empty?
 
@@ -677,7 +678,7 @@ module Async
           previous.each {|topic, started| started ? @refresh_started[topic] = started : @refresh_started.delete(topic)}
           @refresh_deferred.merge(@refresh_coalesced)
           @refresh_failures += 1
-          @refresh_retry_at = @clock.call + Retry.backoff(@refresh_failures, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
+          @refresh_retry_at = @clock.call + @backoff.delay(@refresh_failures)
           Console.debug(self, "metadata refresh failed", e)
           fail_leaderless(topics, e) unless transient?(e)
         ensure
@@ -774,7 +775,7 @@ module Async
             return fatal!(self.class.fatal_error("InitProducerId failed: #{error.message}#{hint}", error))
           end
           attempt += 1
-          sleep(Retry.backoff(attempt, @retry_backoff, @retry_backoff_max, 2, 0.2, @random))
+          sleep(@backoff.delay(attempt))
         end
       end
 

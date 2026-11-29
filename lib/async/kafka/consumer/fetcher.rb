@@ -44,6 +44,7 @@ module Async
         def initialize(cluster:, settings:, parent:)
           @cluster = cluster
           @settings = settings
+          @backoff = Retry::Backoff.from(settings)
           @clock = settings.clock
           @positions = Positions.new(fetch_size: settings.max_partition_fetch_bytes,
             default_reset: settings.auto_offset_reset)
@@ -402,8 +403,7 @@ module Async
         end
 
         def backoff(state)
-          Retry.backoff(state.error_count, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2,
-            @settings.random)
+          @backoff.delay(state.error_count)
         end
 
         # A request for `state` failed. Errors that may mean the leader moved (every retriable one, and
@@ -486,8 +486,7 @@ module Async
           if now >= @unavailable_refresh_at
             @refresh_topics.merge(missing)
             @unavailable_attempts += 1
-            @unavailable_refresh_at = now + Retry.backoff(@unavailable_attempts, @settings.retry_backoff,
-              @settings.retry_backoff_max, 2, 0.2, @settings.random)
+            @unavailable_refresh_at = now + @backoff.delay(@unavailable_attempts)
           end
           @unavailable_refresh_at
         end
@@ -533,8 +532,7 @@ module Async
             Console.debug(self, "metadata refresh failed", e)
             surface_refresh_failure(topics, e)
             @refresh_failures += 1
-            @refresh_not_before = clock + Retry.backoff(@refresh_failures, @settings.retry_backoff,
-              @settings.retry_backoff_max, 2, 0.2, @settings.random)
+            @refresh_not_before = clock + @backoff.delay(@refresh_failures)
             @refresh_topics.merge(topics)
           ensure
             @refresh_task = nil

@@ -32,6 +32,7 @@ module Async
           @api_timeout = api_timeout
           @clock = clock
           @random = random
+          @backoff = Retry::Backoff.new(initial: retry_backoff, maximum: retry_backoff_max, random: random)
         end
 
         # Closes the connections of this object (see `request`), failing whatever is still in flight on them.
@@ -114,7 +115,7 @@ module Async
             end
             break if pending.empty?
             attempt += 1
-            delay = Retry.backoff(attempt, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
+            delay = @backoff.delay(attempt)
             if @clock.call + delay > deadline
               raise last_error || Error.new("ListOffsets did not complete within #{@api_timeout}s")
             end
