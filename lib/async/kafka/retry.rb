@@ -97,7 +97,8 @@ module Async
       # * :retry      sleep, then try again (error becomes `last_error`);
       # * :retry_now  try again without sleeping and without `on_retry`;
       # * :raise      raise the error as it is;
-      # * :timeout    treat it as the end of time right now.
+      # * :timeout    treat it as the end of time right now (the error itself is not remembered: `timeout` is given
+      #               the error of the attempt before).
       # A block that has no error to raise (but is not done) raises Retry::Again, optionally with the error to
       # remember; Again is always retried like :retry.
       #
@@ -120,8 +121,8 @@ module Async
           rescue StandardError => error
             verdict = classify.call(error, attempt)
             raise unless verdict != :raise
+            raise timeout.call(last_error) if verdict == :timeout
             last_error = error
-            raise timeout.call(error) if verdict == :timeout
             raise ArgumentError, "classify answered #{verdict.inspect}, not :retry, :retry_now, :raise or :timeout" unless
               %i[retry retry_now].include?(verdict)
           end

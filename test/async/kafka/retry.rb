@@ -269,11 +269,12 @@ describe "Async::Kafka::Retry.until_deadline" do
     expect(time.sleeps).to be == []
   end
 
-  it "lets classify call the expiry on the spot" do
+  it "lets classify call the expiry on the spot, reporting the error of the attempt before" do
+    classify = ->(error, _attempt) {error.is_a?(IOError) ? :timeout : :retry}
     expect do
-      loop_until(10, classify: ->(_e, _attempt) {:timeout}, timeout: ->(last) {last}) {raise retriable}
+      loop_until(10, classify: classify, timeout: ->(last) {last}) {|attempt| raise(attempt == 1 ? retriable : IOError, "x")}
     end.to raise_exception(AKR::KafkaError)
-    expect(time.sleeps).to be == []
+    expect(time.sleeps).to be == [1]
   end
 
   it "retries without sleeping on :retry_now" do

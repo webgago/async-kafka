@@ -491,31 +491,28 @@ module Async
       # stop waiting for it when the budget is gone.
       def wait_for_topic(topic)
         deadline = @clock.call + @metadata_wait
-        attempt = 0
-        last_error = nil
-        loop do
-          check_open!
-          begin
-            snapshot = refresh_topic(topic, deadline, first: attempt.zero?)
-            info = snapshot.topics[topic]
-            if usable?(info)
-              @known_topics << topic
-              return info
-            end
-            code = info ? info.error_code : Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
-            last_error = Errors.exception_for(code.zero? ? Errors::Code::LEADER_NOT_AVAILABLE : code, "topic #{topic.inspect} is not available")
-            raise last_error unless last_error.retriable?
-          # Not `rescue Error` + transient?: a KafkaError raised by the refresh (even a retriable one) must propagate,
-          # only transport failures are waited out here.
-          rescue ConnectionError, NoBrokerAvailableError => e
-            last_error = e
-          rescue MetadataWaitExceeded
-            raise unavailable_error(topic, last_error)
+        # Not `rescue Error` + transient?: a KafkaError raised by the refresh (even a retriable one) must propagate,
+        # only transport failures are waited out here.
+        classify = lambda do |error, _attempt|
+          case error
+          when ConnectionError, NoBrokerAvailableError then :retry
+          when MetadataWaitExceeded then :timeout
+          else :raise
           end
-          attempt += 1
-          delay = @backoff.delay(attempt)
-          raise unavailable_error(topic, last_error) if @clock.call + delay > deadline
-          sleep(delay)
+        end
+        Retry.until_deadline(deadline, backoff: @backoff, classify: classify, clock: @clock,
+          timeout: ->(last_error) {unavailable_error(topic, last_error)}) do |attempt|
+          check_open!
+          snapshot = refresh_topic(topic, deadline, first: attempt == 1)
+          info = snapshot.topics[topic]
+          if usable?(info)
+            @known_topics << topic
+            next info
+          end
+          code = info ? info.error_code : Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
+          error = Errors.exception_for(code.zero? ? Errors::Code::LEADER_NOT_AVAILABLE : code, "topic #{topic.inspect} is not available")
+          raise error unless error.retriable?
+          raise Retry::Again.new(error)
         end
       end
 
