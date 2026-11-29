@@ -7,6 +7,21 @@ to earlier unpublished drafts, not to a released version.
 
 ## Unreleased
 
+### Added
+
+- **Admin: `list_groups`, `describe_group`, `delete_group` and `describe_configs`.** Typed results
+  (`Admin::GroupInfo`, `GroupDescription`, `GroupMember`, `ConfigEntry`). Group requests go to the group's
+  coordinator (FindCoordinator, looked up again when it moves), `list_groups` asks every broker. The
+  `DescribeGroups`, `ListGroups` and `DeleteGroups` messages are now generated (Kafka 4.0.0).
+
+### Changed
+
+- **`Admin` is built like `Producer` and `Consumer`**: it reads `KAFKA_BOOTSTRAP_SERVERS` when neither
+  `bootstrap_servers:` nor `cluster:` is given, validates its options against a schema (`Admin::OPTIONS`, with a
+  "did you mean" hint for a misspelling) and is listed in `docs/OPTIONS.md`. New options: `retry_backoff:` and
+  `retry_backoff_max:` (used for the coordinator lookups of group calls). The messages of an invalid
+  `request_timeout:` or `metadata_wait:` changed.
+
 ## 0.2.0 (not yet released)
 
 The first release. In short:

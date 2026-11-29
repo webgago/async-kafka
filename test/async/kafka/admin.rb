@@ -47,6 +47,100 @@ describe "Async::Kafka::Admin" do
       end
     end
 
+    def with_env(value)
+      saved = ENV["KAFKA_BOOTSTRAP_SERVERS"]
+      value.nil? ? ENV.delete("KAFKA_BOOTSTRAP_SERVERS") : ENV["KAFKA_BOOTSTRAP_SERVERS"] = value
+      yield
+    ensure
+      saved.nil? ? ENV.delete("KAFKA_BOOTSTRAP_SERVERS") : ENV["KAFKA_BOOTSTRAP_SERVERS"] = saved
+    end
+
+    it "takes the bootstrap servers from KAFKA_BOOTSTRAP_SERVERS when none or a cluster are given" do
+      with_env("one.invalid:9092,two.invalid:9093") do
+        Sync do
+          admin = PK::Admin.new
+          expect(admin.cluster.bootstrap_servers).to be == [["one.invalid", 9092], ["two.invalid", 9093]]
+          admin.close
+          explicit = PK::Admin.new(bootstrap_servers: "three.invalid:9094")
+          expect(explicit.cluster.bootstrap_servers).to be == [["three.invalid", 9094]]
+          explicit.close
+        end
+      end
+    end
+
+    it "names the environment variable when nothing gives the servers (an empty value counts as unset)" do
+      [nil, ""].each do |value|
+        with_env(value) do
+          Sync do
+            expect {PK::Admin.new}.to raise_exception(PK::ConfigError, message: be(:include?, "KAFKA_BOOTSTRAP_SERVERS"))
+          end
+        end
+      end
+    end
+
+    it "rejects an unknown option with a did-you-mean hint naming Admin" do
+      Sync do
+        error = pt_outcome {PK::Admin.new(bootstrap_servers: "127.0.0.1:1", request_timout: 5)}
+        expect(error).to be_a(PK::ConfigError)
+        expect(error.message).to be(:include?, "for Admin")
+        expect(error.message).to be(:include?, "did you mean request_timeout:")
+        expect(pt_outcome {PK::Admin.new(bootstrap_servers: "127.0.0.1:1", connect_timout: 5)}.message).to be(:include?, "connect_timeout:")
+      end
+    end
+
+    it "checks the values of its options and names the option" do
+      Sync do
+        {request_timeout: 0, metadata_wait: -1, retry_backoff: "x", retry_backoff_max: 0}.each do |name, value|
+          error = pt_outcome {PK::Admin.new(bootstrap_servers: "127.0.0.1:1", name => value)}
+          expect(error).to be_a(PK::ConfigError)
+          expect(error.message).to be(:include?, name.to_s)
+        end
+      end
+    end
+
+    it "passes the cluster's own options and client_id on to the cluster it creates, and ignores them with cluster:" do
+      Sync do
+        admin = PK::Admin.new(bootstrap_servers: "127.0.0.1:1", metadata_min_age: 7, client_id: "mine")
+        expect(admin.cluster.metadata_min_age).to be == 7
+        expect(admin.cluster.client_id).to be == "mine"
+        admin.close
+        default = PK::Admin.new(bootstrap_servers: "127.0.0.1:1")
+        expect(default.cluster.client_id).to be == "async-kafka-admin"
+        default.close
+        cluster = PK::Cluster.new(bootstrap_servers: "127.0.0.1:1")
+        given = PK::Admin.new(cluster: cluster, metadata_min_age: 99)
+        expect(given.cluster.equal?(cluster)).to be == true
+        expect(cluster.metadata_min_age).to be == 5
+        given.close
+        cluster.close
+      end
+    end
+
+    it "is declared in the options reference with its own defaults" do
+      expect(PK::Admin::OPTIONS.default(:request_timeout)).to be == 30
+      expect(PK::Admin::OPTIONS.default(:metadata_wait)).to be == 30
+      expect(PK::Admin::OPTIONS.default(:client_id)).to be == "async-kafka-admin"
+      expect(File.read(File.expand_path("../../../docs/OPTIONS.md", __dir__))).to be(:include?, "Async::Kafka::Admin.new(")
+    end
+
+    it "uses retry_backoff for the coordinator lookups of a group call" do
+      FakeBroker.run(topics: {}) do |broker|
+        directory = broker.directory
+        directory.add_group("g", coordinator: 1)
+        PK::Admin.open(bootstrap_servers: broker.address, retry_backoff: 0.01, retry_backoff_max: 0.02, **ad_options) do |admin|
+          broker.on(15) do |request|
+            PK::Protocol::Messages::DescribeGroupsResponse.new(groups: [
+              PK::Protocol::Messages::DescribeGroupsResponse::DescribedGroup.new(error_code: 14, group_id: request.message.groups.first)
+            ])
+          end
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          expect(pt_outcome {admin.describe_group("g")}).to be_a(PK::Errors::CoordinatorLoadInProgress)
+          expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.25 # default backoff would take 0.3s
+          expect(broker.requests_for(15).size).to be == PK::Admin::GROUP_ATTEMPTS
+        end
+      end
+    end
+
     it "refuses calls outside a reactor" do
       admin = nil
       FakeBroker.run(topics: {}) do |broker|

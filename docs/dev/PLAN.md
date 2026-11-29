@@ -52,8 +52,8 @@ reshaped the code after 0.0.1 is [`RECOMMENDATIONS.md`](RECOMMENDATIONS.md).
    stay at the head of the queue.
 5. **Consumer**: one fetch fiber per broker, at most one fetch outstanding, backpressure from handlers. Group
    coordination with the heartbeat in its own fiber. Pause and resume per partition.
-6. **Admin**: basic topic and group calls. **Today:** `Admin` creates, lists and deletes topics; group calls and the rest
-   are not built (B-36, B-37).
+6. **Admin**: basic topic and group calls. **Today:** `Admin` creates, lists and deletes topics, lists, describes and deletes
+   groups and reads topic and broker configs; the rest is not built (B-37).
 
 API versions to target (confirmed against the JSON definitions and fixed in `ClientVersions::PREFERRED_MAX`,
 `lib/async/kafka/versions.rb`): Metadata v12, Produce up to v11 (v13 needs Kafka 4.1+ brokers), Fetch v12, JoinGroup v7,
@@ -113,8 +113,8 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
 9. KIP-848 (new group protocol), then cooperative-sticky rebalancing if needed. **Not built** (B-18, B-19).
 10. Transactions and admin, now two items:
     - 10a. Producer transactions. **Not built** (B-12).
-    - 10b. Admin. **Partial:** `Admin` creates, lists and deletes topics (`lib/async/kafka/admin.rb`); the rest is
-      B-36 to B-38.
+    - 10b. Admin. **Partial:** `Admin` creates, lists and deletes topics, lists, describes and deletes groups and reads
+      configs (`lib/async/kafka/admin.rb`); the rest is B-37 (B-36 and B-38 are done).
 
 ### Milestone 4 notes
 

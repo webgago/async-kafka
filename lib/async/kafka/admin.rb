@@ -3,6 +3,8 @@
 require "async"
 
 require_relative "errors"
+require_relative "options"
+require_relative "client_lifecycle"
 require_relative "cluster"
 require_relative "producer"
 require_relative "retry"
@@ -26,6 +28,8 @@ module Async
     # Group requests go to the group's coordinator (FindCoordinator, looked up again when it moves), `list_groups`
     # asks every broker.
     class Admin
+      include ClientLifecycle
+
       # `partitions` is the partition count.
       TopicInfo = Data.define(:name, :partitions, :internal)
 
@@ -55,39 +59,43 @@ module Async
       # What Consumer::Group::Coordinator reads from its settings.
       CoordinatorSettings = Struct.new(:logger, :retry_backoff, :retry_backoff_max, :clock, :random)
       GROUP_ATTEMPTS = 3
+
+      # The options of an Admin (docs/OPTIONS.md lists them). The Cluster's own options (connect_timeout:,
+      # security_protocol:, ...) are accepted as well and passed on to the Cluster the admin creates.
+      OPTIONS = Options::Schema.new("Admin").tap do |schema|
+        schema.option :client_id, default: "async-kafka-admin", unit: "string", java: "client.id",
+          doc: "sent to the brokers in every request"
+        schema.import Options::COMMON, :request_timeout, :retry_backoff, :retry_backoff_max, :metadata_wait, :clock,
+          :random, :logger
+        schema.amend :request_timeout, doc: "how long the broker may take to carry out one request"
+        schema.amend :retry_backoff, doc: "first delay before the coordinator of a group is looked up again " \
+          "(jittered, exponential up to retry_backoff_max)"
+        schema.amend :metadata_wait, default: 30,
+          doc: "how long `create_topic` and `delete_topic` wait for the change to show in the metadata; the call then fails with the topic's own error"
+      end
       # The group errors that mean "the coordinator is not ready or has moved": look it up again and send once more.
       COORDINATOR_TROUBLE = Consumer::Group::Codes::COORDINATOR_TROUBLE
 
-      def self.open(**options)
-        admin = new(**options)
-        begin
-          yield admin
-        ensure
-          admin.close
-        end
-      end
-
       attr_reader :cluster
 
-      # Either `bootstrap_servers:` ("host:port,host:port" or an Array) or an existing `cluster:` (which the admin
-      # then does not close). Unknown options (request_timeout_overhead:, security_protocol:, ...) go to the Cluster.
+      # Either `bootstrap_servers:` ("host:port,host:port" or an Array; with neither it is read from
+      # ENV["KAFKA_BOOTSTRAP_SERVERS"]) or an existing `cluster:` (which the admin then does not close). The options
+      # are those of OPTIONS (docs/OPTIONS.md lists them with their units and defaults) plus the Cluster's own
+      # (request_timeout_overhead:, connect_timeout:, security_protocol:, ..., see Cluster::OPTIONS), which go to the
+      # Cluster; they are ignored when combined with `cluster:`. An unknown option raises ConfigError (with a "did
+      # you mean" hint). `clock:`, `random:` and `logger:` are @api private test hooks.
       #
       # request_timeout::  seconds the broker may take to carry out one request (default 30)
       # metadata_wait::    seconds `create_topic` and `delete_topic` wait for the change to show in the metadata
       #                    (default 30); the call fails with the topic's own error when it does not
-      def initialize(bootstrap_servers: nil, cluster: nil, client_id: "async-kafka-admin", request_timeout: 30,
-        metadata_wait: 30, **cluster_options)
-        raise ReactorRequiredError, "Async::Kafka::Admin must be created inside an Async reactor (Sync { ... })" unless
-          Async::Task.current?
-        raise ConfigError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
-        raise ConfigError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
-        raise ConfigError, "request_timeout must be a positive number" unless request_timeout.is_a?(Numeric) && request_timeout.positive?
-        raise ConfigError, "metadata_wait must be a non-negative number" unless metadata_wait.is_a?(Numeric) && !metadata_wait.negative?
-
-        @request_timeout_ms = (request_timeout * 1000).to_i
-        @metadata_wait = metadata_wait
-        @owns_cluster = cluster.nil?
-        @cluster = cluster || Cluster.new(bootstrap_servers: bootstrap_servers, client_id: client_id, **cluster_options)
+      def initialize(bootstrap_servers: nil, cluster: nil, **options)
+        resolved = setup_cluster!("Admin", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
+          options: options, forward: %i[client_id clock random logger])
+        @request_timeout = resolved[:request_timeout]
+        @request_timeout_ms = (@request_timeout * 1000).to_i
+        @metadata_wait = resolved[:metadata_wait]
+        @coordinator_settings = CoordinatorSettings.new(resolved[:logger], resolved[:retry_backoff],
+          resolved[:retry_backoff_max], resolved[:clock], resolved[:random])
         @closed = false
         @coordinators = {}
       end
@@ -150,7 +158,7 @@ module Async
           raise UnsupportedVersionError, "the broker does not support filtering ListGroups by state (needs v4, has v#{version})" if
             !states.empty? && version < 4
           message = Protocol::Messages::ListGroupsRequest.new(states_filter: states)
-          response = @cluster.request(node, message, version: version, timeout: @request_timeout_ms / 1000.0)
+          response = @cluster.request(node, message, version: version, timeout: @request_timeout)
           Errors.raise_for(response.error_code, "ListGroups on node #{node}")
           response.groups
         end
@@ -167,7 +175,7 @@ module Async
         described = with_group_coordinator(group_id) do |coordinator|
           version = coordinator.version_for(Protocol::Messages::DescribeGroupsRequest)
           message = Protocol::Messages::DescribeGroupsRequest.new(groups: [group_id])
-          group = coordinator.request(message, version: version, timeout: @request_timeout_ms / 1000.0).groups.find {|g| g.group_id == group_id}
+          group = coordinator.request(message, version: version, timeout: @request_timeout).groups.find {|g| g.group_id == group_id}
           raise Errors.exception_for(Errors::Code::COORDINATOR_NOT_AVAILABLE, "DescribeGroups #{group_id.inspect}: no answer for the group") unless group
           check_group(group, "DescribeGroups #{group_id.inspect}")
         end
@@ -185,7 +193,7 @@ module Async
         with_group_coordinator(group_id) do |coordinator|
           version = coordinator.version_for(Protocol::Messages::DeleteGroupsRequest)
           message = Protocol::Messages::DeleteGroupsRequest.new(groups_names: [group_id])
-          result = coordinator.request(message, version: version, timeout: @request_timeout_ms / 1000.0).results.find {|r| r.group_id == group_id}
+          result = coordinator.request(message, version: version, timeout: @request_timeout).results.find {|r| r.group_id == group_id}
           raise Errors.exception_for(Errors::Code::COORDINATOR_NOT_AVAILABLE, "DeleteGroups #{group_id.inspect}: no answer for the group") unless result
           check_group(result, "DeleteGroups #{group_id.inspect}")
         end
@@ -215,7 +223,7 @@ module Async
         resource = Protocol::Messages::DescribeConfigsRequest::DescribeConfigsResource.new(resource_type: type,
           resource_name: name, configuration_keys: keys&.map(&:to_s))
         response = @cluster.request(node, Protocol::Messages::DescribeConfigsRequest.new(resources: [resource]),
-          version: version, timeout: @request_timeout_ms / 1000.0)
+          version: version, timeout: @request_timeout)
         result = response.results.first or
           raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "DescribeConfigs #{resource_type} #{name.inspect}: no answer")
         check_result(result, "DescribeConfigs #{resource_type} #{name.inspect}")
@@ -279,23 +287,18 @@ module Async
       # the lookup is repeated and the block run again, up to GROUP_ATTEMPTS times.
       def with_group_coordinator(group_id)
         coordinator = (@coordinators[group_id] ||= Consumer::Group::Coordinator.new(cluster: @cluster, group_id: group_id,
-          settings: coordinator_settings))
+          settings: @coordinator_settings))
         attempts = 0
         begin
           attempts += 1
-          coordinator.ensure!(deadline: @request_timeout_ms / 1000.0)
+          coordinator.ensure!(deadline: @request_timeout)
           yield coordinator
         rescue KafkaError => e
           raise unless COORDINATOR_TROUBLE.include?(e.code) && attempts < GROUP_ATTEMPTS
           coordinator.error_seen(e.code)
-          sleep(0.1 * attempts)
+          sleep([@coordinator_settings.retry_backoff * attempts, @coordinator_settings.retry_backoff_max].min)
           retry
         end
-      end
-
-      def coordinator_settings
-        runtime = @cluster.runtime
-        CoordinatorSettings.new(runtime.logger, 0.1, 1.0, runtime.clock, runtime.random)
       end
 
       # Raises the Errors:: exception of a per-topic result, with the broker's own message when it sent one.

@@ -7,14 +7,13 @@ corresponds to, where there is one. Times are in seconds (Java uses milliseconds
 against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::ConfigError` with a
 "did you mean" hint; an invalid value raises `ConfigError` naming the option.
 
-- `Producer` and `Consumer` also take the `Cluster` options (connection, security and metadata
+- `Producer`, `Consumer` and `Admin` also take the `Cluster` options (connection, security and metadata
   settings) and pass them on; they are ignored when `cluster:` is given (that cluster keeps its own settings).
-- `Producer` and `Consumer` (and so `Processor`) take their bootstrap servers from `bootstrap_servers:`, or
+- `Producer`, `Consumer` (and so `Processor`) and `Admin` take their bootstrap servers from `bootstrap_servers:`, or
   from `cluster:`, or, when neither is given, from the environment variable `KAFKA_BOOTSTRAP_SERVERS`
   (`"host:port"` entries, comma separated). `Cluster.new` does not read the environment.
 - `Processor` takes its own options below and passes everything else to the `Consumer` it builds
   (`enable_auto_commit` is owned by the processor and cannot be turned on).
-- `Admin` has few options of its own; they are listed in [admin.md](admin.md), so it has no table here.
 - Options marked "test hook" (`clock:`, `random:`, `owner_check_interval:`, `logger:`, `parent:`) are
   `@api private`: they exist for the test suite, are not listed in the tables and may change without notice.
   They are listed under each table.
@@ -124,6 +123,20 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`
 | `value_deserializer` | nil | callable |  | applied to message values (see Consumer) |
 
 Test hooks (`@api private`): `logger`, `clock`, `random`.
+
+## Admin
+
+`Async::Kafka::Admin.new(bootstrap_servers:, cluster:, **options)`
+
+| Option | Default | Unit | Java | Description |
+|---|---|---|---|---|
+| `client_id` | "async-kafka-admin" | string | client.id | sent to the brokers in every request |
+| `request_timeout` | 30 | seconds | request.timeout.ms | how long the broker may take to carry out one request |
+| `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay before the coordinator of a group is looked up again (jittered, exponential up to retry_backoff_max) |
+| `retry_backoff_max` | 1.0 | seconds | retry.backoff.max.ms | largest delay between retries |
+| `metadata_wait` | 30 | seconds |  | how long `create_topic` and `delete_topic` wait for the change to show in the metadata; the call then fails with the topic's own error |
+
+Test hooks (`@api private`): `clock`, `random`, `logger`.
 
 ## Cluster
 
