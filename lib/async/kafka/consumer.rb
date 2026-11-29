@@ -99,6 +99,8 @@ module Async
       #                             an estimate: key + value + headers + 128 per record.
       #                             A fetched chunk's bytes count until all its records were returned
       # request_timeout::           seconds for non-fetch requests (ListOffsets)
+      # compression_registry::      a Compression::Registry used to decompress fetched batches (default:
+      #                             Compression.default)
       # api_timeout::               seconds `beginning_offsets` & co. keep retrying retriable errors
       # retry_backoff, retry_backoff_max::  jittered exponential backoff of failed fetches and lookups
       # metadata_wait::             seconds a partition may stay without a leader (or its topic be unknown) before

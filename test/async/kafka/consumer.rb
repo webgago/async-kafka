@@ -246,6 +246,24 @@ describe "Async::Kafka::Consumer" do
       end
     end
 
+    it "decodes a codec only the consumer's own compression_registry knows" do
+      registry = CK::Compression::Registry.new.register(:lz4, id: 3, codec: CK::Compression::None)
+      expect(CK::Compression.default.registered?(:lz4)).to be == false
+      ct_run(compression_registry: registry) do |consumer, broker|
+        ct_log(broker).append(%w[a b], compression: :lz4, registry: registry)
+        consumer.assign([TP["t", 0]])
+        expect(ct_values(ct_collect(consumer, 2))).to be == %w[a b]
+      end
+    end
+
+    it "rejects a compression_registry that is not a registry" do
+      Sync do
+        error = ct_outcome {CK::Consumer.new(bootstrap_servers: "127.0.0.1:1", **ct_options(compression_registry: :lz4))}
+        expect(error).to be_a(CK::ConfigError)
+        expect(error.message).to be(:include?, "compression_registry")
+      end
+    end
+
     it "raises a clear error from poll for an unregistered codec, after the records before it" do
       ct_run do |consumer, broker|
         registry = CK::Compression::Registry.new.register(:lz4, id: 3, codec: CK::Compression::None)

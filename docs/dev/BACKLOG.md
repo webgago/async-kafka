@@ -5,7 +5,7 @@ the order is by area, the ids are stable (`B-01`, ...), and nothing here says wh
 listed: the test suite is treated as stable.
 
 Status values: **NOT BUILT** (a feature that does not exist), **PARTIAL** (exists, with a stated gap), **KNOWN LIMIT**
-(behaviour that is accepted or deliberate, may be revisited), **UNVERIFIED** (a claim or behaviour nobody has checked).
+(behaviour that is accepted or deliberate, may be revisited), **UNVERIFIED** (a claim or behaviour nobody has checked), **DONE** (built after 0.2.0 and not yet released; the entry stays so the id is stable).
 "Evidence" is `file:line` on this tree, relative to the repository root. Where an item rests on a report of an earlier
 read-only audit that was not re-checked, it says so. Detailed findings with reproductions are in
 [`INVESTIGATIONS.md`](INVESTIGATIONS.md); the current state is in [`STATUS.md`](STATUS.md).
@@ -21,7 +21,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-05 | A long poll is not interrupted when the assignment changes | PARTIAL | Protocol/Fetch |
 | B-06 | No lag metrics | NOT BUILT | Protocol/Fetch |
 | B-07 | Snappy, LZ4 and ZSTD codecs | NOT BUILT | Protocol/Fetch |
-| B-08 | The consumer always decodes with the default compression registry | PARTIAL | Protocol/Fetch |
+| B-08 | The consumer always decodes with the default compression registry | DONE | Protocol/Fetch |
 | B-09 | `Cluster#metadata` can still force a full refresh | KNOWN LIMIT | Protocol/Fetch |
 | B-10 | OUT_OF_ORDER_SEQUENCE_NUMBER retry loop | PARTIAL | Producer |
 | B-11 | acks=0 records are lost when the broker rejects the request | KNOWN LIMIT | Producer |
@@ -141,13 +141,16 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-08. The consumer always decodes with the default compression registry
 
-- **Status:** PARTIAL
-- **What:** `Producer` takes a `compression:` setting but a consumer cannot be given its own codec registry: fetch
-  parsing uses `Compression.default`, so codecs must be registered globally.
-- **Evidence:** `consumer/fetch_parser.rb:37`, `consumer/fetcher.rb:348`.
+- **Status:** DONE (unreleased)
+- **What:** `Consumer.new(compression_registry:)` takes a `Compression::Registry` used to decode fetched batches; the
+  default (`nil`) is `Compression.default`, so codecs registered globally keep working. `Producer` still takes only
+  a `compression:` name.
+- **Evidence:** `consumer/config.rb` (option and `Settings#compression_registry`), `consumer/fetcher.rb` (`accept`
+  passes it to `FetchParser.parse`); test "decodes a codec only the consumer's own compression_registry knows" in
+  `test/async/kafka/consumer.rb`.
 - **Origin:** PLAN 6a and 6b notes ("a per-consumer compression registry").
-- **Known / not known:** Known: `RecordBatch` itself accepts a `registry:` argument (`fetch_parser.rb:37` passes the
-  default one).
+- **Known / not known:** Known: a custom registry replaces the default one, it does not extend it. Not done: a
+  per-producer registry.
 - **Repro:** n/a.
 
 ### B-09. `Cluster#metadata` can still force a full refresh

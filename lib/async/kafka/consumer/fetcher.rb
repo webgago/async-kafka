@@ -17,7 +17,8 @@ module Async
       # Tunables of the fetch/buffer layer (the Consumer facade validates and builds it).
       Settings = Data.define(:read_committed, :auto_offset_reset, :fetch_min_bytes, :fetch_max_wait,
         :fetch_max_bytes, :max_partition_fetch_bytes, :max_buffered_bytes, :max_buffered_records, :request_timeout,
-        :retry_backoff, :retry_backoff_max, :metadata_wait, :api_timeout, :runtime, :connections_max_idle) do
+        :retry_backoff, :retry_backoff_max, :metadata_wait, :api_timeout, :runtime, :connections_max_idle,
+        :compression_registry) do
         def clock = runtime.clock
         def random = runtime.random
         def logger = runtime.logger
@@ -345,7 +346,7 @@ module Async
         def accept(state, entry, data)
           parsed = FetchParser.parse(topic: state.topic, partition: state.partition, fetch_offset: entry.offset,
             data: data.records, read_committed: @settings.read_committed, aborted: data.aborted_transactions,
-            registry: Compression.default)
+            registry: @settings.compression_registry)
           state.high_watermark = data.high_watermark
           if parsed.batches.zero? && parsed.partial
             return grow_fetch_size(state, entry, parsed)

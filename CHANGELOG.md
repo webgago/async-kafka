@@ -7,6 +7,9 @@ to earlier unpublished drafts, not to a released version.
 
 ## Unreleased
 
+- Consumer: `compression_registry:` option, a per-consumer codec registry for decoding fetched batches (default
+  `Compression.default`). Backlog B-08.
+
 ## 0.2.0 (not yet released)
 
 The first release. In short:

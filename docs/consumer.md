@@ -135,6 +135,19 @@ The failing record is not consumed. The partition is rewound to it, so the error
 
 The [Processor](processing.md#deserializers) has no such loop, so it fails only that message through `on_error`.
 
+## Compression codecs
+
+A consumer decodes fetched batches with `Compression.default`, the process-wide registry (`none` and `gzip` are built
+in; register others with `Compression.register`). To give one consumer its own codecs, pass a registry:
+
+```ruby
+registry = Async::Kafka::Compression::Registry.new.register(:zstd, id: 4, codec: MyZstd)
+consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", compression_registry: registry)
+```
+
+The registry replaces the default one for that consumer (it starts with `none` and `gzip` only). A batch whose codec
+is not in it raises `RecordDecodeError`, see "Errors from poll".
+
 ## Closing
 
 `close` wakes blocked `poll` callers with `ConsumerClosedError`, stops every fiber and closes the connections the
