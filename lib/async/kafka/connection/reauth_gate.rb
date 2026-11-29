@@ -33,6 +33,7 @@ module Async
 
         def active? = @active
 
+        # Idempotent: a request may have closed the gate already when the re-authentication timer gets to it.
         def begin_reauth = @active = true
         def end_reauth = @active = false
 

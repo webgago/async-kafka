@@ -471,4 +471,58 @@ describe "Async::Kafka re-authentication (KIP-368)" do
       expect(reauths_with_parked(60_000)).to be == 1
     end
   end
+
+  describe "a request sent after the re-authentication deadline, before the timer fiber ran" do
+    # Blocks the reactor (the timer fiber cannot run) until the old session has expired at the broker.
+    def spin_past_expiry(conn, lifetime_ms)
+      limit = conn.instance_variable_get(:@authenticated_at) + lifetime_ms / 1000.0 + 0.05
+      nil while sec_now < limit
+    end
+
+    it "parks the request behind the re-authentication instead of sending it on the old session" do
+      reauth_broker(lifetime_ms: 300) do |broker|
+        conn = reauth_connection(broker, mechanism: :plain).connect
+        spin_past_expiry(conn, 300)
+        expect(conn.request(sec_metadata_request("a")).topics.size).to be == 1
+        expect(conn.reauthentications).to be >= 1
+        expect(broker.sasl.events.select {|e| %i[expired rejected].include?(e.first)}).to be == []
+        conn.close
+      end
+    end
+
+    it "leaves a request before the deadline alone" do
+      reauth_broker(lifetime_ms: 5000) do |broker|
+        conn = reauth_connection(broker, mechanism: :plain).connect
+        seen = nil
+        broker.on(3) do |request|
+          seen = conn.reauthenticating?
+          broker.send(:metadata, request)
+        end
+        conn.request(sec_metadata_request("a"))
+        expect(seen).to be == false
+        expect(conn.reauthentications).to be == 0
+        expect(broker.sasl.authentications.count(&:reauth)).to be == 0
+        conn.close
+      end
+    end
+
+    it "fails a parked request with the closed error when the connection closes, without hanging" do
+      reauth_broker(lifetime_ms: 300) do |broker|
+        conn = reauth_connection(broker, mechanism: :plain).connect
+        conn.instance_variable_get(:@reauth_task).stop # only the deadline can close the gate
+        spin_past_expiry(conn, 300)
+        request = Async::Task.current.async do
+          conn.request(sec_metadata_request("a"))
+        rescue AKS::ConnectionClosedError => e
+          e
+        end
+        expect(sec_until(2) {conn.reauthenticating?}).to be == true
+        conn.close
+        outcome = nil
+        Async::Task.current.with_timeout(2) {outcome = request.wait}
+        expect(outcome).to be_a(AKS::ConnectionClosedError)
+        expect(broker.sasl.events.select {|e| %i[expired rejected].include?(e.first)}).to be == []
+      end
+    end
+  end
 end

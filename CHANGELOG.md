@@ -6,6 +6,13 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- **A request sent after a connection's SASL re-authentication deadline is parked, even if the timer fiber is
+  late.** It used to go out on the old session when the timer woke late (GC pause, busy reactor) and the broker
+  could already have expired the session; now the request itself closes the gate, and the timer fiber finds it
+  already closed.
+
 ### Changed (one runtime for the logger, clock and random source; I-L3)
 
 - **New `Async::Kafka::Runtime`** (`logger`, `clock`, `random`; defaults Console, the monotonic clock, `Random`).
