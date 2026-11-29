@@ -118,3 +118,39 @@ describe "Async::Kafka error hierarchy" do
     expect(AKE::UnsupportedVersionError.new("x")).to be_a(AKE::Error)
   end
 end
+
+describe "Async::Kafka grouping errors" do
+  it "groups the closed errors under ClosedError" do
+    expect(AKE::ProducerClosedError.new("x")).to be_a(AKE::ClosedError)
+    expect(AKE::ConsumerClosedError.new("x")).to be_a(AKE::ClosedError)
+    expect(AKE::ClosedError.superclass).to be == AKE::Error
+  end
+
+  it "groups the timeouts under TimeoutError without moving RequestTimeoutError out of ConnectionError" do
+    [AKE::WaitTimeoutError.new("x"), AKE::DeliveryTimeoutError.new("x"), AKE::RequestTimeoutError.new("x")].each do |error|
+      expect(error).to be_a(AKE::TimeoutError)
+      expect(error).to be_a(AKE::Error)
+    end
+    expect(AKE::RequestTimeoutError.new("x")).to be_a(AKE::ConnectionError)
+    caught = begin
+      raise AKE::WaitTimeoutError, "x"
+    rescue AKE::TimeoutError => e
+      e
+    end
+    expect(caught).to be_a(AKE::WaitTimeoutError)
+    expect(AKE::ProducerClosedError.new("x")).not.to be_a(AKE::TimeoutError)
+  end
+
+  it "makes NotAssignedError a StateError naming the partition" do
+    error = AKE::NotAssignedError.new("orders", 3)
+    expect(error).to be_a(AKE::StateError)
+    expect(error.topic).to be == "orders"
+    expect(error.partition).to be == 3
+    expect(error.message).to be(:include?, "orders-3")
+  end
+
+  it "is not an ArgumentError for ConfigError, but is an Error" do
+    expect(AKE::ConfigError.new("x")).to be_a(AKE::Error)
+    expect(AKE::ConfigError.new("x")).not.to be_a(ArgumentError)
+  end
+end

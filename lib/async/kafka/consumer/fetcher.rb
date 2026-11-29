@@ -295,7 +295,7 @@ module Async
         end
 
         def state_for(tp)
-          @positions[tp] or raise ArgumentError, "partition #{tp.join("-")} is not assigned to this consumer"
+          @positions[tp] or raise NotAssignedError.new(*tp)
         end
 
         # Something changed that the fibers must look at.

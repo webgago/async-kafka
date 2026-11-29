@@ -109,7 +109,7 @@ describe "Async::Kafka::Consumer positions" do
         expect(consumer.assignment).to be == [["t", 1], ["t", 2]]
         expect(ct_values(ct_collect(consumer, 1))).to be == %w[w]
         expect(consumer.position("t", 1)).to be == 4
-        expect(ct_outcome {consumer.position("t", 0)}).to be_a(ArgumentError)
+        expect(ct_outcome {consumer.position("t", 0)}).to be_a(CK::NotAssignedError)
       end
     end
   end
@@ -154,8 +154,8 @@ describe "Async::Kafka::Consumer positions" do
         consumer.assign([["t", 0]], offsets: {["t", 0] => 2})
         state = consumer.fetcher.positions[["t", 0]]
         expect(state.position).to be == 2
-        expect {consumer.seek_to_end(["t", 0], ["t", 9])}.to raise_exception(ArgumentError)
-        expect {consumer.seek_to_beginning(["t", 9], ["t", 0])}.to raise_exception(ArgumentError)
+        expect {consumer.seek_to_end(["t", 0], ["t", 9])}.to raise_exception(CK::NotAssignedError)
+        expect {consumer.seek_to_beginning(["t", 9], ["t", 0])}.to raise_exception(CK::NotAssignedError)
         expect(state.position).to be == 2
         expect(state.reset_strategy).not.to be == :latest
         expect(state.reset_strategy).not.to be == :earliest

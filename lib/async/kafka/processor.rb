@@ -473,7 +473,7 @@ module Async
         end
         part.paused = true
         @consumer.pause(part.tp)
-      rescue ArgumentError
+      rescue NotAssignedError
         part.paused = false
       end
 
@@ -481,7 +481,7 @@ module Async
         return unless part.paused && part.queued <= @max_lane / 2 && part.tracker.outstanding <= @max_outstanding / 2
         part.paused = false
         @consumer.resume(part.tp) unless part.closed
-      rescue ArgumentError
+      rescue NotAssignedError
         nil
       end
 
