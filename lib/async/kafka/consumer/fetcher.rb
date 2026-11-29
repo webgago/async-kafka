@@ -38,7 +38,6 @@ module Async
       # `snapshot` and `poll`. `revoke` and `snapshot` are also the hooks for a group coordinator (6b): revoke
       # drops buffers and stops fetching, snapshot gives the next offsets to commit.
       class Fetcher
-        # Errors for which the leader (or topic) may have changed.
         attr_reader :positions, :settings, :cluster, :offsets
 
         def initialize(cluster:, settings:, parent:)

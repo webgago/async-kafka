@@ -24,7 +24,6 @@ require_relative "producer/idempotence"
 require_relative "producer/lifecycle"
 require_relative "producer/sender"
 require_relative "producer/dispatcher"
-require_relative "producer/wakeup"
 
 module Async
   module Kafka
@@ -98,12 +97,10 @@ module Async
         @lifecycle = Lifecycle.new(close_latch)
         @known_topics = {} # topic => when this producer first needed it (it is watched in the tracker until forgotten)
         @partition_cache = {}
-        partitioner = @config.partitioner
         @accumulator = Accumulator.new(max_batch_bytes: @config.max_batch_bytes, linger: @config.linger,
           max_records: @config.max_buffered_records, max_bytes: @config.max_buffered_bytes,
           delivery_timeout: @config.delivery_timeout, compression: @config.compression, clock: @config.clock, wake: -> {@dispatcher.wake}, leader_lookup: method(:leader_of),
-          on_batch_sealed: (partitioner.method(:batch_sealed) if partitioner.is_a?(Partitioner::Default)),
-          on_settled: method(:entry_settled), logger: @logger)
+          on_settled: method(:entry_settled))
         @idempotence = Idempotence.new(@config.idempotent).bind(accumulator: @accumulator, cluster: @cluster,
           owner: self, backoff: @config.backoff, on_refresh: ->(topics) {@dispatcher.stale_metadata(topics)},
           known_topics: -> {@known_topics.keys}, on_fatal: method(:fatal!), wake: -> {@dispatcher.wake})
@@ -293,12 +290,23 @@ module Async
           return explicit if explicit < count
           raise ArgumentError, "partition #{explicit} is out of range for topic #{topic.inspect} (it has #{count}: 0...#{count})"
         end
-        chosen = @config.partitioner.call(topic: topic, key: key, value: value, partition_count: count,
-          available_partitions: available)
+        chosen = run_partitioner(topic, key, value, count, available)
         unless chosen.is_a?(Integer) && chosen >= 0 && chosen < count
           raise ArgumentError, "partitioner #{@config.partitioner.class} chose #{chosen.inspect} for topic #{topic.inspect}, " \
             "which has partitions 0...#{count}"
         end
+        chosen
+      end
+
+      # The built-in Default is handed the topic's sticky partition (kept by the accumulator, which knows when a
+      # batch is sealed); any other partitioner is a plain callable of the documented keywords.
+      def run_partitioner(topic, key, value, count, available)
+        partitioner = @config.partitioner
+        arguments = {topic: topic, key: key, value: value, partition_count: count, available_partitions: available}
+        return partitioner.call(**arguments) unless partitioner.is_a?(Partitioner::Default) && key.nil?
+        sticky = @accumulator.sticky(topic)
+        chosen = partitioner.call(**arguments, sticky: (sticky.partition if sticky&.open), after: sticky&.partition)
+        @accumulator.stick(topic, chosen) if chosen.is_a?(Integer) && chosen >= 0 && chosen < count
         chosen
       end
 

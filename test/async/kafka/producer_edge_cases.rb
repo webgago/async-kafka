@@ -103,7 +103,7 @@ describe "Async::Kafka::Producer close during produce" do
   end
 end
 
-describe "Async::Kafka::Producer batch_sealed on partitioners" do
+describe "Async::Kafka::Producer sticky partitioning" do
   def sealed_calls_for(partitioner)
     producer_options = {partitioner: partitioner, max_batch_bytes: 300, linger: 0.01, delivery_timeout: 5}
     pt_run(topics: {"t" => 2}, idempotent: false, **producer_options) do |producer, _broker|
@@ -137,7 +137,24 @@ describe "Async::Kafka::Producer batch_sealed on partitioners" do
     end
   end
 
-  it "wires subclasses of Default too" do
+  it "calls a strict custom partitioner with exactly the documented keywords (no sticky:/after:)" do
+    strict = ->(topic:, key:, value:, partition_count:, available_partitions:) {partition_count - 1}
+    sealed_calls_for(strict) do |_producer, handles|
+      expect(handles.map(&:partition).uniq).to be == [1]
+      expect(handles.all?(&:succeeded?)).to be == true
+    end
+  end
+
+  it "works with RoundRobin and Manual (with an explicit partition) partitioners" do
+    sealed_calls_for(PK::Partitioner::RoundRobin.new) do |_producer, handles|
+      expect(handles.map(&:partition).uniq.sort).to be == [0, 1]
+    end
+    pt_run(topics: {"t" => 2}, idempotent: false, partitioner: PK::Partitioner::Manual.new) do |producer, _broker|
+      expect(producer.produce("t", "x", partition: 1).wait(timeout: 3).partition).to be == 1
+    end
+  end
+
+  it "treats subclasses of Default like Default" do
     subclass = Class.new(PK::Partitioner::Default)
     sealed_calls_for(subclass.new) do |_producer, handles|
       expect(handles.map(&:partition).uniq.sort).to be == [0, 1]

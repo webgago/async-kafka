@@ -231,42 +231,54 @@ describe "Async::Kafka::Producer::Accumulator request size with expanding compre
   end
 end
 
-describe "Async::Kafka::Producer::Accumulator on_batch_sealed (internal sticky-partitioner callback)" do
-  def notifying_accumulator(**options)
-    notices = []
-    accumulator, now = acc_build(on_batch_sealed: ->(topic, partition) {notices << [topic, partition]}, **options)
-    [accumulator, now, notices]
+describe "Async::Kafka::Producer::Accumulator sticky partition" do
+  it "knows nothing about a topic until a partition is stuck to" do
+    accumulator, = acc_build
+    expect(accumulator.sticky("t")).to be == nil
+    accumulator.stick("t", 1)
+    expect(accumulator.sticky("t").to_a).to be == [1, true]
   end
 
-  it "calls the callback inline when a batch is sealed by size or seal_all" do
-    accumulator, now, notices = notifying_accumulator(max_batch_bytes: 400)
+  it "marks the sticky batch closed when it is sealed by size, seal_all or linger" do
+    accumulator, now = acc_build(max_batch_bytes: 400)
+    accumulator.stick("t", 0)
     4.times {acc_add(accumulator, "t", 0, "x" * 100)} # the fourth record seals the first batch
-    expect(notices).to be == [["t", 0]]
-    acc_add(accumulator, "t", 1, "y")
+    expect(accumulator.sticky("t").to_a).to be == [0, false]
+    accumulator.stick("t", 0) # the same partition again (a single-partition topic): open once more
+    expect(accumulator.sticky("t").to_a).to be == [0, true]
     accumulator.seal_all
-    expect(notices.sort).to be == [["t", 0], ["t", 0], ["t", 1]]
-  end
-
-  it "calls the callback inline for a batch sealed by its linger inside drain" do
-    accumulator, now, notices = notifying_accumulator
-    acc_add(accumulator, "t", 0, "x")
+    expect(accumulator.sticky("t").to_a).to be == [0, false]
+    accumulator.stick("t", 1)
+    acc_add(accumulator, "t", 1, "y")
     now[0] = 1.0 # linger (0.5) is over
-    expect(acc_drain(accumulator, 1, now[0]).size).to be == 1
-    expect(notices).to be == [["t", 0]]
+    expect(acc_drain(accumulator, 1, now[0]).size).to be == 2 # the seal_all batch of partition 0 and this one
+    expect(accumulator.sticky("t").to_a).to be == [1, false]
   end
 
-  it "logs and ignores a raising callback: the batch stays sealed and queued" do
-    logged = []
-    logger = Object.new
-    logger.define_singleton_method(:warn) {|*args| logged << args}
-    accumulator, = acc_build(on_batch_sealed: ->(*) {raise "callback failure"}, logger: logger)
+  it "ignores the seal of a batch on another partition or topic" do
+    accumulator, = acc_build
+    accumulator.stick("t", 0)
+    acc_add(accumulator, "t", 1, "x")
+    acc_add(accumulator, "u", 0, "x")
+    accumulator.seal_all
+    expect(accumulator.sticky("t").to_a).to be == [0, true]
+    expect(accumulator.sticky("u")).to be == nil
+  end
+
+  it "drops the sticky state with the last queue of the topic (evicted), so it stays bounded" do
+    accumulator, now = acc_build
+    accumulator.stick("t", 0)
     acc_add(accumulator, "t", 0, "x")
-    expect {accumulator.seal_all}.not.to raise_exception
-    expect(accumulator.pending?).to be == true
-    expect(logged.any? {|args| args.last.is_a?(RuntimeError)}).to be == true
+    acc_add(accumulator, "t", 1, "x")
+    now[0] = 1.0
+    batches = acc_drain(accumulator, 1, now[0])
+    batches.each {|batch| accumulator.inflight_done(batch)}
+    now[0] = 100.0
+    expect(accumulator.evict_idle(now[0], 10).size).to be == 2
+    expect(accumulator.sticky("t")).to be == nil
   end
 
-  it "works without a callback" do
+  it "works without a sealing callback of any kind" do
     accumulator, = acc_build
     acc_add(accumulator, "t", 0, "x")
     expect {accumulator.seal_all}.not.to raise_exception

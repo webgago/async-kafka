@@ -4,7 +4,7 @@ require "async"
 
 require_relative "../errors"
 require_relative "sender"
-require_relative "wakeup"
+require_relative "../wakeup"
 
 module Async
   module Kafka
