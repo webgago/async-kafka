@@ -33,6 +33,11 @@ module Async
 
         # Unsigned LEB128 limited to 32 bits.
         def uvarint
+          byte = @buf.getbyte(@pos)
+          if byte && byte < 0x80 # one byte: the common case
+            @pos += 1
+            return byte
+          end
           result = 0
           shift = 0
           loop do
@@ -47,6 +52,11 @@ module Async
         end
 
         def varint
+          byte = @buf.getbyte(@pos)
+          if byte && byte < 0x80
+            @pos += 1
+            return (byte >> 1) ^ -(byte & 1)
+          end
           n = uvarint
           (n >> 1) ^ -(n & 1)
         end

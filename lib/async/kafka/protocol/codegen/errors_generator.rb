@@ -101,6 +101,7 @@ module Async
             lines = rows.map do |name, code, retriable, message|
               "  [#{name.inspect}, #{code}, #{retriable}, #{message.inspect}]"
             end
+            constants = rows.map {|name, code, _retriable, _message| "    #{name} = #{code}"}
             <<~RUBY
               # frozen_string_literal: true
 
@@ -119,6 +120,11 @@ module Async
                     TABLE = [
               #{lines.join(",\n").gsub(/^/, "    ")}
                     ].freeze
+
+                    # The codes by name, e.g. Errors::Code::NOT_COORDINATOR (16). Use these instead of numbers.
+                    module Code
+              #{constants.join("\n").gsub(/^/, "    ")}
+                    end
                   end
                 end
               end

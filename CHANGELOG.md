@@ -6,6 +6,84 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+### Changed (one runtime for the logger, clock and random source; I-L3)
+
+- **New `Async::Kafka::Runtime`** (`logger`, `clock`, `random`; defaults Console, the monotonic clock, `Random`).
+  `Producer`, `Consumer`, `Processor` and `Cluster` build one from their `logger:`, `clock:` and `random:` options
+  and pass it to what they create; the library no longer calls `Console` or reads the system clock on its own. The
+  default clock is defined once (`Runtime::CLOCK`): the `MONOTONIC_CLOCK` constants of `Options`, `Producer`,
+  `Consumer`, `Cluster`, `Retry`, `Processing`, `Cluster::MetadataTracker` and `Deadline::CLOCK` are gone
+  (`Deadline.now` replaces the last one).
+- **`logger:` is now an option of `Consumer` and `Cluster`** (and `random:` of `Processor` and `Cluster`). Everything
+  that was logged to `Console` before (group member warnings, fetcher and coordinator debug lines, the producer's
+  fatal error and callback errors, the processor's lines) goes to the injected logger, with the same messages and
+  levels. A `Processor` hands the `logger:`, `clock:` and `random:` it was given to the `Consumer` it builds (a
+  `consumer:` you pass keeps its own).
+- **The clients now give their `Cluster` the whole runtime.** A `Consumer` used to give its cluster neither the
+  `clock:` nor a `random:`; a `Producer` gave only the clock. A shared `cluster:` keeps the runtime it was created
+  with for its connections, metadata tracker and metadata ages; the client's own runtime serves the client's
+  components.
+- Fixed: `Consumer#close` and `Processor#drain` measured their deadline with the system clock instead of the injected
+  one. `Security.new` without `logger:` has no logger of its own any more (a connection then logs to its client's
+  runtime); `Connection.new` takes `runtime:` instead of `random:`; `Cluster::MetadataTracker.new` takes `runtime:`
+  instead of `clock:` and `logger:`.
+- Deadlines that bound a real timer (`Deadline.within`, the budgets of connection requests, the heartbeat session
+  clock, `DeliveryHandle.wait_all`) still use the real monotonic clock: an injected clock must not make them expire
+  early or never.
+
+### Changed (producer callbacks, partitioner, runner; I-M5, I-L1, I-L5, A-M7, A-L2)
+
+- **The producer's delivery-callback queue is bounded.** A record's buffer room stays reserved until its delivery
+  callback has been taken off the queue, not only until the broker answered, so a slow callback now applies
+  backpressure to `produce` instead of letting the queue grow without limit. A callback that itself calls `produce`
+  should pass `max_block:` (otherwise it can wait for room that only the callback queue draining can free).
+  `buffered_records` and `buffered_bytes` include records whose callback has not been dequeued yet.
+- **`Partitioner::Default` is stateless (breaking for subclasses).** The `batch_sealed` method is gone (it had been
+  documented as removed, but the producer still called it on `Default` and its subclasses). The producer's
+  accumulator, which knows when it seals a batch, keeps the sticky partition per topic and passes it to `Default#call`
+  as the new `sticky:` and `after:` keywords; custom partitioners (any callable, `RoundRobin`, `Manual`) still get
+  exactly the documented keywords. The sticky state is dropped with the topic's last queue (`metadata_max_idle`), so it
+  is bounded like the queues; the rotation of an evicted topic starts over at its first available partition. A user
+  subclass of `Default` that overrides `call` must accept the two new keywords.
+- Removed internals: `Producer::Accumulator#unsettled_count`, the `on_batch_sealed:` and `logger:` arguments of
+  `Accumulator.new`, and the `async/kafka/producer/wakeup` require shim (`Async::Kafka::Wakeup` is unchanged).
+- `Connection` hands the SASL re-authentication gating (admit, park, replay) to a new `Connection::ReauthGate`;
+  behavior is unchanged. The diagnostic text of a missed deadline (`Deadline.within` now also takes a callable as its
+  message) is built only when the deadline is missed, not for every request.
+- **`bootstrap_servers:` defaults to `ENV["KAFKA_BOOTSTRAP_SERVERS"]`** in `Producer`, `Consumer` (and so `Processor`,
+  `Async::Kafka.consume`) when neither `bootstrap_servers:` nor `cluster:` is given; the runner already did this.
+  `Cluster.new` does not read the environment. The `ConfigError` for "nothing given" names the variable.
+- **Runner:** `consume` also takes `group_id:` as an alias of `group:` (two different values, or neither, raise `ArgumentError`);
+  `kafka_defaults` checks its names when it is called (unknown ones raise `ConfigError` with a "did you mean" hint)
+  instead of at the first `consume`; requiring `async/kafka/runner` raises a `LoadError` that names the needed
+  async-runner version (0.2.0 or newer, GitHub only for now) when async-runner is missing or older.
+- README: a dead-letter `on_error:` example, and a note that the runner's `on_error` default is the job's
+  `rescue_from` handlers while the core default is `:raise`.
+
+### Performance (I-M7, I-M8)
+
+- Building and decoding record batches is faster: batches are encoded in one buffer, requests are written without
+  concatenating the body, the consumer builds its records in one step. Producing 100-byte records is about 15%
+  faster in the example benchmark (docs/PERFORMANCE.md).
+- The CRC-32C of record batches uses the `digest-crc` gem (its C extension) when it is installed, which makes
+  producing and consuming 1 KB records about 4 times faster. Nothing new is required: add `gem "digest-crc"` to your
+  own Gemfile to opt in; without it the built-in pure Ruby version is used as before. Set
+  `ASYNC_KAFKA_PURE_CRC32C=1` to keep the pure Ruby version. New `CRC32C.implementation_name` and
+  `CRC32C.detect_native`.
+- `RecordBatch.decode` and `decode_all` accept `record_factory:` to build their own record objects.
+- A header value you keep from a fetched batch no longer keeps the whole fetch response in memory.
+- New example `examples/08_codec_benchmark.rb` (no broker needed).
+
+### Performance and memory (I-M6)
+
+- The Accumulator keeps deadline heaps and a set of leaderless queues instead of scanning every queue on each
+  wakeup; the Processor no longer scans all partitions once per partition while saturated; the consumer indexes
+  partition states by leader and wakes only the broker fibers a poll affected. Numbers: docs/PERFORMANCE.md.
+- New option `Producer` `metadata_max_idle:` (default 300 s): idle topics lose their metadata watch, caches and
+  queues. New option `Consumer` `connections_max_idle:` (default 600 s): fetch fibers and connections of brokers that
+  lead none of the assigned partitions are released.
+- New public `Consumer#buffered_besides?(tp)` (O(1)); `buffered_partitions` no longer scans all partitions.
+
 ### Added
 
 - **Protocol.** Wire primitives and request/response codecs generated from the Apache Kafka 4.0.0 message
@@ -24,13 +102,146 @@ All notable changes to this project are recorded here. The format follows
   outstanding records and backpressure, plus an optional `async/kafka/runner` integration with `async-runner`.
 - **Security.** TLS (including mutual TLS), SASL PLAIN, SCRAM-SHA-256/512 and OAUTHBEARER, re-authentication
   (KIP-368), and configuration objects that mask secrets.
+- **Admin.** `Async::Kafka::Admin` (`Admin.open(bootstrap_servers:) {|admin| ...}` or `Admin.new(cluster:)`, which
+  does not close a cluster it was given) with `create_topic(name, partitions:, replication_factor:, config:,
+  if_not_exists:)`, `topics` (an Array of `Admin::TopicInfo(name, partitions, internal)`) and `delete_topic(name)`.
+  Requests go to the controller and are retried once after NOT_CONTROLLER; broker error codes surface as `Errors::`
+  classes, and `if_not_exists: true` swallows only TOPIC_ALREADY_EXISTS. Topics are still never auto-created.
+  `describe_group` and `delete_group` are not included yet (their protocol messages are not generated).
+- **`Async::Kafka.consume` outside a reactor** now runs its own (`Sync`), so the smallest script needs no `Sync do`;
+  Ctrl-C there stops the consumer gracefully (running handlers finish, offsets are committed, the group is left) and
+  `consume` returns nil instead of raising `Interrupt`. Inside a reactor nothing changes.
+
+- **Metadata.** `Cluster#metadata_tracker`: one `Cluster::MetadataTracker` per cluster that owns the age of each
+  topic, `stale!` marks that return an epoch to wait for, and a single coalescing background refresher with backoff.
+  Watches are reference-counted per topic, so clients that share a `Cluster` never stop each other's renewals.
+  The producer, the consumer's fetcher, `Offsets` lookups and the group member (`check_topics`, `record_snapshot`)
+  all use it for their metadata refreshing; no client keeps a refresh algorithm of its own any more.
+  `MetadataTracker#ensure_fresh(topics, max_age:)` fetches only the topics older than `max_age`.
+
+- **Options reference and schemas.** `docs/OPTIONS.md` lists every option of `Producer`, `Consumer`, `Processor`
+  and `Cluster` with its default, unit and Java equivalent. It is generated from the option schemas
+  (`Producer::OPTIONS`, `Consumer::OPTIONS`, `Processor::OPTIONS`, `Cluster::OPTIONS`, built with
+  `Async::Kafka::Options::Schema`) by `rake docs:options`, and a test fails when the file is out of date. The
+  defaults shared by several classes (`request_timeout`, `retry_backoff`, `retry_backoff_max`, `metadata_wait`,
+  `owner_check_interval`) are declared once, and one `Async::Kafka::Validate` replaces the separate `positive!`
+  helpers.
+- **`Async::Kafka::ClientLifecycle`**, shared by `Producer` and `Consumer`: the reactor check, the `bootstrap_servers:` /
+  `cluster:` rules, the cluster the client owns, the owner watch and `close_once`.
+
+### Changed (options and close, breaking)
+
+- **A misspelled option raises `ConfigError`** (it used to be a bare `ArgumentError: unknown keyword` from `Cluster`),
+  with a hint: `unknown option for Producer: :retry_backof (did you mean retry_backoff:?)`. The same goes for
+  `Cluster.new` and `Processor.new`.
+- **Cluster options are validated**: `metadata_min_age`, `metadata_max_age`, `connect_timeout`,
+  `request_timeout_overhead`, `max_frame_size` and `socket_factory` raise `ConfigError` for nonsense values;
+  `max_in_flight` (also `Connection.new`) raises `ConfigError` instead of `ArgumentError`. `Processor` refuses a
+  non-positive `revoke_timeout`, and `shutdown_timeout`'s message now reads "zero or a positive number".
+- **A second `Consumer#close` waits for the first one** (callbacks, final commit, LeaveGroup, closed sockets), like
+  `Producer#close` always did; it used to return at once while the first was still running. A rebalance callback that
+  calls `close` while a close is waiting for that callback still returns at once.
+- **Gone:** `Producer::RecordInput.validate_topic!` and `Producer::TOPIC_NAME` (use `Async::Kafka::Validate.topic!`,
+  one rule for the producer, the consumer and `TopicPartition`: 1-249 characters of `a-z A-Z 0-9 . _ -`, not `.` or `..`).
+  `Producer::Config.build` now fills in defaults for options it is not given.
 
 ### Removed
 
+- **`Cluster#metadata_age`.** Nothing uses it; use `Cluster#topic_age(name)` (per topic) instead.
 - **Producer: the `batch_sealed(topic, partition)` partitioner hook.** A custom partitioner that defines it is no
   longer called, and nothing warns about it. The built-in partitioner keeps its sticky behaviour (keyless records
   stay on one partition until its batch is sealed, then move), now wired internally. An explicit `partition:` still
   bypasses the partitioner.
+
+### Changed
+
+- The `UnknownTopicOrPartition` that `Producer#produce` and `Consumer#poll` raise after `metadata_wait` for a topic
+  that does not exist now says that topics are not auto-created and to create it first (with
+  `Async::Kafka::Admin#create_topic`). The error class is unchanged.
+
+### Changed (public types, breaking)
+
+- **`Async::Kafka::TopicPartition`** (`Data.define(:topic, :partition)`) replaces the bare `["orders", 0]` Array
+  everywhere the consumer and the processor name a partition. It validates the topic name (the producer's rule, so
+  `.` and `..` are refused) and a non-negative Integer partition with `ArgumentError`, destructures like the pair
+  (`to_ary`, `deconstruct`), prints as `orders-0`, is `Comparable` (topic, then partition), and
+  `TopicPartition.wrap` normalizes a `TopicPartition` or a two-element Array.
+- Input stays flexible: `seek`, `position`, `pause`, `resume`, `seek_to_beginning`, `seek_to_end`, `assign`,
+  `committed`, `commit(offsets)`, `beginning_offsets`, `end_offsets` and `offsets_for_times` accept `TopicPartition`s
+  or `["orders", 0]` pairs. The return values are always `TopicPartition`s: `assignment`, `positions`, `paused`,
+  `buffered_partitions`, the keys of `committed`, `commit`, `beginning_offsets`, `end_offsets`,
+  `offsets_for_times`, `Processor#committed_offsets`, `#watermarks`, `ProcessorStats#committed_offsets`,
+  `#watermarks`, `#paused`, `#assigned`, and the arguments of `on_assigned`, `on_revoked` and `on_lost`. Built-in
+  assignors return `TopicPartition`s too (custom ones may still return pairs).
+- **Breaking:** the Hashes above are keyed by `TopicPartition`, and a plain Array no longer finds an entry
+  (`consumer.positions[["t", 0]]` is `nil`; use `TopicPartition["t", 0]`). `seek(topic, partition, offset)` and
+  `position(topic, partition)` are gone (use `seek(tp, offset)` and `position(tp)`), and so is the heuristic that told
+  one pair from a list of pairs in `pause`/`resume`/`seek_to_*`: they take one partition per argument, so
+  `pause([tp1, tp2])` is an error, use `pause(tp1, tp2)` or `pause(*list)`. Invalid input now raises
+  `ArgumentError` that names the `TopicPartition` form and the topic-name rule.
+- `seek_to_beginning` and `seek_to_end` without arguments now move every assigned partition (as in Java); they used
+  to do nothing. `subscribe` refuses the topic names `.` and `..` like the producer does.
+
+### Changed (handler contract and records, breaking)
+
+- **A handler is always called with one argument.** `Async::Kafka.consume` no longer inspects the block's parameters
+  to pass the `Processor` as a second argument (`takes_processor?` is gone; `|message, processor|` now raises
+  `ArgumentError` on a lambda or gets `nil` on a proc). A handler that needs `stop` or `stats` creates the processor
+  itself: `processor = Async::Kafka::Processor.new(...)`, `processor.run {|message| ...}`. `consume` runs until the
+  surrounding task is stopped and no longer returns stats; use the `Processor` for that. With the runner it stays
+  `kafka_processor`.
+- `ConsumerRecord` gains `headers_hash`, `topic_partition`, `time`, `raw_key`, `raw_value` (two new members,
+  defaulting to `key` and `value`) and `ConsumerRecord.build(topic:, value:, ...)` for testing handlers;
+  `Async::Kafka::Message` is an alias of it.
+- `Consumer#offsets_for_times` accepts a `Time` as well as Integer milliseconds.
+- The `ArgumentError` for a non-String key or value now mentions `value_serializer:` / `key_serializer:`.
+
+### Added (serializers)
+
+- `Producer.new(value_serializer:, key_serializer:)`, `Consumer.new(value_deserializer:, key_deserializer:)` and the
+  same deserializers on `Processor` / `Async::Kafka.consume` (callables; the default stays raw bytes). A failing
+  deserializer raises `Async::Kafka::DeserializationError` from `Consumer#poll` (the record is not consumed) and
+  goes to `on_error` in a `Processor`.
+
+### Changed (commit and handle API, breaking)
+
+- **`Consumer#commit(what = nil)`** takes a `ConsumerRecord` or an Array of them (stores `record.offset + 1` per
+  partition, the highest offset winning), a Hash `{TopicPartition => next_offset}`, or nil (current positions). It
+  always waits and returns the stored offsets: the `sync:` keyword is removed.
+- **`Consumer#commit_async(what = nil)`** replaces `commit(sync: false)` and returns a `CommitHandle`.
+- **`CommitHandle#wait(timeout: nil)`** takes a keyword, like `DeliveryHandle#wait` (it was positional).
+- **`each_record`** spells out `timeout:` and `max_records:` instead of `**options`; unknown keywords raise
+  `ArgumentError` at the call (also without a block).
+
+### Added (batch producing)
+
+- **`Producer#produce_many(topic, records)`**: Hashes with `value:`, `key:`, `headers:`, `timestamp:`, `partition:`;
+  returns the `DeliveryHandle`s in order. Everything that needs no broker is validated before the first record is
+  buffered, so a bad record buffers nothing. Serializers and backpressure work as in `produce`.
+- **`DeliveryHandle.wait_all(handles, timeout: nil)`**: one shared timeout; waits until every handle settled, then
+  returns the reports in order or raises the first failure (in the order given); `WaitTimeoutError` when time runs out.
+
+### Changed (error hierarchy, breaking)
+
+- `Error#transient?` (defaults to `retriable?`; always true for `ConnectionError` and `NoBrokerAvailableError`) is the
+  question to ask when deciding whether to try again. `ConnectionError#retriable?` keeps meaning "safe to resend"
+  and is now also available as `safe_to_resend?`; `request_sent?` and `maybe_delivered?` are unchanged. Internal
+  retry loops use `rescue Error` with `transient?` instead of hand-written class lists.
+- `Protocol::Error` (and so `DecodeError`, `EncodeError`, ...) now inherits from `Async::Kafka::Error`, and the two
+  `UnsupportedVersionError` classes are one (`Protocol::UnsupportedVersionError`, also reachable as
+  `Async::Kafka::UnsupportedVersionError`). A producer batch that cannot be encoded, a garbled Produce response, or a
+  garbled Fetch response now fails that batch or hands the error to `poll` for that partition instead of failing the
+  whole producer or consumer.
+- `ConfigError` is an `Async::Kafka::Error`, no longer an `ArgumentError`. The producer, consumer and bootstrap-server
+  checks raise it for configuration problems (they raised `ArgumentError` before); bad per-call arguments (topic
+  names, headers, offsets) are still `ArgumentError`.
+- New grouping: `ClosedError` (parent of `ProducerClosedError` and `ConsumerClosedError`) and the module
+  `TimeoutError` (included by `WaitTimeoutError`, `DeliveryTimeoutError` and `RequestTimeoutError`).
+- `seek`, `pause`, `position` and friends raise `NotAssignedError` (a `StateError`) for a partition that is not
+  assigned, instead of `ArgumentError`; the processor rescues exactly that.
+- `Errors::Code` holds a named constant per Kafka error code (`Errors::Code::NOT_COORDINATOR`), generated by
+  `rake kafka:errors:generate` and used in place of numeric literals. The README has an "Errors" section with the
+  tree.
 
 ### Changed (stricter input than the first draft)
 
@@ -56,6 +267,19 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- **Consumer: metadata freshness is per topic.** The fetcher used the age of the whole cluster snapshot, so on a
+  shared `Cluster` a refresh of another topic made the consumer's topics look fresh and they were not renewed.
+- **No 300 s stall in offset lookups.** `beginning_offsets`, `end_offsets`, `offsets_for_times` and `position`
+  resolved leaders through `Cluster#metadata`, which fetched every topic of the cluster whenever the last full
+  refresh was `metadata_max_age` old. `Cluster#leader_for` now reads the cache, and only a topic that is itself old is
+  fetched.
+- A stall every `metadata_max_age` (300 s by default): once the last full refresh was that old, the next
+  `Cluster#connection` or `#broker` (a sender connecting, a fetch) blocked on a Metadata request for every topic in the
+  cluster, which can be megabytes on a large cluster. Both now read the cached broker list and refresh it, for the
+  brokers only, when the node is missing. `Cluster#brokers` no longer refreshes an old cache either.
+- A refresh of some topics no longer makes the rest of the cached snapshot look fresh: `ClusterMetadata` keeps the
+  fetch time of each topic (`topic_fetched_at`) and `merge_topics` leaves `fetched_at` (the time of the full refresh)
+  alone; the `metadata_min_age` floor is applied per topic.
 - Closing one `Producer` or consumer on a `Cluster` shared with other clients no longer fails their in-flight
   Produce or Fetch requests (for a non-idempotent producer that also removes a duplicate write).
 - Secrets no longer appear in YAML, `as_json` or Marshal dumps of configuration objects.

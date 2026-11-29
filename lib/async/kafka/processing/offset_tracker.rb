@@ -28,7 +28,7 @@ module Async
         # Offsets must be delivered in increasing order (a partition's records come in offset order).
         def delivered(offset)
           unless @last.nil? || offset > @last
-            raise ArgumentError, "offset #{offset} of #{tp.join("-")} delivered after offset #{@last}: " \
+            raise ArgumentError, "offset #{offset} of #{tp} delivered after offset #{@last}: " \
               "offsets must increase (do not seek a consumer that a processor owns)"
           end
           @first ||= offset
@@ -75,7 +75,7 @@ module Async
 
         def mark(offset, state)
           unless @state[offset] == :pending
-            raise ArgumentError, "offset #{offset} of #{tp.join("-")} was not delivered or is already finished"
+            raise ArgumentError, "offset #{offset} of #{tp} was not delivered or is already finished"
           end
           @state[offset] = state
           @pending -= 1

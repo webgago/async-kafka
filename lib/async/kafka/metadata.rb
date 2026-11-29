@@ -23,7 +23,12 @@ module Async
     end
 
     # An immutable snapshot of cluster metadata. `brokers` is {node_id => Broker}, `topics` {name => TopicInfo}.
-    ClusterMetadata = Data.define(:cluster_id, :controller_id, :brokers, :topics, :fetched_at) do
+    #
+    # Freshness is kept per topic: `topic_fetched_at` is {name => time that topic was last fetched}. `fetched_at` is
+    # the time of the refresh that created the snapshot (a full one, or the first partial one when no full refresh
+    # has run); a partial refresh of some topics (`merge_topics`) does not change it, so it never makes the
+    # snapshot's other topics look younger than they are.
+    ClusterMetadata = Data.define(:cluster_id, :controller_id, :brokers, :topics, :fetched_at, :topic_fetched_at) do
       def self.from_response(response, fetched_at:)
         brokers = response.brokers.to_h do |b|
           [b.node_id, Broker.new(node_id: b.node_id, host: b.host, port: b.port, rack: b.rack)]
@@ -33,7 +38,8 @@ module Async
           acc[t.name] = topic_info(t)
         end
         new(cluster_id: response.cluster_id, controller_id: response.controller_id, brokers: brokers.freeze,
-          topics: topics.freeze, fetched_at: fetched_at)
+          topics: topics.freeze, fetched_at: fetched_at,
+          topic_fetched_at: topics.keys.to_h {|name| [name, fetched_at]}.freeze)
       end
 
       def self.topic_info(topic)
@@ -47,10 +53,12 @@ module Async
       end
       private_class_method :topic_info
 
-      # A snapshot where the given partial update replaces (only) the topics it contains.
+      # A snapshot where the given partial update replaces (only) the topics it contains. The broker list is
+      # taken from the update; `fetched_at` is kept and only the topics of the update become younger.
       def merge_topics(update)
         with(brokers: update.brokers, controller_id: update.controller_id, cluster_id: update.cluster_id,
-          topics: topics.merge(update.topics).freeze, fetched_at: update.fetched_at)
+          topics: topics.merge(update.topics).freeze,
+          topic_fetched_at: topic_fetched_at.merge(update.topic_fetched_at).freeze)
       end
     end
   end

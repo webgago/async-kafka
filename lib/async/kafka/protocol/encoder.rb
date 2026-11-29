@@ -177,9 +177,20 @@ module Async
           self
         end
 
-        def raw(data)
-          @buf << (data.encoding == BINARY || data.ascii_only? ? data : data.b)
-          self
+        if String.method_defined?(:append_as_bytes) # Ruby 3.4+: no encoding check, no copy
+          def self.append_raw(buffer, data) = buffer.append_as_bytes(data)
+
+          def raw(data)
+            @buf.append_as_bytes(data)
+            self
+          end
+        else
+          def self.append_raw(buffer, data) = buffer << (data.encoding == BINARY || data.ascii_only? ? data : data.b)
+
+          def raw(data)
+            @buf << (data.encoding == BINARY || data.ascii_only? ? data : data.b)
+            self
+          end
         end
 
         private
@@ -196,12 +207,13 @@ module Async
           end
         end
 
+        # Integer#<< on a binary String appends one byte without allocating a String.
         def write_varint(v)
           while v > 0x7f
-            @buf << ((v & 0x7f) | 0x80).chr
+            @buf << ((v & 0x7f) | 0x80)
             v >>= 7
           end
-          @buf << v.chr
+          @buf << v
           self
         end
       end

@@ -3,10 +3,13 @@
 require "async"
 require "async/condition"
 require "async/semaphore"
-require "console"
 
 require_relative "errors"
+require_relative "options"
+require_relative "runtime"
+require_relative "validate"
 require_relative "wakeup"
+require_relative "waiting"
 require_relative "consumer"
 require_relative "processing/offset_tracker"
 require_relative "processing/commit_policy"
@@ -23,7 +26,8 @@ module Async
       def kafka_offset = kafka_record&.offset
     end
 
-    # What Processor#stats returns. Offsets are "next offset to read" (what a commit stores).
+    # What Processor#stats returns. Offsets are "next offset to read" (what a commit stores). `committed_offsets` and
+    # `watermarks` are keyed by TopicPartition; `paused` and `assigned` are Arrays of TopicPartition.
     ProcessorStats = Data.define(:delivered, :processed, :failed, :skipped, :in_flight, :queued, :commits,
       :stale_commits, :committed_offsets, :watermarks, :paused, :assigned)
 
@@ -73,6 +77,18 @@ module Async
     # the heartbeat is independent anyway (see Consumer). The consumer's own fetch buffer is capped too
     # (`max_buffered_records`, default 4 x max_queued_records).
     #
+    # Handler contract: the handler is called as `handler.call(message)` with exactly one argument, a ConsumerRecord
+    # (also named Async::Kafka::Message); it never receives the processor. Code that needs it (`stop`, `stats`,
+    # `commit_now`) creates the Processor itself and calls `run`: `processor = Processor.new(...);
+    # processor.run {|message| ... processor.stop ...}`.
+    #
+    # Deserializers (`key_deserializer:`, `value_deserializer:`, callables taking the bytes of a non-nil key / value):
+    # applied in the handler's task right before the handler runs, so the handler gets `message.value` deserialized
+    # (`raw_value` keeps the bytes) and a deserializer that raises (DeserializationError, with the original error as
+    # `cause`) fails that one message like a failing handler would: it goes to `on_error` with the undeserialized
+    # message and the other messages are not affected. (Not applied to the Consumer you pass as `consumer:`; give that
+    # one its own deserializers, then a failure is raised from its `poll` and fails the processor.)
+    #
     # Errors (`on_error:`): a StandardError from the handler is passed to `on_error`.
     # * `:raise` (default): unhandled. The processor stops dispatching, lets the running handlers finish (bounded by
     #   `shutdown_timeout`), commits what finished below the failed message, leaves the group, closes, and `run`
@@ -93,15 +109,69 @@ module Async
     # `on_assigned` / `on_revoked` / `on_lost` of the user run after the processor's own work.
     class Processor
       Failure = Struct.new(:error, :record)
-      WaitExpired = Class.new(StandardError)
-      private_constant :WaitExpired
-
       COMMIT_MODES = %i[batch message].freeze
       ORDERINGS = %i[partition key none].freeze
       NO_KEY = :no_key
       CANCEL_GRACE = 2
       # Default for `max_outstanding_records`, raised to 2 x max_queued_records when that is larger.
       DEFAULT_MAX_OUTSTANDING = 10_000
+
+      # The options of a Processor; every other option goes to the Consumer it builds (Consumer::OPTIONS and
+      # Cluster::OPTIONS), except `enable_auto_commit`, which the processor owns.
+      OPTIONS = Options::Schema.new("Processor").tap do |schema|
+        schema.option :commit, default: :batch, unit: ":batch or :message",
+          doc: "when offsets are committed: :batch (after commit_threshold messages or commit_interval) or :message (every finished message, in order)",
+          check: ->(name, value) do
+            mode = value.respond_to?(:to_sym) ? value.to_sym : value
+            raise ConfigError, "commit must be :batch or :message (got #{value.inspect})" unless COMMIT_MODES.include?(mode)
+          end
+        schema.option :ordering, default: :partition, unit: ":partition, :key or :none",
+          doc: "which messages may run concurrently: one per partition, one per key within a partition, or all",
+          check: ->(name, value) do
+            mode = value.respond_to?(:to_sym) ? value.to_sym : value
+            raise ConfigError, "ordering must be :partition, :key or :none (got #{value.inspect})" unless ORDERINGS.include?(mode)
+          end
+        schema.option :concurrency, default: 100, check: Validate::POSITIVE_INTEGER, unit: "handlers",
+          doc: "handlers running at once"
+        schema.option :commit_interval, default: 5, check: Validate::POSITIVE, unit: "seconds",
+          doc: "with commit: :batch, the longest a finished message waits for its commit"
+        schema.option :commit_threshold, default: 1000, check: Validate::POSITIVE_INTEGER, unit: "messages",
+          doc: "with commit: :batch, finished messages that trigger a commit"
+        schema.option :shutdown_timeout, default: 30, check: Validate::NON_NEGATIVE, unit: "seconds",
+          doc: "how long running handlers get to finish when the processor stops"
+        schema.option :on_error, default: :raise, unit: ":raise, :skip or a callable (error, message)",
+          doc: "what a failing handler does: stop the processor, skip the message, or ask the callable",
+          check: ->(_name, value) do
+            unless value == :raise || value == :skip || value.respond_to?(:call)
+              raise ConfigError, "on_error must be :raise, :skip or a callable taking (error, message) (got #{value.inspect})"
+            end
+          end
+        schema.option :spawn, nullable: true, check: Validate::CALLABLE, unit: "callable",
+          doc: "runs a handler as a task of your choosing (a block runs as a concurrent task)"
+        schema.option :max_queued_records, nullable: true, default_label: "2 x concurrency", check: Validate::POSITIVE_INTEGER,
+          unit: "messages", doc: "polled messages waiting for a free handler"
+        schema.option :max_lane_records, nullable: true, default_label: "max_queued_records / 2", check: Validate::POSITIVE_INTEGER,
+          unit: "messages", doc: "queued messages of one lane (partition or key)"
+        schema.option :max_outstanding_records, nullable: true, default_label: "max(#{DEFAULT_MAX_OUTSTANDING}, 2 x max_queued_records)",
+          check: Validate::POSITIVE_INTEGER, unit: "messages", doc: "queued plus running plus finished-but-uncommitted messages"
+        schema.option :revoke_timeout, nullable: true, default_label: "80% of the consumer's rebalance_timeout",
+          check: Validate::POSITIVE, unit: "seconds", doc: "how long the handlers of revoked partitions get to finish"
+        schema.option :poll_timeout, default: 0.5, check: Validate::POSITIVE, unit: "seconds",
+          doc: "longest a poll waits (capped to a quarter of max_poll_interval)"
+        schema.option :keepalive_interval, default: 1.0, check: Validate::POSITIVE, unit: "seconds",
+          doc: "how often the group is told the processor is alive while every handler is busy (capped like poll_timeout)"
+        schema.option :on_assigned, nullable: true, check: Validate::CALLABLE, unit: "callable",
+          doc: "called with the assigned partitions, after the processor's own work"
+        schema.option :on_revoked, nullable: true, check: Validate::CALLABLE, unit: "callable",
+          doc: "called with the revoked partitions, after the processor's own work"
+        schema.option :on_lost, nullable: true, check: Validate::CALLABLE, unit: "callable",
+          doc: "called when the membership was lost, after the processor's own work"
+        schema.option :key_deserializer, nullable: true, check: Validate::CALLABLE, unit: "callable",
+          doc: "applied to message keys (see Consumer)"
+        schema.option :value_deserializer, nullable: true, check: Validate::CALLABLE, unit: "callable",
+          doc: "applied to message values (see Consumer)"
+        schema.import Options::COMMON, :logger, :clock, :random
+      end
 
       # Everything the processor knows about one assigned partition.
       class PartitionState
@@ -138,57 +208,45 @@ module Async
 
       attr_reader :consumer, :failure, :commit_mode, :ordering
 
-      # `topics` are subscribed by `run`. Options not listed here (bootstrap_servers:, group_id:, client_id:,
+      # `topics` are subscribed by `run`. Options not listed in OPTIONS (bootstrap_servers:, group_id:, client_id:,
       # group_instance_id:, session_timeout:, ... see Consumer) go to the Consumer. Must be called inside a reactor.
-      def initialize(topics, consumer: nil, commit: :batch, ordering: :partition, concurrency: 100,
-        commit_interval: 5, commit_threshold: 1000, shutdown_timeout: 30, on_error: :raise, spawn: nil,
-        max_queued_records: nil, max_lane_records: nil, max_outstanding_records: nil, revoke_timeout: nil, poll_timeout: 0.5,
-        keepalive_interval: 1.0, on_assigned: nil, on_revoked: nil, on_lost: nil, logger: Console, clock: Processing::MONOTONIC_CLOCK,
-        **consumer_options)
-        @commit_mode = commit.respond_to?(:to_sym) ? commit.to_sym : commit
-        @ordering = ordering.respond_to?(:to_sym) ? ordering.to_sym : ordering
-        raise ConfigError, "commit must be :batch or :message (got #{commit.inspect})" unless COMMIT_MODES.include?(@commit_mode)
-        raise ConfigError, "ordering must be :partition, :key or :none (got #{ordering.inspect})" unless ORDERINGS.include?(@ordering)
-        positive_integer!(:concurrency, concurrency)
-        positive_integer!(:commit_threshold, commit_threshold)
-        positive_number!(:commit_interval, commit_interval)
-        positive_number!(:poll_timeout, poll_timeout)
-        positive_number!(:keepalive_interval, keepalive_interval)
-        raise ConfigError, "shutdown_timeout must be a non-negative number (got #{shutdown_timeout.inspect})" unless
-          shutdown_timeout.is_a?(Numeric) && shutdown_timeout >= 0
-        unless on_error == :raise || on_error == :skip || on_error.respond_to?(:call)
-          raise ConfigError, "on_error must be :raise, :skip or a callable taking (error, message) (got #{on_error.inspect})"
-        end
-        raise ConfigError, "spawn must respond to #call (a block runs as a concurrent task)" unless spawn.nil? || spawn.respond_to?(:call)
-        @max_queued = max_queued_records || 2 * concurrency
-        positive_integer!(:max_queued_records, @max_queued)
+      # An unknown option raises ConfigError (with a "did you mean" hint).
+      def initialize(topics, consumer: nil, **options)
+        # bootstrap_servers: and cluster: are arguments of Consumer.new, not options of its schema
+        own, consumer_options = Options.partition(options.except(:bootstrap_servers, :cluster), own: OPTIONS,
+          rest: [Consumer::OPTIONS, Cluster::OPTIONS])
+        consumer_options.merge!(options.slice(:bootstrap_servers, :cluster))
+        resolved = OPTIONS.resolve(own)
+        @commit_mode = resolved[:commit].to_sym
+        @ordering = resolved[:ordering].to_sym
+        concurrency = resolved[:concurrency]
+        @max_queued = resolved[:max_queued_records] || 2 * concurrency
         # small polls: `poll` serves partitions round-robin per call, so the queue fills evenly instead of one lane at a time
         @poll_batch = [[@max_queued / 8, 1].max, 500].min
-        @max_lane = max_lane_records || [@max_queued / 2, 1].max
-        positive_integer!(:max_lane_records, @max_lane)
-        @max_outstanding = max_outstanding_records || [DEFAULT_MAX_OUTSTANDING, 2 * @max_queued].max
-        positive_integer!(:max_outstanding_records, @max_outstanding)
-        @callbacks = {on_assigned: on_assigned, on_revoked: on_revoked, on_lost: on_lost}
-        @callbacks.each do |name, callback|
-          raise ConfigError, "#{name} must respond to #call" unless callback.nil? || callback.respond_to?(:call)
-        end
+        @max_lane = resolved[:max_lane_records] || [@max_queued / 2, 1].max
+        @max_outstanding = resolved[:max_outstanding_records] || [DEFAULT_MAX_OUTSTANDING, 2 * @max_queued].max
+        @callbacks = resolved.slice(:on_assigned, :on_revoked, :on_lost)
         @topics = topics
-        @on_error = on_error
-        @spawn = spawn
+        @on_error = resolved[:on_error]
+        @key_deserializer = resolved[:key_deserializer]
+        @value_deserializer = resolved[:value_deserializer]
+        @spawn = resolved[:spawn]
         @concurrency = concurrency
-        @shutdown_timeout = shutdown_timeout
-        @poll_timeout = poll_timeout
-        @keepalive_interval = keepalive_interval
-        @logger = logger
-        @policy = Processing::CommitPolicy.build(@commit_mode, interval: commit_interval, threshold: commit_threshold,
-          clock: clock)
-        @consumer = build_consumer(consumer, consumer_options)
+        @shutdown_timeout = resolved[:shutdown_timeout]
+        @poll_timeout = resolved[:poll_timeout]
+        @keepalive_interval = resolved[:keepalive_interval]
+        @runtime = Runtime.from(resolved)
+        @logger = @runtime.logger
+        @policy = Processing::CommitPolicy.build(@commit_mode, interval: resolved[:commit_interval],
+          threshold: resolved[:commit_threshold], clock: @runtime.clock)
+        # the runtime the processor was given reaches the consumer it builds (a consumer: passed in keeps its own)
+        @consumer = build_consumer(consumer, consumer_options, own.slice(:logger, :clock, :random))
         # a poll that waits longer than max_poll_interval would itself make the member leave
         if (interval = @consumer.max_poll_interval)
           @poll_timeout = [@poll_timeout, interval / 4.0].min
           @keepalive_interval = [@keepalive_interval, interval / 4.0].min
         end
-        @revoke_timeout = revoke_timeout || (rebalance = @consumer.rebalance_timeout || 300
+        @revoke_timeout = resolved[:revoke_timeout] || (rebalance = @consumer.rebalance_timeout || 300
                                              [rebalance * 0.8, rebalance - 5].max)
         init_state
       end
@@ -249,6 +307,7 @@ module Async
 
       def init_state
         @partitions = {}
+        @topic_partitions = {} # {topic => {partition => TopicPartition}}, see topic_partition_of
         @ready = []
         @running = {}
         @cancelled = {}.compare_by_identity # handler tasks stopped by us: whatever they report afterwards is void
@@ -277,7 +336,7 @@ module Async
         @commit_lock = Async::Semaphore.new(1)
       end
 
-      def build_consumer(consumer, options)
+      def build_consumer(consumer, options, runtime_options)
         if consumer
           raise ConfigError, "pass either consumer: or consumer options, not both (got #{options.keys.inspect})" unless options.empty?
           raise ConfigError, "consumer must be an Async::Kafka::Consumer" unless consumer.is_a?(Consumer)
@@ -291,16 +350,8 @@ module Async
         if options.fetch(:enable_auto_commit, false)
           raise ConfigError, "the processor commits offsets itself: enable_auto_commit cannot be turned on (use commit: :batch or :message)"
         end
-        options = {max_buffered_records: [4 * @max_queued, 1000].max}.merge(options)
+        options = {max_buffered_records: [4 * @max_queued, 1000].max}.merge(runtime_options).merge(options)
         Consumer.new(**options, enable_auto_commit: false)
-      end
-
-      def positive_integer!(name, value)
-        raise ConfigError, "#{name} must be a positive Integer (got #{value.inspect})" unless value.is_a?(Integer) && value.positive?
-      end
-
-      def positive_number!(name, value)
-        raise ConfigError, "#{name} must be a positive number (got #{value.inspect})" unless value.is_a?(Numeric) && value.positive?
       end
 
       # ---- start and stop ----
@@ -377,9 +428,9 @@ module Async
       # dispatcher, which does that while running, is already stopped, and a member that stays silent for
       # max_poll_interval leaves the group and revokes (with revoke_timeout, not shutdown_timeout) under the handlers.
       def drain
-        deadline = Processing::MONOTONIC_CLOCK.call + @shutdown_timeout
+        deadline = @runtime.now + @shutdown_timeout
         until @in_flight.zero?
-          left = deadline - Processing::MONOTONIC_CLOCK.call
+          left = deadline - @runtime.now
           break if left <= 0
           begin
             @consumer.keepalive!
@@ -407,11 +458,7 @@ module Async
 
       # Waits until the block is true, signalled by every completion. True, or false after `timeout` seconds.
       def wait_until(timeout)
-        return true if yield
-        Async::Task.current.with_timeout(timeout, WaitExpired) {@idle.wait until yield}
-        true
-      rescue WaitExpired
-        false
+        Waiting.wait(@idle, timeout) {yield}
       end
 
       # ---- dispatcher ----
@@ -432,11 +479,18 @@ module Async
         raise unless @stopping
       end
 
+      # The record's TopicPartition, one shared instance per partition (no allocation or validation per record).
+      def topic_partition_of(record)
+        by_partition = (@topic_partitions[record.topic] ||= {})
+        by_partition[record.partition] ||= TopicPartition.new(record.topic, record.partition)
+      end
+
       # No yielding in here: revocation (another fiber) never sees a half-routed batch.
       def route(records)
         touched = {}
         records.each do |record|
-          part = (@partitions[[record.topic, record.partition]] ||= PartitionState.new([record.topic, record.partition].freeze))
+          tp = topic_partition_of(record)
+          part = (@partitions[tp] ||= PartitionState.new(tp))
           next if part.closed
           part.tracker.delivered(record.offset)
           lane = lane_for(part, record)
@@ -469,11 +523,11 @@ module Async
           return if part.queued < @max_lane
           # pausing drops the partition's fetch buffer and refetching costs a round trip: only worth it when another
           # partition has fetched records that wait for room in the queue
-          return unless @consumer.buffered_partitions.any? {|tp| tp != part.tp}
+          return unless @consumer.buffered_besides?(part.tp)
         end
         part.paused = true
         @consumer.pause(part.tp)
-      rescue ArgumentError
+      rescue NotAssignedError
         part.paused = false
       end
 
@@ -481,7 +535,7 @@ module Async
         return unless part.paused && part.queued <= @max_lane / 2 && part.tracker.outstanding <= @max_outstanding / 2
         part.paused = false
         @consumer.resume(part.tp) unless part.closed
-      rescue ArgumentError
+      rescue NotAssignedError
         nil
       end
 
@@ -537,7 +591,7 @@ module Async
         resolved = false
         handled = false
         begin
-          @handler.call(record)
+          @handler.call(record.deserialize(key_deserializer: @key_deserializer, value_deserializer: @value_deserializer))
           handled = true
           resolved = true
         rescue StandardError => e
@@ -660,7 +714,7 @@ module Async
           # assigned again (on_assigned cleared @committed), and must not repopulate it for the new assignment
           issued = @partitions.slice(*offsets.keys)
           begin
-            stored = @consumer.commit(offsets, sync: true)
+            stored = @consumer.commit(offsets)
             stored.each do |tp, offset|
               part = issued[tp]
               @committed[tp] = offset if part && !part.lost && @partitions[tp].equal?(part)
@@ -731,21 +785,25 @@ module Async
     end
 
     # Subscribes to `topics` as a group member and runs the block for every message; see Processor for the options.
-    # A block with two parameters (`|message, processor|`) also gets the Processor, e.g. to `processor.stop`.
-    # Returns the processor's stats after a stop (or raises the cancellation when the surrounding task is stopped,
-    # after the graceful shutdown), raises when a handler failed (`on_error: :raise`) or the consumer failed.
+    # The block is called with exactly one argument, the message (a ConsumerRecord). To stop the processor from
+    # inside, or to read its stats, create it yourself: `processor = Async::Kafka::Processor.new(topics, **options)`
+    # and `processor.run {|message| ...}`. `consume` runs until the surrounding task is stopped (it then shuts down
+    # gracefully and re-raises the cancellation) and raises when a handler failed (`on_error: :raise`) or the
+    # consumer failed.
+    #
+    # Called outside a reactor, it runs one itself (`Sync`), so the smallest script needs nothing else; Ctrl-C then
+    # shuts the consumer down gracefully (handlers finish, offsets are committed, the group is left) and `consume`
+    # returns nil instead of raising Interrupt. Inside a reactor it runs in the caller's task and Interrupt (and any
+    # other exception) is the caller's to handle.
     def self.consume(topics, **options, &handler)
       raise ArgumentError, "consume needs a block taking the message" unless handler
-      processor = Processor.new(topics, **options)
-      processor.run(&(takes_processor?(handler) ? ->(message) {handler.call(message, processor)} : handler))
-    end
+      return Processor.new(topics, **options).run(&handler) if Async::Task.current?
 
-    # Whether the handler declares a second positional parameter (required or optional) for the Processor. Decided
-    # from the parameters, not the arity: `proc {|m, processor = nil|}` has arity 1 and `->(m, processor = nil)` -2.
-    # A lone rest (`&:sym`, `|*args|`) or `|m, *rest|` is not a request for the processor.
-    def self.takes_processor?(handler)
-      handler.parameters.count {|type, _| type == :req || type == :opt} >= 2
+      begin
+        Sync {Processor.new(topics, **options).run(&handler)}
+      rescue Interrupt
+        nil
+      end
     end
-    private_class_method :takes_processor?
   end
 end

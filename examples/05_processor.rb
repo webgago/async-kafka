@@ -1,8 +1,9 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Step 5: the high-level API most applications want. Async::Kafka.consume joins a group, runs the block for
+# Step 5: the high-level API most applications want. Async::Kafka::Processor joins a group, runs the block for
 # every message with a concurrency limit and an ordering rule, and commits the offsets of finished messages.
+# (Async::Kafka.consume is the same in one call, for handlers that never need the processor itself.)
 #
 #   bundle exec ruby examples/05_processor.rb
 #   MAX_MESSAGES=20 bundle exec ruby examples/05_processor.rb     # stop after ~20 (running handlers finish)
@@ -19,7 +20,7 @@ handled = 0
 
 begin
   Sync do
-    stats = Async::Kafka.consume([Examples::ORDERS],
+    processor = Async::Kafka::Processor.new([Examples::ORDERS],
       bootstrap_servers: Examples::BOOTSTRAP,
       group_id: ENV.fetch("GROUP", "examples-processor"),
       auto_offset_reset: :earliest,
@@ -28,7 +29,8 @@ begin
       commit: :batch,       # every 5 s / 1000 messages, on rebalance and on shutdown; or :message
       # A handler error: log it and move on. The default (:raise) drains, commits what finished and re-raises.
       on_error: ->(error, message) {warn "skipping #{message.topic}-#{message.partition}@#{message.offset}: #{error.message}"}
-    ) do |message, processor| # the second block parameter is optional
+    )
+    stats = processor.run do |message| # the block takes the message only; `processor` is the object above
       order = JSON.parse(message.value)
       sleep(rand * 0.2) # stands for real IO (an HTTP call, a DB write); it yields to the other handlers
       handled += 1

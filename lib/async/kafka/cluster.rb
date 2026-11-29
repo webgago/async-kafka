@@ -4,10 +4,15 @@ require "async"
 require "async/condition"
 
 require_relative "errors"
+require_relative "options"
+require_relative "runtime"
+require_relative "validate"
 require_relative "metadata"
 require_relative "connection"
 require_relative "connection_pool"
 require_relative "security"
+require_relative "single_flight"
+require_relative "cluster/metadata_tracker"
 
 module Async
   module Kafka
@@ -19,69 +24,77 @@ module Async
     # retriable error); `metadata_max_age` makes `metadata` refresh on its own.
     class Cluster
       DEFAULT_PORT = 9092
-      MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
       # First Metadata version with allow_auto_topic_creation; older ones cannot ask the broker not to create topics.
       MIN_METADATA_VERSION = 4
 
-      # One refresh in progress for `topics` (nil = all topics); waiters block in #wait and get its result (or error).
-      class Flight
-        def initialize(topics)
-          @topics = topics
-          @condition = Async::Condition.new
-          @done = false
-        end
+      attr_reader :bootstrap_servers, :client_id, :metadata_min_age, :metadata_max_age, :security, :runtime
 
-        def done? = @done
-
-        # Whether this refresh fetches everything a caller asking for `topics` needs.
-        def covers?(topics)
-          @topics.nil? || (!topics.nil? && (topics - @topics).empty?)
-        end
-
-        def wait
-          @condition.wait until @done
-          raise @error if @error
-          @value
-        end
-
-        def finish(value: nil, error: nil)
-          @value = value
-          @error = error
-          @done = true
-          @condition.signal
-        end
+      # The options of a Cluster, which the clients pass on (`Producer.new(connect_timeout: 5, ...)`). A Cluster
+      # created by hand takes the same keywords; an unknown one raises ConfigError.
+      OPTIONS = Options::Schema.new("Cluster").tap do |schema|
+        schema.option :client_id, default: "async-kafka", unit: "string", java: "client.id",
+          doc: "sent to the brokers in every request (the Producer and Consumer default it to their own name)"
+        schema.option :connect_timeout, default: 10, check: Validate::POSITIVE, unit: "seconds",
+          java: "socket.connection.setup.timeout.ms", doc: "dialing a broker, including TLS and SASL"
+        schema.option :request_timeout_overhead, default: 10, check: Validate::NON_NEGATIVE, unit: "seconds",
+          doc: "added to a request's own timeout before the connection gives up waiting for the answer"
+        schema.option :max_in_flight, default: 5, check: Validate::POSITIVE_INTEGER, unit: "requests per connection",
+          java: "max.in.flight.requests.per.connection", doc: "requests outstanding on one connection"
+        schema.option :max_frame_size, default: Connection::MAX_FRAME_SIZE, check: Validate::POSITIVE_INTEGER,
+          unit: "bytes", doc: "largest response frame accepted from a broker"
+        schema.option :metadata_min_age, default: 5, check: Validate::NON_NEGATIVE, unit: "seconds",
+          doc: "floor between two metadata refreshes (bypassed after a retriable error)"
+        schema.option :metadata_max_age, default: 300, check: Validate::POSITIVE, unit: "seconds",
+          java: "metadata.max.age.ms", doc: "metadata is refreshed on its own once older than this"
+        schema.option :socket_factory, default: nil, nullable: true, check: Validate::CALLABLE,
+          doc: "callable (host, port, connect_timeout:) returning a connected socket; replaces the one the security protocol builds"
+        schema.option :security, default: nil, doc: "a ready Async::Kafka::Security"
+        schema.option :security_protocol, default: nil, java: "security.protocol",
+          doc: ":plaintext, :ssl, :sasl_plaintext or :sasl_ssl (see Security)"
+        schema.option :ssl, default: nil, doc: "Hash of TLS options (see Security)"
+        schema.option :sasl, default: nil, doc: "Hash of SASL options (see Security)"
+        schema.option :parent, default: nil, api_private: true, default_label: "the creating task",
+          doc: "the task that owns the connection reader fibers"
+        schema.import Options::COMMON, :clock, :random, :logger
       end
-      private_constant :Flight
-
-      attr_reader :bootstrap_servers, :client_id, :metadata_max_age, :security
 
       # `parent` is the task that owns connection reader fibers (default: the task constructing the cluster).
       #
       # Connection security (the same for every connection, including those to brokers found through metadata):
       # `security:` a ready Async::Kafka::Security, or `security_protocol:` (:plaintext, :ssl, :sasl_plaintext,
       # :sasl_ssl) with `ssl:` and `sasl:` option Hashes; see Security. An explicit `socket_factory:` replaces
-      # the socket the security protocol would build.
-      def initialize(bootstrap_servers:, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
-        request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: Connection::MAX_FRAME_SIZE,
-        metadata_min_age: 5, metadata_max_age: 300, clock: MONOTONIC_CLOCK, parent: Async::Task.current?,
-        security: nil, security_protocol: nil, ssl: nil, sasl: nil)
+      # the socket the security protocol would build. All options are checked (ConfigError), see OPTIONS.
+      def initialize(bootstrap_servers:, **options)
+        unknown = options.keys - OPTIONS.names
+        Options.reject_unknown!(unknown, OPTIONS.names, "Cluster") unless unknown.empty?
+        settings = OPTIONS.resolve(options)
+        parent = options.key?(:parent) ? options[:parent] : Async::Task.current?
+        client_id = settings[:client_id]
+        socket_factory = settings[:socket_factory]
+        connect_timeout = settings[:connect_timeout]
+        request_timeout_overhead = settings[:request_timeout_overhead]
+        max_in_flight = settings[:max_in_flight]
+        max_frame_size = settings[:max_frame_size]
         @bootstrap_servers = self.class.parse_servers(bootstrap_servers).freeze
-        @security = Security.resolve(security: security, security_protocol: security_protocol, ssl: ssl, sasl: sasl)
-        Connection.validate_max_in_flight!(max_in_flight)
+        @runtime = Runtime.from(settings)
+        @security = Security.resolve(security: settings[:security], security_protocol: settings[:security_protocol],
+          ssl: settings[:ssl], sasl: settings[:sasl], logger: @runtime.logger)
         @client_id = client_id
-        @metadata_min_age = metadata_min_age
-        @metadata_max_age = metadata_max_age
-        @clock = clock
+        @metadata_min_age = settings[:metadata_min_age]
+        @metadata_max_age = settings[:metadata_max_age]
+        @clock = @runtime.clock
         @metadata = nil
         @full = false
         @full_fetched_at = nil
-        @topic_fetched_at = {}
+        @refreshed_at = nil
         @flight = nil
+        @metadata_tracker = nil
         @parent = parent
         @pool = ConnectionPool.new do |host, port, node_id|
           Connection.new(host, port, node_id: node_id, client_id: client_id, socket_factory: socket_factory,
             connect_timeout: connect_timeout, request_timeout_overhead: request_timeout_overhead,
-            max_in_flight: max_in_flight, max_frame_size: max_frame_size, parent: parent, security: @security)
+            max_in_flight: max_in_flight, max_frame_size: max_frame_size, parent: parent, security: @security,
+            runtime: @runtime)
         end
       end
 
@@ -90,10 +103,10 @@ module Async
         list = servers.is_a?(String) ? servers.split(",") : Array(servers)
         parsed = list.map(&:strip).reject(&:empty?).map do |entry|
           match = entry.match(/\A(?:\[(?<host>[^\]]+)\]|(?<host>[^:]+))(?::(?<port>\d+))?\z/) or
-            raise ArgumentError, "invalid bootstrap server #{entry.inspect} (expected host:port)"
+            raise ConfigError, "invalid bootstrap server #{entry.inspect} (expected host:port)"
           [match[:host], match[:port] ? Integer(match[:port], 10) : DEFAULT_PORT]
         end
-        raise ArgumentError, "bootstrap_servers is empty" if parsed.empty?
+        raise ConfigError, "bootstrap_servers is empty" if parsed.empty?
         parsed
       end
 
@@ -108,9 +121,23 @@ module Async
         @pool.checkout(key, broker.host, broker.port, node_id: node_id)
       end
 
+      # The one MetadataTracker of this cluster: per-topic freshness, stale marks and a background refresher shared
+      # by every client of the cluster. Created on first use; closed with the cluster.
+      def metadata_tracker
+        @metadata_tracker ||= MetadataTracker.new(
+          fetch: ->(topics) {refresh_metadata!(topics: topics, force: true)},
+          max_age: @metadata_max_age, runtime: @runtime, seed: ->(topic) {@metadata&.topic_fetched_at&.[](topic)},
+          parent: -> {@parent&.alive? ? @parent : Async::Task.current})
+      end
+
       # Closes and forgets the connections that were opened with `owner: owner`.
       def close_owner_connections(owner)
         @pool.close_where {|key| key.size == 3 && key[2].equal?(owner)}
+      end
+
+      # Closes the one connection `owner` holds to `node_id` for `purpose` (see #connection).
+      def close_owner_connection(node_id, purpose, owner)
+        @pool.close_where {|key| key.size == 3 && key[0] == node_id && key[1] == purpose && key[2].equal?(owner)}
       end
 
       def request(node_id, message, purpose: :normal, version: nil, timeout: nil, owner: nil)
@@ -119,19 +146,20 @@ module Async
 
       # Cached metadata; fetched on first use and again once the last full (all topics) refresh is older than
       # `metadata_max_age`. A partial refresh updates its topics but does not reset that age for the others.
+      # Callers that need only the broker list (`broker`, `brokers`, `connection`) do not go through here: they
+      # read the cache and never block on a full refresh just because it is old.
       def metadata
         refresh_metadata!(force: true) if @metadata.nil? || @clock.call - @full_fetched_at >= @metadata_max_age
         @metadata
       end
 
-      # The last snapshot without any network I/O (nil before the first refresh), and its age in seconds.
+      # The last snapshot without any network I/O (nil before the first refresh); see #topic_age for the age of a topic.
       def cached_metadata = @metadata
-      def metadata_age = @metadata ? age(@metadata) : nil
 
       # Seconds since `name` was last fetched (by a full or a partial refresh), nil when it never was. A partial
       # refresh of other topics does not make it younger.
       def topic_age(name)
-        fetched = @topic_fetched_at[name]
+        fetched = @metadata&.topic_fetched_at&.[](name)
         fetched && @clock.call - fetched
       end
 
@@ -141,40 +169,51 @@ module Async
         topics = topics&.map(&:to_s)&.uniq
         while (flight = @flight) && !flight.done?
           snapshot = flight.wait
-          return snapshot if flight.covers?(topics)
+          return snapshot if covers?(flight.key, topics)
         end
         return @metadata if !force && @metadata && fresh?(topics)
         run_refresh(topics)
       end
 
-      def brokers = metadata.brokers.values
+      # The brokers of the cached metadata (loaded on first use; never refreshed for being old).
+      def brokers = (@metadata || metadata).brokers.values
       def topics = metadata.topics.values
       def topic(name) = metadata.topics[name]
 
+      # The Broker with this node id, from the cached broker list. Only when the node is not in it, the broker list
+      # is refreshed (a Metadata request for no topics, single-flight, and subject to `metadata_min_age`), once; a
+      # node that is still missing raises BROKER_NOT_AVAILABLE. Age alone never triggers a refresh here.
       def broker(node_id)
-        metadata.brokers.fetch(node_id) do
-          raise Errors.exception_for(8, "node #{node_id} is not in the cluster metadata")
+        found = @metadata&.brokers&.[](node_id)
+        return found if found
+        snapshot = @metadata ? refresh_metadata!(topics: []) : metadata # the very first load is a full one
+        snapshot.brokers.fetch(node_id) do
+          raise Errors.exception_for(Errors::Code::BROKER_NOT_AVAILABLE, "node #{node_id} is not in the cluster metadata")
         end
       end
 
       # The leader Broker of a partition. Raises a (retriable) Errors:: error when the topic or partition is
       # unknown or has no leader; the caller should refresh metadata and retry.
+      # Reads the cached snapshot (fetching it only when there is none yet): it never blocks on the full refresh that
+      # `metadata` runs once the last one is `metadata_max_age` old. Keeping a topic young is the caller's business
+      # (`metadata_tracker.ensure_fresh` / `stale!`).
       def leader_for(topic_name, partition)
-        snapshot = metadata
+        snapshot = @metadata || metadata
         what = "#{topic_name}-#{partition}"
         topic = snapshot.topics[topic_name] or
-          raise Errors.exception_for(3, "topic #{topic_name.inspect} is not in the cached metadata")
+          raise Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "topic #{topic_name.inspect} is not in the cached metadata")
         Errors.raise_for(topic.error_code, "topic #{topic_name.inspect}")
-        info = topic.partition(partition) or raise Errors.exception_for(3, "partition #{what} does not exist")
+        info = topic.partition(partition) or raise Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "partition #{what} does not exist")
         unless info.leader?
-          raise Errors.exception_for(info.error_code.zero? ? 5 : info.error_code, "partition #{what} has no leader")
+          raise Errors.exception_for(info.error_code.zero? ? Errors::Code::LEADER_NOT_AVAILABLE : info.error_code, "partition #{what} has no leader")
         end
         snapshot.brokers.fetch(info.leader) do
-          raise Errors.exception_for(8, "leader #{info.leader} of #{what} is not in the cluster metadata")
+          raise Errors.exception_for(Errors::Code::BROKER_NOT_AVAILABLE, "leader #{info.leader} of #{what} is not in the cluster metadata")
         end
       end
 
       def close
+        @metadata_tracker&.close
         @pool.close
         self
       end
@@ -186,11 +225,23 @@ module Async
 
       private
 
-      def age(snapshot) = @clock.call - snapshot.fetched_at
+      # Whether a refresh of `fetched` (nil = all topics) fetches everything a caller asking for `topics` needs.
+      def covers?(fetched, topics)
+        fetched.nil? || (!topics.nil? && (topics - fetched).empty?)
+      end
 
+      # Whether the cache is younger than `metadata_min_age` for what a caller asking for `topics` needs: every
+      # named topic fetched within the floor (a refresh of other topics does not count); all topics (nil) fetched
+      # by a full refresh within it; no topics ([], brokers only) a refresh of any kind within it.
       def fresh?(topics)
-        covered = topics.nil? ? @full : topics.all? {|name| @metadata.topics.key?(name)}
-        covered && age(@metadata) < @metadata_min_age
+        now = @clock.call
+        if topics.nil?
+          @full && now - @full_fetched_at < @metadata_min_age
+        elsif topics.empty?
+          now - @refreshed_at < @metadata_min_age
+        else
+          topics.all? {|name| (fetched = @metadata.topic_fetched_at[name]) && now - fetched < @metadata_min_age}
+        end
       end
 
       # The fetch runs in a task of its own, not in the caller's fiber: a refresh holds the shared :normal
@@ -198,7 +249,7 @@ module Async
       # would terminate that connection and fail every unrelated request in flight on it. The caller only waits
       # for the flight, so cancelling it merely stops the waiting; the refresh finishes and caches its answer.
       def run_refresh(topics)
-        flight = @flight = Flight.new(topics)
+        flight = @flight = SingleFlight.new(topics)
         owner = @parent&.alive? ? @parent : Async::Task.current
         owner.async(annotation: "kafka metadata refresh") {fly(flight, topics)}
         flight.wait
@@ -213,11 +264,10 @@ module Async
             @metadata = update
             @full = topics.nil?
             @full_fetched_at = update.fetched_at
-            @topic_fetched_at = update.topics.keys.to_h {|name| [name, update.fetched_at]} if topics.nil?
           else
             @metadata = @metadata.merge_topics(update)
           end
-          update.topics.each_key {|name| @topic_fetched_at[name] = update.fetched_at}
+          @refreshed_at = update.fetched_at
           drop_moved_brokers(previous, @metadata)
           completed = true
           flight.finish(value: @metadata)

@@ -1,213 +1,122 @@
 # async-kafka
 
-A Kafka client for Ruby built on fibers (the [async](https://github.com/socketry/async) gem).
+A pure-Ruby Kafka client built on fibers (the [async](https://github.com/socketry/async) gem). It speaks the Kafka
+wire protocol directly and runs all I/O in an Async reactor: a producer with batching and idempotence, a consumer
+with manual assignment or consumer groups, and a processing layer that runs your handler per message with ordering,
+concurrency limits and offset commits. TLS and SASL are supported.
 
-> Work in progress. See `docs/PLAN.md`.
+## Install
 
-## Try it
+```ruby
+gem "async-kafka"
+```
+
+Ruby 3.3 or newer (`required_ruby_version` in the gemspec) and `async ~> 2.46`. Brokers: the client negotiates API
+versions (Fetch v12, with v4-v11 brokers working too); static group membership needs Kafka 2.3+. The test suite and the live integration tests run against Apache Kafka 4.0.0 (`apache/kafka:4.0.0`); other broker
+versions are not tested.
+
+Status: work in progress, see [`docs/PLAN.md`](docs/PLAN.md). Not supported yet: cooperative and sticky assignors,
+the new group protocol (KIP-848), GSSAPI/Kerberos.
+
+## Quick start
+
+Start a local broker and create the topic (topics are not auto-created):
 
 ```sh
 bundle install
 docker compose -f examples/docker-compose.yml up -d --wait     # a local Kafka on localhost:9092
-bundle exec ruby examples/01_setup_topics.rb                   # topics are not auto-created
+bundle exec ruby examples/01_setup_topics.rb
 bundle exec ruby examples/02_producer.rb
 MAX_MESSAGES=20 bundle exec ruby examples/05_processor.rb
 ```
 
-[`examples/README.md`](examples/README.md) walks through all of them: producer, manual and group consumers, the
-processor, a consume-transform-produce pipeline and a small benchmark.
-
-## Protocol codecs
-
-The wire primitives live in `lib/async/kafka/protocol/{encoder,decoder}.rb`. Message codecs under
-`lib/async/kafka/protocol/messages/` are **generated** from the official Kafka message definitions and are
-committed; do not edit them by hand.
-
-Regenerate (needs network only for the first step; the downloaded JSON is cached in the gitignored `tmp/`):
-
-```sh
-bundle exec rake kafka:schemas:fetch      # KAFKA_TAG=4.0.0 by default
-bundle exec rake kafka:schemas:generate   # rewrites lib/async/kafka/protocol/messages/
-```
-
-The set of APIs is the `APIS` list in `lib/async/kafka/protocol/codegen/apis.rb`. Generated files are
-derived from Apache-2.0 licensed definitions; see `NOTICE`.
-
-## Record batches
-
-`Async::Kafka::RecordBatch` encodes and decodes Kafka RecordBatch v2 (magic 2) with a pure-Ruby CRC-32C
-(`Async::Kafka::CRC32C`, slice-by-8) and pluggable compression (`Async::Kafka::Compression`). Gzip is built in;
-register snappy, lz4 or zstd yourself, for example zstd with the `zstd-ruby` gem:
-
-```ruby
-Async::Kafka::Compression.register(:zstd, id: 4) do |codec|
-  codec.compress {|data| Zstd.compress(data)}
-  codec.decompress {|data| Zstd.decompress(data)}
-end
-
-bytes = Async::Kafka::RecordBatch.build([Async::Kafka::Record.new(key: "k", value: "v")], compression: :gzip)
-Async::Kafka::RecordBatch.decode_all(fetch_records_bytes) # => {batches: [...], partial: false}
-```
-
-Snappy needs care: Kafka's Java client frames snappy batches with the Xerial `SnappyOutputStream` format (a
-`0x82 "SNAPPY" 0x00` header with two version words, then blocks that each carry a 4-byte big-endian length),
-not with a bare snappy block. A snappy codec therefore has to write and strip that framing around the gem's
-raw `deflate`/`inflate`; plain `Snappy.inflate` cannot read batches produced by the Java client. This library
-ships no snappy helper and has not been verified against a real Xerial payload.
-
-`decode_all` skips a trailing truncated batch (`partial: true`), raises `Protocol::CorruptBatchError` on a CRC
-mismatch and enforces a decompressed-size limit (256 MiB by default).
-
-## Connection, cluster and retries
-
-Everything runs inside an Async task (`Sync { ... }`). The supported range is `async ~> 2.46` (the version the
-test suite runs against; older 2.x releases wake `Async::Condition` waiters synchronously, which the metadata
-refresh does not support).
+Then produce and consume. Every client must be created and used inside an Async reactor, so wrap your code in
+`Sync do ... end` (outside one the clients raise `ReactorRequiredError`):
 
 ```ruby
 require "async/kafka"
 
 Sync do
-  cluster = Async::Kafka::Cluster.new(bootstrap_servers: "localhost:9092")  # or ["a:9092", "b:9092"]
-  cluster.metadata                                  # cached; refreshed after metadata_max_age (5 min)
-  cluster.refresh_metadata!(topics: ["orders"], force: true)  # single-flight; min age 5 s unless force
-  leader = cluster.leader_for("orders", 0)          # => Async::Kafka::Broker
-  conn = cluster.connection(leader.node_id, purpose: :fetch) # :normal, :fetch, :produce or :group
-  conn.request(Async::Kafka::Protocol::Messages::MetadataRequest.new(topics: nil)) # version negotiated
-  cluster.close
-end
+  Async::Kafka::Producer.open(bootstrap_servers: "localhost:9092") do |producer|
+    producer.produce_sync("orders", {id: 1}.to_json, key: "1")
+  end
 
-Async::Kafka::Retry.run(retries: 5, deadline: 30) {|attempt| cluster.refresh_metadata!(force: true)}
+  Async::Kafka.consume(["orders"], bootstrap_servers: "localhost:9092", group_id: "demo",
+    auto_offset_reset: :earliest) {|message| puts message.value}   # runs until stopped
+end
 ```
 
-`Async::Kafka::Connection` is one TCP connection: pipelined requests (`max_in_flight`, default 5), one reader
-fiber, per-request deadlines (the request's own wait + `request_timeout_overhead`, default 10 s; a timeout closes
-the connection), ApiVersions negotiation with the v0 fallback, and a `socket_factory:` hook (TLS and SASL go through
-`security:`, see Security below).
-Broker error codes are `Async::Kafka::Errors` (generated from Kafka's `Errors.java`; `rake kafka:errors:fetch
-kafka:errors:generate`); transport failures are `Async::Kafka::ConnectionError` subclasses.
+`Producer.open` and `Consumer.open` close the client when the block ends. `Async::Kafka.consume` joins the group
+and runs until it is stopped.
 
-## Security
-
-All four Kafka security protocols work for `Cluster`, `Producer`, `Consumer`, `Async::Kafka.consume`/`Processor` and the
-async-runner `consume`/`kafka_defaults` helpers: `:plaintext` (default), `:ssl`, `:sasl_plaintext` and `:sasl_ssl`,
-with the SASL mechanisms PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER, including re-authentication
-(KIP-368). **GSSAPI/Kerberos is not supported**, and neither are SASL delegation tokens.
-
-The options are the same everywhere (they travel through `**cluster_options`), inline or as one prebuilt object:
+**Stopping with Ctrl-C.** The `Interrupt` is raised in the reactor's main loop, not inside your task. The clients
+still shut down gracefully (the consumer commits, leaves the group and closes), but a script has to rescue
+`Interrupt` outside `Sync` to avoid a backtrace:
 
 ```ruby
-# TLS only (the broker's certificate must chain to a CA you trust)
-Async::Kafka::Producer.new(bootstrap_servers: "broker:9093",
-  security_protocol: :ssl, ssl: {ca_file: "/etc/kafka/ca.pem"})
-
-# SASL_SSL with SCRAM; the password may be a callable, resolved on every (re)authentication
-Async::Kafka::Consumer.new(bootstrap_servers: "broker:9095", group_id: "billing",
-  security_protocol: :sasl_ssl,
-  ssl: {ca_file: "/etc/kafka/ca.pem"},
-  sasl: {mechanism: :scram_sha_512, username: "billing", password: -> {File.read("/run/secrets/kafka-pw").strip}})
-
-# SASL_PLAINTEXT with PLAIN (credentials cross the network in clear: only on a trusted network)
-sasl = {mechanism: :plain, username: "app", password: ENV.fetch("KAFKA_PASSWORD")}
-Async::Kafka::Producer.new(bootstrap_servers: "broker:9094", security_protocol: :sasl_plaintext, sasl: sasl)
-
-# OAUTHBEARER: the callable returns the JWT (a String, or Token.new(value:, extensions: {...}))
-Async::Kafka.consume(["orders"], bootstrap_servers: "broker:9095", group_id: "billing", commit: :message,
-  security_protocol: :sasl_ssl, ssl: {ca_file: "/etc/kafka/ca.pem"},
-  sasl: {mechanism: :oauthbearer, token: -> {token_cache.fetch}, extensions: {"traceId" => "x"}}) {|m| handle(m)}
-
-# Mutual TLS (the client certificate is the identity)
-ssl = {ca_file: "ca.pem", cert_file: "client.crt", key_file: "client.key", key_password: -> {read_secret}}
-
-# One prebuilt, immutable, validated object shared by a pool, a producer and consumers
-security = Async::Kafka::Security.new(protocol: :sasl_ssl, ssl: ssl, sasl: sasl)
-cluster  = Async::Kafka::Cluster.new(bootstrap_servers: "broker:9095", security: security)
-producer = Async::Kafka::Producer.new(cluster: cluster)
+begin
+  Sync do
+    # ... clients ...
+  end
+rescue Interrupt
+  puts "stopped"
+end
 ```
 
-With async-runner: `kafka_defaults bootstrap_servers: "...", security_protocol: :sasl_ssl, ssl: {...}, sasl: {...}`
-(or the same keywords on `consume`).
+[`examples/04_consumer_group.rb`](examples/04_consumer_group.rb) shows this, including turning SIGTERM into an
+`Interrupt`.
 
-**Options.** `security_protocol:` is `:plaintext`, `:ssl`, `:sasl_plaintext` or `:sasl_ssl`. `ssl:` (only with an SSL
-protocol; `ssl: {}` means the system trust store, no client certificate) takes `ca_file`, `ca_path`, `cert_file` +
-`key_file` (+ `key_password`, a String or callable), `verify` (default true; only `true` or `false` are accepted, `nil` or anything else raises `ConfigError` instead of turning verification off), `hostname_verification` (default true),
-`min_version` (`:TLS1_2` default, or `:TLS1_3`), `ciphers`, and `ssl_context` (a ready `OpenSSL::SSL::SSLContext`
-replaces all the others except `hostname_verification`, which also applies to it when it has `verify_hostname` set; it stays your
-object, is not copied, frozen or changed, and its live `verify_mode` decides whether the broker is verified). `sasl:` (required with a SASL protocol) takes `mechanism`,
-`username`/`password`/`authzid` (PLAIN, SCRAM; OAUTHBEARER rejects all three), `token`/`extensions` (OAUTHBEARER; the extensions of a returned `Token`
-are validated like these, and the configuration keeps frozen copies), and `scram_min_iterations` (default 4096) and
-`scram_max_iterations` (default 1_000_000, at most 2**31-1): a SCRAM server that asks for a count outside the range
-is refused before the key derivation runs, which would otherwise block the process. Contradictory combinations raise `Async::Kafka::ConfigError` (SASL options with a non-SASL protocol,
-SSL options with `:plaintext`, unknown mechanism or option, missing credentials). `verify: false` is allowed and logs
-a warning when the configuration is built; so does `hostname_verification: false`.
+**Topics.** Producing to a topic that does not exist waits `metadata_wait` (60 s) and then raises. An
+`Async::Kafka::Admin` creates, lists and deletes topics, so you do not need the Kafka CLI (inside `Sync`, as `Async::Kafka::Admin.open(bootstrap_servers: ...) {|admin| ... }`):
 
-**Truststore.** Point `ca_file:` at the PEM file with your CA (several certificates in one file are fine) or
-`ca_path:` at an OpenSSL hashed directory. With neither, the system store (OpenSSL's default paths) is used. A Java
-truststore (`truststore.jks`/`.p12`) is not read: export the CA with
-`keytool -exportcert -rfc -alias ca -keystore truststore.p12 > ca.pem`.
+```ruby
+admin.create_topic("orders", partitions: 3)
+admin.topics
+admin.delete_topic("orders")
+```
 
-**Host name verification** checks the certificate against the host name the client actually dials: the bootstrap
-host for bootstrap connections, the advertised `host:port` from the metadata for every other broker. Names match
-`DNS` SANs (wildcards included) and IP addresses match `IP` SANs; SNI is sent for names, not for IP literals.
-Advertised listeners must therefore carry names your certificates cover. A failure raises `Async::Kafka::TlsError`
-(not a `ConnectionError`, so producers and consumers surface it instead of retrying).
-
-**Authentication errors.** A rejected login raises `Async::Kafka::AuthenticationError` (`mechanism`, `host`, `port`,
-`code`, the broker's `server_message`; never the secret). It is not retriable: `produce`/`poll`/`commit` raise it, a
-producer batch fails with it. A mechanism the broker did not enable lists the ones it did. SCRAM verifies the server
-signature (a server that does not know the password is refused) and refuses fewer than `scram_min_iterations`.
-Non-ASCII passwords and user names are sent as UTF-8 without SASLprep: a String in another encoding (say ISO-8859-1)
-is transcoded, a binary String is taken to hold UTF-8 bytes, and text that is invalid in its encoding is refused. OAUTHBEARER never caches: `token:` is called on every
-(re)authentication, which is how you refresh; getting the token (OIDC, client credentials) is the application's job.
-Authorization failures (`TOPIC_/GROUP_/CLUSTER_/TRANSACTIONAL_ID_AUTHORIZATION_FAILED`) are non-retriable
-`Async::Kafka::Errors::*` errors from `produce`, `poll`, `commit` and the Processor.
-
-**Mismatches.** A TLS client against a plaintext listener, or a plaintext client against a TLS listener, fails fast
-with `Async::Kafka::SecurityProtocolMismatchError` (a `ConnectionError`, because a restarting broker looks the same)
-whose message names the likely misconfiguration. A TLS 1.3 broker that rejects the client certificate does so after
-the handshake, with a certificate alert (`certificate required`, `bad certificate`, ...): while the connection is
-being set up that is raised as a non-retriable `Async::Kafka::TlsError` naming the client certificate, for every caller
-of that connection attempt and for later ones. Only an early EOF or reset right after the handshake (the listener may
-simply not be TLS, or it dropped the connection without an alert) keeps the retriable
-`SecurityProtocolMismatchError` hint that mentions mutual TLS.
-
-**Re-authentication (KIP-368).** When the broker announces a session lifetime (`connections.max.reauth.ms`) the
-connection re-authenticates in place at 85-95% of it: requests in flight finish first, new requests wait in arrival
-order and are sent in that order afterwards (idempotent ordering and group requests stay in order), and
-SaslHandshake/SaslAuthenticate bypass the queue. A failed re-authentication closes the connection; waiting requests
-fail with a retriable `ConnectionClosedError`, and the next attempt dials and authenticates from scratch. A long
-backlog is released in chunks: once the next re-authentication is due the release pauses, what was released finishes,
-the connection authenticates again, and the rest follows, so a replay never runs past the session lifetime.
-
-Never logged: passwords, tokens, key passwords. `inspect`/`to_s` of the configuration show `[FILTERED]`.
-Not supported: GSSAPI, delegation tokens, SASL extensions other than OAUTHBEARER's, certificate or credential reload
-for TLS contexts while running (build a new `Security`/client), CRL/OCSP checks beyond what OpenSSL does by default.
+[`examples/README.md`](examples/README.md) walks through runnable examples: producer, manual and group consumers,
+the processor, a consume-transform-produce pipeline and a small benchmark.
 
 ## Producer
 
 A fiber-based producer with batching, Java-compatible partitioning, `acks`, retries and idempotence. It must be
-created and used inside an Async reactor (`Sync { ... }`); outside one it raises `ReactorRequiredError`.
+created and used inside an Async reactor (`Sync { ... }`); outside one it raises `ReactorRequiredError`. Without
+`bootstrap_servers:` and `cluster:` the producer (like the consumer and the processor) reads the servers from the
+environment variable `KAFKA_BOOTSTRAP_SERVERS` (`host:port`, comma separated); `Cluster.new` does not.
+`Producer.open` yields a producer and closes it when the block ends, also on an exception; with `Producer.new` you
+call `close` yourself, in an `ensure`.
 
 ```ruby
 require "async/kafka"
 
 Sync do
-  producer = Async::Kafka::Producer.new(
+  Async::Kafka::Producer.open(
     bootstrap_servers: "localhost:9092",
     acks: :all,           # :all (default), 1 or 0
     idempotent: true,     # the default; needs acks: :all, retries > 0, max_in_flight <= 5
     linger: 0.01,         # seconds a batch may wait for more records
     compression: :gzip    # :none (default), :gzip, or a codec you registered
-  )
-
-  handle = producer.produce("orders", "payload", key: "order-1", headers: {"trace" => "abc"})
-  report = handle.wait             # => DeliveryReport(topic:, partition:, offset:, timestamp:) or raises
-  producer.produce_sync("orders", "another", key: "order-2")   # produce + wait
-  producer.flush                   # everything buffered so far is delivered or failed
-  producer.close                   # flush, stop the fibers, close the connections (idempotent)
+  ) do |producer|
+    handle = producer.produce("orders", "payload", key: "order-1", headers: {"trace" => "abc"})
+    report = handle.wait             # => DeliveryReport(topic:, partition:, offset:, timestamp:) or raises
+    producer.produce_sync("orders", "another", key: "order-2")   # produce + wait
+    handles = producer.produce_many("orders", [{value: "a", key: "k1"}, {value: "b", headers: {"h" => "1"}}])
+    reports = Async::Kafka::DeliveryHandle.wait_all(handles, timeout: 10)   # reports in order, or raises
+    producer.flush                   # everything buffered so far is delivered or failed
+  end                                # close: flush, stop the fibers, close the connections (idempotent)
 end
 ```
 
+* The signature is `produce(topic, value, key: nil, ...)`: the value is positional and the key a keyword, unlike
+  ruby-kafka, WaterDrop or the Java client (`produce("orders", "k", "v")` raises `ArgumentError` on the extra
+  argument). `produce_many(topic, records)` takes Hashes with `value:` (required, may be nil), `key:`, `headers:`,
+  `timestamp:`, `partition:` and returns the handles in order; everything that does not need the broker is
+  validated before the first record is buffered (a bad record raises, naming its index, and nothing is
+  buffered), then the records are buffered with the same backpressure as `produce`.
+  `DeliveryHandle.wait_all(handles, timeout: nil)` waits for all handles within one shared timeout and returns the
+  reports in order; it waits until every handle settled and then raises the error of the first failed one
+  (`WaitTimeoutError` if time ran out first). `DeliveryHandle#wait` and `CommitHandle#wait` both take `timeout:` as a keyword.
 * `produce` only appends to a bounded in-memory buffer; it waits (the calling fiber, never the reactor) while
   `max_buffered_records`/`max_buffered_bytes` are reached (`max_block:` turns that into `BufferFullError`).
   A record larger than `max_buffered_bytes` or `max_message_bytes` raises `MessageTooLargeError`; a timestamp
@@ -217,8 +126,11 @@ end
   they raise `ConfigError`. `max_in_flight` above 5 raises `ConfigError` whenever idempotence is not
   explicitly `false`.
   A block given to `produce` is called with the handle when the record is delivered or failed (in its own
-  fiber, so it may call `close`). Callbacks run one after another on one fiber, so keep them short: settled
-  records queue up behind a slow callback without counting against the buffer limits.
+  fiber, so it may call `close`). Callbacks run one after another on one fiber, so keep them short: a record's
+  buffer room stays reserved until its callback has been taken off the queue, so a slow callback makes `produce`
+  wait (or raise `BufferFullError` with `max_block:`) instead of letting the queue grow without limit. A callback
+  that itself calls `produce` should pass `max_block:`, otherwise it can wait for room that only the callback
+  fiber can free.
 * Partitioning: keyed records go to `murmur2(key) % partition_count` exactly like the Java client's default
   partitioner (`Partitioner::Murmur2`); keyless records stick to one partition per batch, then rotate over the
   partitions that have a leader. Also `Partitioner::RoundRobin`, `Partitioner::Manual`, any callable
@@ -251,42 +163,85 @@ end
 * `close(flush: false)` (or a stopped reactor) fails what is pending with `ProducerClosedError`; a handle always
   settles. The producer's fibers are transient children of the task that created it.
 
+**Serializers.** By default `value` and `key` must be Strings (or nil); anything else raises `ArgumentError` that
+names the serializer option. `value_serializer:` and `key_serializer:` take a callable that turns your object into a
+String before the check (nil is not serialized, so a tombstone stays nil; an error from the serializer is raised as
+`ArgumentError`, with the original as `cause`):
+
+```ruby
+producer = Async::Kafka::Producer.new(bootstrap_servers: "localhost:9092",
+  value_serializer: ->(value) {JSON.generate(value)}, key_serializer: :to_s.to_proc)
+producer.produce_sync("orders", {id: 1, total: 9.5}, key: 1)
+```
+
 Topics are not auto-created: producing to an unknown topic waits up to `metadata_wait` seconds (default 60) for
 it to appear (the metadata request itself counts against that time; the first attempt always runs), then raises
 `Errors::UnknownTopicOrPartition`, or `RequestTimeoutError` if the brokers did not answer in time.
 
 ## Consumer
 
-A fiber-based consumer: manual partition assignment, or consumer groups (see below). Like the producer it must be
-created and used inside an Async reactor.
+A fiber-based consumer: manual partition assignment, or consumer groups (see below). Like the producer it has
+`Consumer.open` (closes on exit) next to `Consumer.new` + `close`, and it needs a reactor.
 
 ```ruby
 require "async/kafka"
 
 Sync do
-  consumer = Async::Kafka::Consumer.new(
+  Async::Kafka::Consumer.open(
     bootstrap_servers: "localhost:9092",
     auto_offset_reset: :earliest,        # :earliest, :latest (default) or :none
     isolation_level: :read_committed     # :read_uncommitted (default)
-  )
-  consumer.assign([["orders", 0], ["orders", 1]])                 # replaces the assignment, any time
-  consumer.assign([["orders", 0]], offsets: {["orders", 0] => 42})  # with starting offsets
+  ) do |consumer|
+    tp = Async::Kafka::TopicPartition["orders", 0]                  # every partition is a TopicPartition
+    consumer.assign([tp, Async::Kafka::TopicPartition["orders", 1]])  # replaces the assignment, any time
+    consumer.assign([tp], offsets: {tp => 42})                      # with starting offsets
 
-  records = consumer.poll(timeout: 1.0, max_records: 500)         # => Array<ConsumerRecord>, [] on timeout
-  records.each {|r| puts "#{r.topic}-#{r.partition}@#{r.offset} #{r.key.inspect} => #{r.value.inspect} #{r.headers}"}
+    records = consumer.poll(timeout: 1.0, max_records: 500)         # => Array<ConsumerRecord>, [] on timeout
+    records.each {|r| puts "#{r.topic}-#{r.partition}@#{r.offset} #{r.key.inspect} => #{r.value.inspect} #{r.headers}"}
 
-  consumer.seek("orders", 0, 100)
-  consumer.seek_to_beginning(["orders", 0])    # lazy, like seek_to_end: resolved by the next fetch / position
-  consumer.position("orders", 0)               # offset of the next record poll will return
-  consumer.pause(["orders", 0]); consumer.resume(["orders", 0])
-  consumer.beginning_offsets([["orders", 0]])  # => {["orders", 0] => 0}
-  consumer.end_offsets([["orders", 0]])
-  consumer.offsets_for_times({["orders", 0] => 1_700_000_000_000})  # => {tp => OffsetAndTimestamp or nil}
+    consumer.seek(tp, 100)
+    consumer.seek_to_beginning(tp)               # lazy, like seek_to_end: resolved by the next fetch / position
+    consumer.seek_to_end                         # no arguments: every assigned partition
+    consumer.position(tp)                        # offset of the next record poll will return
+    consumer.pause(tp); consumer.resume(tp)
+    consumer.assignment                          # => [TopicPartition["orders", 0], ...]
+    consumer.beginning_offsets([tp])             # => {TopicPartition["orders", 0] => 0}
+    consumer.end_offsets([tp])
+    consumer.offsets_for_times({tp => 1_700_000_000_000})  # => {tp => OffsetAndTimestamp or nil}
 
-  consumer.each_record {|record| consumer.close if record.value == "stop"}  # also each_batch; ends on close
-  consumer.close                               # idempotent, from any fiber, also inside a loop
+    consumer.each_record {|record| consumer.close if record.value == "stop"}  # also each_batch; ends on close
+  end                                          # close: idempotent, also callable from any fiber, even inside a loop
 end
 ```
+
+**Records.** `poll` returns `ConsumerRecord`s, also named `Async::Kafka::Message`: `topic`, `partition`, `offset`,
+`key`, `value`, `headers` (`[[key, value], ...]` pairs), `timestamp` (ms), `timestamp_type`, `leader_epoch`, plus
+helpers `record.headers_hash` (`{"trace" => "abc"}`, the last value of a repeated key wins), `record.topic_partition`
+(a `TopicPartition`) and `record.time` (a `Time`; `nil` when the record has no timestamp). `offsets_for_times` takes a
+`Time` or Integer milliseconds. `key_deserializer:` and `value_deserializer:` (callables taking the bytes of a non-nil
+key or value) make `record.key` / `record.value` the deserialized objects; the bytes stay in `record.raw_key` /
+`record.raw_value`. When a deserializer raises, `poll` returns the records before the failing one, then raises
+`Async::Kafka::DeserializationError` (`topic`, `partition`, `offset`, `field`, `record`, the original error as `cause`)
+without consuming the record: the partition is rewound to it, so the error repeats until you `seek` past it. The
+Processor, which has no such loop, fails just that message through `on_error` (see Processing).
+
+```ruby
+consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", value_deserializer: ->(bytes) {JSON.parse(bytes)})
+```
+
+**Partitions are `TopicPartition`s.** `Async::Kafka::TopicPartition["orders", 0]` (a `Data` with `topic` and
+`partition`) is what every method that names a partition takes and returns: `seek(tp, offset)`, `position(tp)`,
+`pause(*tps)`, `resume(*tps)`, `seek_to_beginning(*tps)`, `seek_to_end(*tps)`, `assign`, `assignment`, `positions`,
+`committed`, the callbacks' arguments, the Hash keys of `commit(offsets)`, `committed`, `beginning_offsets`,
+`end_offsets`, `offsets_for_times`, and `Processor#stats` / `committed_offsets` / `watermarks`. Input also accepts a
+plain `["orders", 0]` pair (`TopicPartition.wrap`), but results are always `TopicPartition`s, and they are values:
+`tp == TopicPartition["orders", 0]` and a Hash keyed by `TopicPartition` is found with one. A plain Array is **not**
+equal to a `TopicPartition`, so `consumer.positions[["orders", 0]]` is `nil`: look results up with
+`TopicPartition["orders", 0]`. A `TopicPartition` destructures like the pair (`topic, partition = tp`, `to_ary`,
+pattern matching), prints as `orders-0` (`to_s`) and sorts by topic, then partition. Beware that `to_ary` makes
+`Array#flatten` and `Array#join` treat it as a pair; use `map(&:to_s)` to print a list. The topic name must be 1-249
+characters of `a-z A-Z 0-9 . _ -` and not `.` or `..`, the partition a non-negative Integer; anything else raises
+`ArgumentError`. The old `seek(topic, partition, offset)` and `position(topic, partition)` forms are gone.
 
 `ConsumerRecord(topic:, partition:, offset:, timestamp:, timestamp_type:, key:, value:, headers:, leader_epoch:)`:
 keys and values are binary Strings or nil, headers `[[key, value], ...]`, timestamps milliseconds.
@@ -326,7 +281,7 @@ partitions of the subscribed topics over the members (classic protocol, eager re
 
 ```ruby
 Sync do
-  consumer = Async::Kafka::Consumer.new(
+  Async::Kafka::Consumer.open(
     bootstrap_servers: "localhost:9092",
     group_id: "billing",
     group_instance_id: "billing-1",      # optional: static membership (survives restarts, see below)
@@ -334,21 +289,23 @@ Sync do
     partition_assignors: [:range, :roundrobin],   # or objects with #name and #assign(members, partitions)
     enable_auto_commit: true, auto_commit_interval: 5,
     auto_offset_reset: :earliest         # applies to partitions without a committed offset
-  )
-  consumer.subscribe(["orders", "refunds"],
-    on_assigned: ->(partitions) { puts "got #{partitions.inspect}" },    # positions known, fetching not started
-    on_revoked: ->(partitions) { flush(partitions) },                    # before the partitions go; commit follows
-    on_lost: ->(partitions) { puts "lost #{partitions.inspect}" })       # membership gone: nothing is committed
+  ) do |consumer|
+    tp = Async::Kafka::TopicPartition["orders", 0]
+    consumer.subscribe(["orders", "refunds"],
+      on_assigned: ->(partitions) { puts "got #{partitions.map(&:to_s)}" },    # positions known, fetching not started
+      on_revoked: ->(partitions) { flush(partitions) },                    # before the partitions go; commit follows
+      on_lost: ->(partitions) { puts "lost #{partitions.map(&:to_s)}" })       # membership gone: nothing is committed
 
-  consumer.each_record do |record|       # poll returns [] early whenever the assignment changes
-    handle(record)
-    consumer.commit({[record.topic, record.partition] => record.offset + 1}) # explicit: next offset to read
-  end
-  consumer.generation; consumer.member_id; consumer.group_state   # introspection (:stable, :rebalancing, ...)
-  consumer.committed([["orders", 0]])    # => {["orders", 0] => 42 or nil}, via OffsetFetch
-  consumer.commit(sync: false).wait      # asynchronous commit: a CommitHandle, never raises into the caller
-  consumer.unsubscribe                   # on_revoked, commit (auto-commit), LeaveGroup, drop the assignment; reusable
-  consumer.close                         # on_revoked, commit (auto-commit), LeaveGroup; idempotent, any fiber
+    consumer.each_record do |record|       # poll returns [] early whenever the assignment changes
+      handle(record)
+      consumer.commit(record)              # explicit: stores record.offset + 1 for the record's partition
+    end
+    consumer.generation; consumer.member_id; consumer.group_state   # introspection (:stable, :rebalancing, ...)
+    consumer.committed([tp])               # => {TopicPartition["orders", 0] => 42 or nil}, via OffsetFetch
+    consumer.commit([rec_a, rec_b])        # several records: the highest offset per partition wins
+    consumer.commit_async(record).wait(timeout: 5)  # asynchronous commit: a CommitHandle, never raises into the caller
+    consumer.unsubscribe                   # on_revoked, commit (auto-commit), LeaveGroup, drop the assignment; reusable
+  end                                    # close: on_revoked, commit (auto-commit), LeaveGroup; idempotent, any fiber
 end
 ```
 
@@ -380,14 +337,14 @@ end
 * **Commits** store "the next offset to read". Automatic commits store the positions the application has been
   handed (polled records, or a seek), every `auto_commit_interval`, on every rebalance and on close, so a record
   returned by `poll` counts as consumed while it is still being processed; commit what is really done yourself
-  with `commit(offsets)` (also from `on_revoked`, including the one that `close` runs: `commit` is the only call
+  with `commit(record)` or `commit(offsets)` (also from `on_revoked`, including the one that `close` runs: `commit` is the only call
   that still works while `close` is revoking). Unchanged offsets are never sent again. A commit from a member
   that is not in the current generation raises `CommitFailedError`: the partitions belong to someone else now, and
   records returned by earlier polls that were not committed are processed again there. Retriable coordinator
   errors are retried for `api_timeout` seconds, always under the member id and generation the commit was issued
   with (a rebalance meanwhile fails it with `CommitFailedError`), and a retry never overwrites a newer commit of the
   same partition. `api_timeout` is one deadline per `commit` and `committed` call (every request included). `close`
-  waits up to `close_timeout` for asynchronous commits (`sync: false`) that are still running and cancels the rest
+  waits up to `close_timeout` for asynchronous commits (`commit_async`) that are still running and cancels the rest
   (their handles fail with `ConsumerClosedError`). `commit` and `committed` also work with `assign` (no membership,
   generation -1, like Java), and `assign` and `subscribe` exclude each other (`StateError`).
 * **Static membership** (`group_instance_id`): a member that restarts with the same id within `session_timeout`
@@ -420,10 +377,32 @@ Sync do
     commit: :batch,          # or :message
     ordering: :partition,    # or :key, :none
     concurrency: 100) do |message|
-    handle(message)          # a ConsumerRecord; add a second block parameter to also get the Processor (#stop, #stats)
+    handle(message)          # a ConsumerRecord (alias Async::Kafka::Message)
   end
 end
 ```
+
+**Handler contract.** The handler is always called as `handler.call(message)` with exactly one argument, the
+`ConsumerRecord`; there is no second "processor" argument (earlier versions guessed it from the block's parameters). A
+handler that needs the processor (`stop`, `stats`, `commit_now`) owns it: create it with `Async::Kafka::Processor.new(topics, **options)`
+and call `processor.run {|message| ... processor.stop ...}`. `Async::Kafka.consume(topics, **options) {|message| ...}` is
+the same in one call for handlers that never need it: it runs until the surrounding task is stopped. With
+async-runner, the running processor is `kafka_processor` on the job.
+
+**Deserializers.** `value_deserializer:` and `key_deserializer:` work as on the Consumer (`message.value` is what the
+callable returned, `message.raw_value` the bytes), but are applied in the handler's task right before the handler: a
+failing deserializer fails only that message, with `DeserializationError` going to `on_error` (with the raw message), so
+it can be skipped or dead-lettered like any handler error.
+
+**Testing a handler.** Build the records yourself, no broker needed:
+
+```ruby
+record = Async::Kafka::ConsumerRecord.build(topic: "orders", value: '{"id":1}', key: "k", partition: 2, offset: 7,
+  headers: {"trace" => "abc"}, timestamp: Time.now)   # timestamp: a Time or ms; headers: a Hash or pairs
+handler.call(record)
+```
+
+`build` takes `topic:` and `value:` and defaults to `partition: 0, offset: 0, key: nil, headers: [], timestamp: Time.now`.
 
 **Commit mode: one option, `commit:`.** The committed offset is always last finished message + 1.
 
@@ -459,8 +438,29 @@ semaphore: run the block as a concurrent task and block the caller while your ow
 (`shutdown_timeout`, default 30 s, then cancels them), commits what finished below the failed message, leaves the
 group, closes, and `consume` raises the original error (extended with `kafka_topic`/`kafka_partition`/`kafka_offset`).
 `:skip` logs at error level and counts the message as finished. A callable `->(error, message) {}` handles the error
-when it returns and fails the processor when it raises. Cancellation (stopping the task, Interrupt, Terminate) is not
+when it returns and fails the processor when it raises.
+
+Cancellation (stopping the task, Interrupt, Terminate) is not
 an error: it triggers the same graceful shutdown (drain, commit, LeaveGroup, close), then continues.
+
+A dead-letter queue is a callable that produces the failed message elsewhere (`raw_value` and `raw_key` are the
+original bytes, before any deserializer). If it returns, the message counts as handled and its offset advances; if it
+raises (the DLQ produce failed), the processor fails as with `:raise`, so the message is not lost:
+
+```ruby
+Sync do
+  Async::Kafka::Producer.open(bootstrap_servers: "localhost:9092") do |dlq|
+    Async::Kafka.consume(["orders"], bootstrap_servers: "localhost:9092", group_id: "billing",
+      on_error: ->(error, message) {
+        dlq.produce_sync("orders.dlq", message.raw_value, key: message.raw_key,
+          headers: {"error" => error.class.name, "source" => "#{message.topic}/#{message.partition}/#{message.offset}"})
+      }) {|message| handle(message)}
+  end
+end
+```
+
+The default of `on_error:` is `:raise` in the core gem. With async-runner it is the job's `rescue_from` handlers
+(see [Optional: async-runner](#optional-async-runner)).
 
 **Rebalances.** On revoke the queued messages of the revoked partitions are dropped, their running handlers awaited
 (`revoke_timeout`, 80% of `rebalance_timeout`, then cancelled) and their watermarks committed synchronously before the
@@ -468,10 +468,71 @@ callback returns, so the rejoin waits for it: no loss, and nothing below the com
 `ordering: :key` the queued messages of other lanes are dropped as well, so a message that already finished beyond a
 dropped queued offset is delivered again to the next owner (at-least-once). On lost membership
 nothing is committed and the handlers are cancelled (their results are discarded). `on_assigned:`, `on_revoked:`
-and `on_lost:` of yours run after the processor's own work. `stats` (delivered, processed, failed, skipped, in_flight,
-queued, commits, committed_offsets, watermarks, paused) is for tests and operators.
+and `on_lost:` of yours run after the processor's own work. `stats` returns a `ProcessorStats` (delivered, processed, failed, skipped, in_flight, queued, commits,
+stale_commits, committed_offsets, watermarks, paused, assigned); it is for tests and operators.
 
-### With async-runner (optional)
+## Errors
+
+Everything the library raises on its own descends from `Async::Kafka::Error`, the codec's `Protocol::Error`
+tree included. Two questions cover most handlers: `transient?` (could waiting and trying again get past it?) and,
+for `ConnectionError`, `safe_to_resend?` (did nothing of the request reach the broker?).
+
+```text
+Async::Kafka::Error
+ |- ConfigError                    bad options, raised from constructors (not an ArgumentError)
+ |- ClosedError                    ProducerClosedError, ConsumerClosedError
+ |- ConnectionError                transient; ConnectFailedError, RequestTimeoutError, ConnectionClosedError, ...
+ |- NoBrokerAvailableError         transient: no bootstrap or known broker could be reached
+ |- AuthenticationError, TlsError  never transient: the same credentials or certificate will fail again
+ |- KafkaError                     one Errors::* class per broker error code (retriable ones are transient)
+ |   `- OffsetOutOfRangeError      (auto_offset_reset: :none)
+ |- StateError                     NotAssignedError, an operation not allowed in the consumer's current mode
+ |- FetchError                     RecordDecodeError, RecordTooLargeError: one partition's records are unusable
+ |- CommitFailedError, NoOffsetError, ReactorRequiredError
+ |- MessageTooLargeError, BufferFullError, ProducerFatalError, ConsumerFatalError
+ |- WaitTimeoutError, DeliveryTimeoutError    (and RequestTimeoutError above)
+ `- Protocol::Error                DecodeError, EncodeError, UnsupportedVersionError, ...
+```
+
+`Async::Kafka::TimeoutError` is a module included by `WaitTimeoutError`, `DeliveryTimeoutError` and
+`RequestTimeoutError` (a module, because `RequestTimeoutError` has to stay a `ConnectionError`), so
+`rescue Async::Kafka::TimeoutError` catches all three. Broker error codes also have names:
+`Async::Kafka::Errors::Code::NOT_COORDINATOR` is 16.
+
+```ruby
+begin
+  producer.produce_sync("orders", payload, timeout: 5)
+rescue Async::Kafka::TimeoutError, Async::Kafka::ClosedError
+  # give up or reconnect
+rescue Async::Kafka::Error => error
+  retry if error.transient?
+  raise
+rescue ArgumentError
+  # a malformed topic, header or offset passed to a call (ConfigError is not an ArgumentError)
+end
+```
+
+A protocol error (a record that cannot be encoded, a garbled response) fails only the batch or the partition it
+belongs to; the producer and consumer keep running.
+
+## Security
+
+All four Kafka security protocols work for `Cluster`, `Producer`, `Consumer`, `Async::Kafka.consume`/`Processor` and
+the async-runner helpers: `:plaintext` (default), `:ssl`, `:sasl_plaintext` and `:sasl_ssl`, with the SASL
+mechanisms PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER, including re-authentication (KIP-368).
+GSSAPI/Kerberos and SASL delegation tokens are not supported. The options are the same for every client:
+
+```ruby
+Async::Kafka::Producer.open(bootstrap_servers: "broker:9093",
+  security_protocol: :ssl, ssl: {ca_file: "/etc/kafka/ca.pem"}) do |producer|
+  # ...
+end
+```
+
+The full reference (all `ssl:` and `sasl:` options, mutual TLS, OAUTHBEARER, truststores, host name verification,
+authentication errors, re-authentication) is in [`docs/SECURITY.md`](docs/SECURITY.md).
+
+## Optional: async-runner
 
 `require "async/kafka/runner"` (the core gem does not depend on async-runner; it needs async-runner 0.2.0 or newer, which is not on RubyGems yet, so add it from GitHub, see below) adds
 `consume` and `kafka_defaults` to the script DSL of [async-runner](https://github.com/webgago/async-runner).
@@ -499,9 +560,15 @@ run do
 end
 ```
 
+`consume` takes the group as `group:` (or `group_id:`, as in the core API). `kafka_defaults` checks its option names
+when it is called (a misspelling raises `ConfigError` with a "did you mean" hint). Unlike the core, where `on_error:`
+defaults to `:raise`, the runner's default is the job's `rescue_from` handlers (and an error none of them matches
+stops the instance like `:raise` does); `on_error:` in `consume` or `kafka_defaults` overrides it.
+
 Each instance builds its consumer inside `run`; `job_id` makes the client id `<group>-<job_id>` (and with `static:
 true` the static instance id, so a restart keeps its partitions). `-j/--jobs` bounds the concurrent handlers per
-instance (the dispatcher blocks while all slots are taken). A handler exception goes to the job's `rescue_from`:
+instance (the dispatcher blocks while all slots are taken). A handler exception goes to the job's `rescue_from` (the runner's default `on_error:`; the core default is `:raise`,
+and an explicit `on_error:` or `kafka_defaults on_error:` replaces it):
 when one matches the message counts as handled and its offset advances; otherwise the instance stops after
 the graceful drain, `consume` raises, the runner exits with 1 and the message is redelivered by the next run.
 SIGINT/SIGTERM cancel the `run` block; `consume` drains, commits and leaves the group in its `ensure`, and only then
@@ -518,61 +585,10 @@ that long. See `examples/consume.rb` (runner) and `examples/consume_standalone.r
 into the Interrupt that triggers the graceful shutdown). The runner gem is an optional bundler group for the tests:
 `bundle config set --local with runner && bundle install` (`ASYNC_RUNNER_PATH=/path` uses a local checkout).
 
-## Tests
+## More
 
-```sh
-bundle exec sus                    # unit tests: no network, no Docker (an in-process fake broker)
-```
-
-TLS and SASL are tested against the same fake broker (a TLS listener with certificates generated at test time, a
-SASL server with its own RFC-formula SCRAM implementation) and live: `test/integration/security/up.sh DIR` starts one
-container `asynckafka-m8` (apache/kafka 4.0.0, ports published on 127.0.0.1 only: its anonymous PLAINTEXT listener is a superuser endpoint; `BIND_ADDRESS` overrides) with PLAINTEXT 9092, SSL 9093, SASL_PLAINTEXT 9094, SASL_SSL 9095, a
-mutual-TLS listener 9096 and an SSL listener with a wrong-host certificate 9097 (`connections.max.reauth.ms=5000` on
-the SASL listeners; keystores are made inside the container with `keytool`; the CA and client certificate are copied
-into `DIR`), then `KAFKA_SECURITY_DIR=DIR bundle exec rake test:integration:security`; `down.sh` removes the container.
-
-Integration tests need a real broker. They are inert unless `KAFKA_BOOTSTRAP` is set:
-
-```sh
-docker compose up -d               # the repo's single-node KRaft broker on localhost:9092
-bundle exec rake test:integration  # sets KAFKA_BOOTSTRAP=localhost:9092 if unset
-docker compose down -v
-```
-
-Any broker works (`KAFKA_BOOTSTRAP=host:port`); the tests create the 3-partition topic `async-kafka-it`
-(`KAFKA_TEST_TOPIC` to rename) themselves and assume the broker advertises `localhost:9092`.
-
-Tests that restart the broker's container run with `KAFKA_RESTART_TEST=1`; `rake test:integration:restart` runs each
-integration file in its own process with the flag (a restarted broker is awaited until it answers before a test ends).
-
-The consumer group tests (`test/integration/consumer_groups.rb`) compare the group's view with
-`kafka-consumer-groups.sh --describe` and share groups with Kafka's own `kafka-console-consumer.sh`; they need
-`KAFKA_CONTAINER` and a broker with `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000` and
-`KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0` (both are set in `docker-compose.yml`); some of them wait 15 s on
-purpose (a handler much longer than the session timeout).
-
-The consumer integration tests (`test/integration/consumer.rb`) compare what the consumer returns with the broker's
-`kafka-console-consumer.sh` and `kafka-get-offsets.sh`, generate transactions with `kafka-producer-perf-test.sh` (one
-run is killed in the middle of a transaction so the broker aborts it), and read a compacted topic. They need the
-same `KAFKA_CONTAINER`; start the broker with a faster transaction and log cleaner cadence for that
-(`KAFKA_TRANSACTION_ABORT_TIMED_OUT_TRANSACTION_CLEANUP_INTERVAL_MS=1000`, `KAFKA_LOG_CLEANER_BACKOFF_MS=200`;
-otherwise those two tests just wait longer, up to 40 s and 45 s, and report if compaction did not finish).
-`KAFKA_RESTART_TEST=1` also restarts the broker in the middle of consuming.
-
-The processing tests (`test/integration/processing.rb`, same `KAFKA_CONTAINER` needs, plus the runner group for the
-last part) compare committed offsets with `kafka-consumer-groups.sh`, kill a consuming Ruby process with SIGKILL and
-run the real `async-runner` executable (`--forked` and `--threaded`, SIGTERM, exit codes); they take a few minutes.
-
-The producer integration tests (`test/integration/producer.rb`) read records back with the broker's own
-`kafka-console-consumer.sh` and `kafka-dump-log.sh`, which run inside its Docker container. Name the container
-to enable those checks (without it only the client-side checks run):
-
-```sh
-docker compose up -d
-KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration
-# also restart the broker in the middle of a produce run (restarts that container!):
-KAFKA_RESTART_TEST=1 KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration
-```
-
-`KAFKA_LOG_DIR` (default `/tmp/kafka-logs`, the apache/kafka image's) tells the tests where the segments live;
-segments are copied into a temporary directory and removed afterwards.
+* [`docs/INTERNALS.md`](docs/INTERNALS.md): protocol codecs, record batches, connections, `Cluster` and `Retry`
+  (advanced), sharing a `cluster:` between clients.
+* [`docs/SECURITY.md`](docs/SECURITY.md): TLS and SASL reference.
+* [`docs/OPTIONS.md`](docs/OPTIONS.md): every option of every class, with its default, unit and Java equivalent (generated by `rake docs:options`).
+* [`docs/TESTING.md`](docs/TESTING.md): running the unit and integration tests.

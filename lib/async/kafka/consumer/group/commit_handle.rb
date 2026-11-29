@@ -3,15 +3,14 @@
 require "async"
 require "async/condition"
 
+require_relative "../../waiting"
+
 module Async
   module Kafka
     class Consumer
       module Group
-        # The result of an asynchronous commit (`commit(sync: false)`). Never raises by itself; `wait` does.
+        # The result of an asynchronous commit (`Consumer#commit_async`). Never raises by itself; `wait` does.
         class CommitHandle
-          class Expired < StandardError; end
-          private_constant :Expired
-
           def initialize
             @condition = Async::Condition.new
             @done = false
@@ -30,18 +29,9 @@ module Async
 
           # Blocks the calling fiber until the commit finished (or `timeout` seconds passed: WaitTimeoutError), then
           # returns the stored offsets or raises the commit's error.
-          def wait(timeout = nil)
-            unless @done
-              if timeout
-                begin
-                  Async::Task.current.with_timeout(timeout, Expired) {@condition.wait until @done}
-                rescue Expired
-                  raise WaitTimeoutError, "the commit did not finish within #{timeout}s"
-                end
-              else
-                @condition.wait until @done
-              end
-            end
+          def wait(timeout: nil)
+            Waiting.wait(@condition, timeout) {@done} or
+              raise WaitTimeoutError, "the commit did not finish within #{timeout}s"
             raise @error if @error
             @offsets
           end

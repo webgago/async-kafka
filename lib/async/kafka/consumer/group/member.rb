@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "async"
-require "console"
 
 require_relative "../../errors"
 require_relative "../../retry"
@@ -76,10 +75,12 @@ module Async
             @coordinator = coordinator
             @committer = committer
             @settings = settings
+            @backoff = Retry::Backoff.from(settings)
             @group = group
             @parent = parent
             @on_abandon = on_abandon
             @clock = settings.clock
+            @logger = settings.logger
             @mode = :none
             @state = :unjoined
             @member_id = ""
@@ -178,7 +179,7 @@ module Async
           def rebalance! = request_rejoin(:rebalance)
 
           def lost!(reason)
-            Console.warn(self, "group #{@group.group_id.inspect}: membership lost (#{reason}); rejoining")
+            @logger.warn(self, "group #{@group.group_id.inspect}: membership lost (#{reason}); rejoining")
             request_rejoin(:lost)
           end
 
@@ -188,7 +189,7 @@ module Async
           # commit, so the broker's session timeout evicts the member like any dead process.
           def orphaned!
             return if @closing
-            Console.warn(self, "group #{@group.group_id.inspect}: the task that created the consumer ended without " \
+            @logger.warn(self, "group #{@group.group_id.inspect}: the task that created the consumer ended without " \
               "closing it; abandoning the membership (the broker evicts it after session_timeout)")
             @closing = true
             @state = :closed
@@ -226,7 +227,7 @@ module Async
                 leave_group("the consumer unsubscribed", closing: true) if mode == :subscribed && !@member_id.empty?
               end
             rescue CallbackTimeout
-              Console.warn(self, "unsubscribing from group #{@group.group_id.inspect} took longer than close_timeout")
+              @logger.warn(self, "unsubscribing from group #{@group.group_id.inspect} took longer than close_timeout")
             ensure
               reset_identity
               @mode = :none
@@ -242,7 +243,7 @@ module Async
           end
 
           # Stops the member: callbacks, commit and LeaveGroup (bounded by close_timeout, or by `deadline`, a
-          # Deadline::CLOCK reading, when the caller already spent part of it), then its fibers.
+          # reading of the settings clock, when the caller already spent part of it), then its fibers.
           # Idempotent; callable from any fiber, including from inside a callback.
           def close(commit:, deadline: nil)
             return if @closing
@@ -349,9 +350,9 @@ module Async
             return if offsets.empty?
             @committer.commit(offsets)
           rescue CommitFailedError => e
-            Console.warn(self, "auto-commit failed: #{e.message}")
+            @logger.warn(self, "auto-commit failed: #{e.message}")
           rescue Error => e
-            Console.warn(self, "auto-commit of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
+            @logger.warn(self, "auto-commit of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
           end
 
           # A subscribed topic that gained partitions (or appeared) needs a new assignment.
@@ -361,14 +362,17 @@ module Async
             return unless @snapshot
             topics = @snapshot_topics
             begin
-              @cluster.refresh_metadata!(topics: topics, force: true)
-            rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
-              Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
+              # One attempt, through the cluster's tracker: it shares the request with whoever else needs these topics.
+              tracker = @cluster.metadata_tracker
+              return unless tracker.wait(tracker.stale!(topics), until_failure: true)
+            # Not `rescue Error` + transient?: any broker or transport failure, retriable or not, only skips this check.
+            rescue ConnectionError, NoBrokerAvailableError, KafkaError, ClosedError => e
+              @logger.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
               return
             end
             report_topic_errors(topics)
             return if partition_counts(topics) == @snapshot
-            Console.info(self, "group #{@group.group_id.inspect}: partition counts of #{topics.join(", ")} changed; rejoining")
+            @logger.info(self, "group #{@group.group_id.inspect}: partition counts of #{topics.join(", ")} changed; rejoining")
             request_rejoin(:metadata)
           end
 
@@ -390,7 +394,7 @@ module Async
 
           # The poll interval passed without a poll call: give the partitions up and leave; the next poll joins again.
           def leave_idle
-            Console.warn(self, "group #{@group.group_id.inspect}: poll was not called for #{@group.max_poll_interval}s " \
+            @logger.warn(self, "group #{@group.group_id.inspect}: poll was not called for #{@group.max_poll_interval}s " \
               "(max_poll_interval); leaving the group, it is rejoined by the next poll")
             @state = :rebalancing
             revoke_assignment(lost: false)
@@ -437,9 +441,9 @@ module Async
             return if offsets.empty?
             @committer.commit(offsets)
           rescue CommitFailedError => e
-            Console.warn(self, "commit before the rebalance of group #{@group.group_id.inspect} failed: #{e.message}")
+            @logger.warn(self, "commit before the rebalance of group #{@group.group_id.inspect} failed: #{e.message}")
           rescue Error => e
-            Console.warn(self, "commit before the rebalance of group #{@group.group_id.inspect} failed: " \
+            @logger.warn(self, "commit before the rebalance of group #{@group.group_id.inspect} failed: " \
               "#{e.class}: #{e.message}")
           end
 
@@ -450,39 +454,28 @@ module Async
             @leader = false
           end
 
+          # Joins and syncs until it works: no deadline of its own (the caller closes or cancels it). The backoff counts
+          # every failed round, the quiet ones (a Rejoin without `backoff`) included, and the first two of those are
+          # retried at once.
           def join_and_sync
-            failures = 0
-            loop do
-              check_closing!
-              begin
-                join = join_group
-                sync = sync_group(join)
-                return finish_join(sync)
-              rescue Rejoin => e
-                if e.backoff
-                  failures += 1
-                  pause(failures)
-                else
-                  failures += 1
-                  pause(failures) if failures > 2
-                end
-              rescue ConnectionError, NoBrokerAvailableError => e
-                failures += 1
-                Console.debug(self, "joining group #{@group.group_id.inspect}: #{e.class}: #{e.message}")
-                @coordinator.invalidate!
-                pause(failures)
-              rescue KafkaError => e
-                raise unless e.retriable?
-                failures += 1
-                Console.debug(self, "joining group #{@group.group_id.inspect}: #{e.message}")
-                pause(failures)
+            classify = lambda do |error, failures|
+              case error
+              when Rejoin then error.backoff || failures > 2 ? :retry : :retry_now
+              when Error then error.transient? ? :retry : :raise
+              else :raise
               end
             end
-          end
-
-          def pause(failures)
-            sleep(Retry.backoff(failures, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2,
-              @settings.random))
+            on_retry = lambda do |error, _failures, _delay|
+              next if error.is_a?(Rejoin)
+              @logger.debug(self, "joining group #{@group.group_id.inspect}: #{error.class}: #{error.message}")
+              @coordinator.invalidate! unless error.is_a?(KafkaError) # transport trouble: the coordinator may have moved
+            end
+            Retry.until_deadline(nil, backoff: @backoff, classify: classify, on_retry: on_retry) do
+              check_closing!
+              join = join_group
+              sync = sync_group(join)
+              finish_join(sync)
+            end
           end
 
           def join_group
@@ -574,7 +567,7 @@ module Async
             @snapshot_topics = topics
             @snapshot = counts
             members.map do |m|
-              tps = result.fetch(m.member_id) {[]}
+              tps = result.fetch(m.member_id) {[]}.map {|tp| TopicPartition.wrap(tp)}
               SYNC::SyncGroupRequestAssignment.new(member_id: m.member_id,
                 assignment: Protocol::ConsumerProtocol.encode_assignment(tps))
             end
@@ -583,7 +576,7 @@ module Async
           def member_from(entry)
             sub = Protocol::ConsumerProtocol.decode_subscription(entry.metadata)
             Assignors::Member.new(member_id: entry.member_id, group_instance_id: entry.group_instance_id,
-              topics: sub.topics, user_data: sub.user_data, owned_partitions: sub.owned_partitions,
+              topics: sub.topics, user_data: sub.user_data, owned_partitions: sub.owned_partitions.map {|tp| TopicPartition.wrap(tp)},
               generation_id: sub.generation_id, rack_id: sub.rack_id)
           rescue Protocol::Error => e
             raise Error, "group #{@group.group_id.inspect}: the subscription of member #{entry.member_id.inspect} " \
@@ -618,14 +611,12 @@ module Async
 
           def finish_join(sync)
             assignment = Protocol::ConsumerProtocol.decode_assignment(sync.assignment)
-            partitions = assignment.partitions.uniq
+            partitions = assignment.partitions.map {|tp| TopicPartition.wrap(tp)}.uniq
             start_heartbeat
             begin
               committed = @committer.fetch(partitions)
-            rescue ConnectionError, NoBrokerAvailableError => e
-              raise Rejoin.new("fetching committed offsets failed: #{e.message}", backoff: true)
-            rescue KafkaError => e
-              raise unless e.retriable?
+            rescue Error => e
+              raise unless e.transient?
               raise Rejoin.new("fetching committed offsets failed: #{e.message}", backoff: true)
             end
             stop_if_failed # the heartbeat may have ended the membership while the offsets were fetched
@@ -659,9 +650,11 @@ module Async
             return if @leader && @snapshot
             @snapshot_topics = @topics
             begin
-              @cluster.refresh_metadata!(topics: @topics)
-            rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
-              Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
+              # The cached metadata of these topics is good when none is older than the cluster's metadata_min_age.
+              @cluster.metadata_tracker.ensure_fresh(@topics, max_age: @cluster.metadata_min_age, until_failure: true)
+            # Not `rescue Error` + transient?: any broker or transport failure, retriable or not, is only logged.
+            rescue ConnectionError, NoBrokerAvailableError, KafkaError, ClosedError => e
+              @logger.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
             end
             report_topic_errors(@topics)
             @snapshot = partition_counts(@topics)
@@ -692,12 +685,12 @@ module Async
             begin
               Async::Task.current.with_timeout(@group.rebalance_timeout, CallbackDeadline) {callback.call(partitions.dup)}
             rescue CallbackDeadline
-              Console.warn(self, "#{name} callback of group #{@group.group_id.inspect} took longer than " \
+              @logger.warn(self, "#{name} callback of group #{@group.group_id.inspect} took longer than " \
                 "rebalance_timeout (#{@group.rebalance_timeout}s); continuing without it")
             rescue CallbackTimeout
               raise # the outer close_timeout deadline, not this callback's own
             rescue StandardError => e
-              Console.warn(self, "#{name} callback of group #{@group.group_id.inspect} raised #{e.class}: #{e.message}", e)
+              @logger.warn(self, "#{name} callback of group #{@group.group_id.inspect} raised #{e.class}: #{e.message}", e)
             ensure
               @in_callback = false
             end
@@ -729,16 +722,17 @@ module Async
             code = response.error_code
             code = response.members.first&.error_code || 0 if code.zero? && !response.members.nil? && !response.members.empty?
             if !code.zero? && code != Codes::UNKNOWN_MEMBER_ID
-              Console.warn(self, "LeaveGroup of group #{@group.group_id.inspect} answered #{Errors.for_code(code).name}")
+              @logger.warn(self, "LeaveGroup of group #{@group.group_id.inspect} answered #{Errors.for_code(code).name}")
             end
+          # Not `rescue Error` + transient?: leaving is best effort, every broker or transport failure is only logged.
           rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
-            Console.warn(self, "LeaveGroup of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
+            @logger.warn(self, "LeaveGroup of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
           end
 
           def final_steps(commit, deadline = nil)
             return if @state == :failed
             commit = @group.enable_auto_commit if commit.nil?
-            left = deadline ? deadline - Deadline::CLOCK.call : @group.close_timeout
+            left = deadline ? deadline - @clock.call : @group.close_timeout
             raise CallbackTimeout if left <= 0 # the earlier steps of close used all of close_timeout
             Async::Task.current.with_timeout(left, CallbackTimeout) do
               if @mode == :subscribed
@@ -758,7 +752,7 @@ module Async
               end
             end
           rescue CallbackTimeout
-            Console.warn(self, "closing group #{@group.group_id.inspect} took longer than close_timeout " \
+            @logger.warn(self, "closing group #{@group.group_id.inspect} took longer than close_timeout " \
               "(#{@group.close_timeout}s); giving up")
           end
 
@@ -767,11 +761,11 @@ module Async
             @in_callback = true # the callback must not unsubscribe (that would run it again)
             Async::Task.current.with_timeout(@group.rebalance_timeout, CallbackDeadline) {callback.call(partitions.dup)}
           rescue CallbackDeadline
-            Console.warn(self, "#{name} callback took longer than rebalance_timeout during close")
+            @logger.warn(self, "#{name} callback took longer than rebalance_timeout during close")
           rescue CallbackTimeout
             raise # the outer close_timeout deadline, not this callback's own
           rescue StandardError => e
-            Console.warn(self, "#{name} callback raised #{e.class}: #{e.message}", e)
+            @logger.warn(self, "#{name} callback raised #{e.class}: #{e.message}", e)
           ensure
             @in_callback = false
           end
@@ -780,16 +774,16 @@ module Async
             offsets = @committer.changed(@fetcher.committable_positions)
             @committer.commit(offsets) unless offsets.empty?
           rescue CommitFailedError => e
-            Console.warn(self, "commit while closing group #{@group.group_id.inspect} failed: #{e.message}")
+            @logger.warn(self, "commit while closing group #{@group.group_id.inspect} failed: #{e.message}")
           rescue Error => e
-            Console.warn(self, "commit while closing group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
+            @logger.warn(self, "commit while closing group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
           end
 
           def fail!(error)
             return if @closing || @state == :failed
             @state = :failed
             stop_heartbeat
-            Console.warn(self, "group #{@group.group_id.inspect}: fatal #{error.class}: #{error.message}")
+            @logger.warn(self, "group #{@group.group_id.inspect}: fatal #{error.class}: #{error.message}")
             @fetcher.fatal!(error, message: "consumer group #{@group.group_id.inspect} (member " \
               "#{@member_id.inspect}): #{error.message}")
             @wakeup.set

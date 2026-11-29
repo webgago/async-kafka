@@ -1,10 +1,10 @@
 # frozen_string_literal: true
 
 require "async"
-require "console"
 
 require_relative "../../errors"
 require_relative "../../retry"
+require_relative "../../runtime"
 require_relative "coordinator"
 
 module Async
@@ -29,11 +29,13 @@ module Async
           def initialize(coordinator:, settings:, group:, identity:, handler:)
             @coordinator = coordinator
             @settings = settings
+            @backoff = Retry::Backoff.from(settings)
             @group = group
             @identity = identity
             @handler = handler
             # The session is real time at the broker: an injected (test) clock must not expire it.
-            @clock = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
+            @clock = Runtime::CLOCK
+            @logger = settings.logger
             @beats = 0
             @stopped = false
           end
@@ -82,8 +84,7 @@ module Async
                 # a retry delay.
                 return @handler.lost!(:session_timeout) if @clock.call - @last_success >= @group.session_timeout
                 failures += 1
-                delay = Retry.backoff(failures, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2,
-                  @settings.random)
+                delay = @backoff.delay(failures)
                 # Not past the end of the session: the next pass reports the loss.
                 sleep([delay, [@group.session_timeout - (@clock.call - @last_success), 0].max].min)
               else
@@ -106,12 +107,9 @@ module Async
             response = @coordinator.request(message, timeout: timeout, budget: [left, MIN_BUDGET].max)
             @beats += 1
             response.error_code
-          rescue ConnectionError, NoBrokerAvailableError => e
-            Console.debug(self, "heartbeat of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
-            :transport
-          rescue KafkaError => e
-            raise unless e.retriable?
-            Console.debug(self, "heartbeat of group #{@group.group_id.inspect}: #{e.message}")
+          rescue Error => e
+            raise unless e.transient?
+            @logger.debug(self, "heartbeat of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
             :transport
           end
 

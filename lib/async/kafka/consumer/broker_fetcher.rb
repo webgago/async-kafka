@@ -23,6 +23,7 @@ module Async
           @wakeup = Wakeup.new
           @rotation = 0
           @throttled_until = nil
+          @fetching = false
         end
 
         def start(parent)
@@ -32,6 +33,8 @@ module Async
 
         def wake = @wakeup.set
         def stop = @task&.stop
+        # Not in the middle of a Fetch request (stopping it would abandon the request and close the connection).
+        def idle? = !@fetching
 
         private
 
@@ -52,6 +55,13 @@ module Async
         end
 
         def fetch(states)
+          @fetching = true
+          fetch_states(states)
+        ensure
+          @fetching = false
+        end
+
+        def fetch_states(states)
           entries = states.map {|s| Entry.new(s, s.token, s.fetch_offset, s.fetch_size)}
           sent_at = @fetcher.clock
           begin

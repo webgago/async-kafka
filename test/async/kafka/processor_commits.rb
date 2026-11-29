@@ -2,6 +2,8 @@
 
 require_relative "processing_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 describe "Async::Kafka::Processor: commits" do
   def committed(coordinator, partition = 0) = pt_offsets(coordinator)[["t", partition]]
 
@@ -19,7 +21,7 @@ describe "Async::Kafka::Processor: commits" do
         expect(ct_until {processor.stats.processed == 10}).to be == true
         sleep 0.15
         expect(pt_commits(events)).to be == []
-        expect(processor.watermarks).to be == {["t", 0] => 10}
+        expect(processor.watermarks).to be == {TP["t", 0] => 10}
         expect(ct_until(2) {committed(coordinator) == 10}).to be == true
         expect(PT_NOW.call - started).to be >= 0.39
         expect(pt_commits(events).size).to be == 1
@@ -78,7 +80,7 @@ describe "Async::Kafka::Processor: commits" do
         expect(pt_commits(events)).to be == []
         processor.stop
         stats = task.wait
-        expect(stats.committed_offsets).to be == {["t", 0] => 7, ["t", 1] => 4}
+        expect(stats.committed_offsets).to be == {TP["t", 0] => 7, TP["t", 1] => 4}
         expect(pt_offsets(coordinator)).to be == {["t", 0] => 7, ["t", 1] => 4}
         expect(events.index {|e| e[0] == :commit}).to be < events.index {|e| e[0] == :leave}
         expect(processor.consumer.closed?).to be == true
@@ -159,7 +161,7 @@ describe "Async::Kafka::Processor: commits" do
       processor = pt_processor(broker, commit: :batch, commit_interval: 60)
       task = pt_start(processor) {|_m| nil}
       expect(ct_until {processor.stats.processed == 5}).to be == true
-      expect(processor.commit_now).to be == {["t", 0] => 5}
+      expect(processor.commit_now).to be == {TP["t", 0] => 5}
       expect(committed(coordinator)).to be == 5
       expect(processor.commit_now).to be == {}
       processor.stop
@@ -268,7 +270,7 @@ describe "Async::Kafka::Processor: commits" do
   describe "a commit response that arrives after the partition was reassigned" do
     # late: the response of the commit of 5 is held on the client until the partition was assigned again.
     def late_response_scenario(late:)
-      tp = ["t", 0]
+      tp = TP["t", 0]
       result = {}
       gt_run(topics: {"t" => 1}) do |broker, coordinator, _events|
         pt_fill(broker, {0 => 5})
@@ -288,9 +290,9 @@ describe "Async::Kafka::Processor: commits" do
           end
           response
         end
-        expect(ct_until(5) {pt_offsets(coordinator)[tp] == 5 && (!late || gate[:hit])}).to be == true
+        expect(ct_until(5) {pt_offsets(coordinator)[tp.to_ary] == 5 && (!late || gate[:hit])}).to be == true
         expect(ct_until(5) {processor.committed_offsets[tp] == 5}).to be == true unless late
-        coordinator.group("g").offsets[tp] = 2 # another member lowered the group's offset
+        coordinator.group("g").offsets[tp.to_ary] = 2 # another member lowered the group's offset
         handler_gate[:open] = false
         processor.consumer.member.lost!(:test)
         expect(ct_until(10) {assigned == 2}).to be == true
@@ -300,10 +302,10 @@ describe "Async::Kafka::Processor: commits" do
         handler_gate[:open] = true # the replay of 2..4 finishes: the watermark is 5 again
         expect(ct_until(5) {processor.watermarks[tp] == 5 || processor.stats.processed >= 8}).to be == true
         sleep 1.0
-        result[:broker_before_stop] = pt_offsets(coordinator)[tp]
+        result[:broker_before_stop] = pt_offsets(coordinator)[tp.to_ary]
         processor.stop
         task.wait
-        result[:broker_after_stop] = pt_offsets(coordinator)[tp]
+        result[:broker_after_stop] = pt_offsets(coordinator)[tp.to_ary]
       end
       result
     end
@@ -421,17 +423,17 @@ describe "Async::Kafka::Processor: commits" do
         expect(gt_stable(other)).to be == true
         tp = other.assignment.first
         expect(tp).not.to be_nil
-        other.commit({tp => 2}, sync: true) # lowers what the group has for a partition p1 gave up
-        expect(pt_offsets(coordinator)[tp]).to be == 2
+        other.commit({tp => 2}) # lowers what the group has for a partition p1 gave up
+        expect(pt_offsets(coordinator)[tp.to_ary]).to be == 2
         processed.clear
         other.close(commit: false)
         # p1 regains the partition, resumes at 2 and finishes 2..4 again: 5 is committed again, though p1 had
         # committed 5 before
-        expect(ct_until(8) {pt_offsets(coordinator)[tp] == 5}).to be == true
-        expect(processed.count {|p, _| p == tp[1]}).to be >= 3
+        expect(ct_until(8) {pt_offsets(coordinator)[tp.to_ary] == 5}).to be == true
+        expect(processed.count {|p, _| p == tp.partition}).to be >= 3
         processor.stop
         task.wait
-        expect(pt_offsets(coordinator)[tp]).to be == 5
+        expect(pt_offsets(coordinator)[tp.to_ary]).to be == 5
       end
     end
   end

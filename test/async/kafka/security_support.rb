@@ -23,7 +23,8 @@ end
 
 def sec_client_cert(name) = {cert_file: TestPki.pem(name), key_file: TestPki.key_pem(name)}
 
-def sec_connection(broker, security:, host: "127.0.0.1", **options)
+def sec_connection(broker, security:, host: "127.0.0.1", random: nil, **options)
+  options[:runtime] = AKS::Runtime.new(random: random) if random
   AKS::Connection.new(host, broker.port, security: security, connect_timeout: 3, request_timeout_overhead: 2, **options)
 end
 

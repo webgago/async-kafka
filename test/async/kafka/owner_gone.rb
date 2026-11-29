@@ -4,6 +4,8 @@ require_relative "group_support"
 require_relative "producer_support"
 require_relative "security_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 # async moves the transient children of a stopped task to its parent instead of stopping them; the clients watch
 # for that and shut themselves down.
 describe "Clients whose creating task is stopped without close" do
@@ -34,7 +36,7 @@ describe "Clients whose creating task is stopped without close" do
       gt_append(broker, "t", 0, %w[a b])
       owner = root.async do
         consumer = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options(owner_check_interval: 0.05))
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         ct_collect(consumer, 2)
         sleep
       end
@@ -48,7 +50,7 @@ describe "Clients whose creating task is stopped without close" do
     gt_run do |broker, coordinator, _events, root|
       owner = root.async do
         consumer = CK::Consumer.new(bootstrap_servers: broker.address, **gt_options(owner_check_interval: 0.05))
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         sleep
       end
       expect(ct_until {broker.open_connections.positive?}).to be == true
@@ -96,7 +98,7 @@ describe "Clients whose creating task is stopped without close" do
   it "keeps working while the owner lives and stops watching after close" do
     FakeBroker.run(topics: {"t" => 1}) do |broker, root|
       consumer = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options(owner_check_interval: 0.05))
-      consumer.assign([["t", 0]])
+      consumer.assign([TP["t", 0]])
       sleep 0.2
       expect(consumer).not.to be(:closed?)
       consumer.close
@@ -125,7 +127,7 @@ describe "Clients whose creating task is stopped without close" do
   it "starts no fibers when Producer.new fails because of an invalid owner_check_interval" do
     FakeBroker.run(topics: {"t" => 1}) do |broker, root|
       outcome = ct_outcome {CK::Producer.new(bootstrap_servers: broker.address, owner_check_interval: 0)}
-      expect(outcome).to be_a(ArgumentError)
+      expect(outcome).to be_a(Async::Kafka::ConfigError)
       expect(kafka_tasks(root).map(&:annotation)).to be == []
     end
   end

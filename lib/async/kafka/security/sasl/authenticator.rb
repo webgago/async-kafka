@@ -45,7 +45,7 @@ module Async
             end
             response = yield(Messages::SaslHandshakeRequest.new(mechanism: mechanism_name), version)
             return if response.error_code.zero?
-            if response.error_code == 33
+            if response.error_code == Errors::Code::UNSUPPORTED_SASL_MECHANISM
               enabled = Array(response.mechanisms).join(", ")
               raise failure("the broker does not enable SASL mechanism #{mechanism_name}" \
                 "#{enabled.empty? ? "" : " (enabled on this listener: #{enabled})"}", code: 33)
@@ -139,7 +139,7 @@ module Async
 
           def hint(code)
             case code
-            when 34 then " (is this a SASL listener? check security_protocol)"
+            when Errors::Code::ILLEGAL_SASL_STATE then " (is this a SASL listener? check security_protocol)"
             else ""
             end
           end

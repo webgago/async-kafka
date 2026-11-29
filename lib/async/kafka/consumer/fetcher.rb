@@ -2,7 +2,6 @@
 
 require "set"
 require "async"
-require "console"
 
 require_relative "../errors"
 require_relative "../retry"
@@ -18,7 +17,10 @@ module Async
       # Tunables of the fetch/buffer layer (the Consumer facade validates and builds it).
       Settings = Data.define(:read_committed, :auto_offset_reset, :fetch_min_bytes, :fetch_max_wait,
         :fetch_max_bytes, :max_partition_fetch_bytes, :max_buffered_bytes, :max_buffered_records, :request_timeout,
-        :retry_backoff, :retry_backoff_max, :metadata_wait, :api_timeout, :clock, :random) do
+        :retry_backoff, :retry_backoff_max, :metadata_wait, :api_timeout, :runtime, :connections_max_idle) do
+        def clock = runtime.clock
+        def random = runtime.random
+        def logger = runtime.logger
         def isolation_level = read_committed ? 1 : 0
         # Largest per-partition fetch size the consumer will grow to for a batch that did not fit.
         def fetch_size_cap = [fetch_max_bytes, max_partition_fetch_bytes].max
@@ -38,13 +40,14 @@ module Async
       # `snapshot` and `poll`. `revoke` and `snapshot` are also the hooks for a group coordinator (6b): revoke
       # drops buffers and stops fetching, snapshot gives the next offsets to commit.
       class Fetcher
-        # Errors for which the leader (or topic) may have changed.
         attr_reader :positions, :settings, :cluster, :offsets
 
         def initialize(cluster:, settings:, parent:)
           @cluster = cluster
           @settings = settings
+          @backoff = Retry::Backoff.from(settings)
           @clock = settings.clock
+          @logger = settings.logger
           @positions = Positions.new(fetch_size: settings.max_partition_fetch_bytes,
             default_reset: settings.auto_offset_reset)
           @offsets = Offsets.new(cluster, isolation_level: settings.isolation_level,
@@ -55,14 +58,10 @@ module Async
           @assignment_version = 0
           @wakeup = Wakeup.new
           @brokers = {}
-          @refresh_topics = Set.new
-          @started_seq = 0
-          @completed_seq = 0
-          @last_refresh_started = nil
-          @last_refresh_topics = []
-          @refresh_task = nil
-          @refresh_failures = 0
-          @refresh_not_before = 0
+          @unused_since = {} # node => since when no assigned partition is led by it (a candidate for eviction)
+          @tracker = cluster.metadata_tracker
+          @watching = Set.new # the topics this fetcher holds a watch of in the tracker
+          @tracker_round = @tracker.subscribe {|topics, error| metadata_round(topics, error)}
           @unavailable_attempts = 0
           @unavailable_refresh_at = 0
           @closed = false
@@ -218,6 +217,9 @@ module Async
         def close
           return if @closed
           @closed = true
+          @tracker.unsubscribe(@tracker_round)
+          @tracker.unwatch(@watching.to_a) # one release per watch: other clients of the cluster keep theirs
+          @watching.clear
           @root.stop
           # Nothing can drain the buffers any more; do not keep the payloads alive with the closed consumer.
           @positions.states.each {|state| state.buffer.clear}
@@ -232,17 +234,15 @@ module Async
         def fetchable(node_id, now, rotation)
           return [] if @positions.over_limits?(@settings.max_buffered_bytes, @settings.max_buffered_records)
           cap = @settings.max_partition_fetch_bytes
-          list = @positions.states.select do |s|
-            s.leader == node_id && s.fetchable?(now) && s.buffer.bytes < cap
-          end
+          list = @positions.led_by(node_id).select {|s| s.fetchable?(now) && s.buffer.bytes < cap}
           list.rotate(rotation % [list.size, 1].max)
         end
 
         # Seconds until a partition of `node_id` that is waiting out a backoff may fetch again (nil: nothing is).
         def idle_timeout(node_id, now)
           soonest = nil
-          @positions.states.each do |s|
-            next unless s.leader == node_id && s.fetchable?(Float::INFINITY) && s.backoff_until > now
+          @positions.led_by(node_id).each do |s|
+            next unless s.fetchable?(Float::INFINITY) && s.backoff_until > now
             wait = s.backoff_until - now
             soonest = wait if soonest.nil? || wait < soonest
           end
@@ -264,17 +264,19 @@ module Async
             error = Errors.exception_for(response.error_code, "Fetch from node #{node_id}")
             return fetch_failed(entries, error, sent_at)
           end
-          index = {}
+          index = {} # {topic => {partition => data}}: no TopicPartition built per partition of a hot response
           response.responses.each do |topic|
-            topic.partitions.each {|data| index[[topic.topic, data.partition_index]] = data}
+            by_partition = (index[topic.topic] ||= {})
+            topic.partitions.each {|data| by_partition[data.partition_index] = data}
           end
           entries.each do |entry|
-            data = index[entry.state.tp] or next
+            data = index.dig(entry.state.topic, entry.state.partition) or next
             partition_completed(node_id, entry, data, sent_at)
           end
         end
 
         def wake_brokers = @brokers.each_value(&:wake)
+        def broker_nodes = @brokers.keys
 
         def fatal!(error, message: nil)
           return if @fatal || @closed
@@ -283,7 +285,7 @@ module Async
           rescue ConsumerFatalError => e
             @fatal = e
           end
-          Console.warn(self, "consumer failed", error)
+          @logger.warn(self, "consumer failed", error)
           @events.notify
         end
 
@@ -295,7 +297,7 @@ module Async
         end
 
         def state_for(tp)
-          @positions[tp] or raise ArgumentError, "partition #{tp.join("-")} is not assigned to this consumer"
+          @positions[tp] or raise NotAssignedError.new(tp.topic, tp.partition)
         end
 
         # Something changed that the fibers must look at.
@@ -305,10 +307,22 @@ module Async
         end
 
         def take(max_records)
+          was_over = over_limits?
           records, touched = @positions.take(max_records)
           touched.each {|state| apply_deferred(state) if state.deferred && state.buffer.empty?}
-          wake_brokers unless touched.empty?
+          wake_after_take(touched, was_over) unless touched.empty?
           records
+        end
+
+        def over_limits? = @positions.over_limits?(@settings.max_buffered_bytes, @settings.max_buffered_records)
+
+        # Room was freed. A broker that stopped because of the global buffer limits is told when they are no longer
+        # hit; otherwise only the brokers of the partitions that were drained can have something new to fetch.
+        def wake_after_take(touched, was_over)
+          return wake_brokers if was_over && !over_limits?
+          nodes = {}
+          touched.each {|state| nodes[state.leader] = true if state.leader}
+          nodes.each_key {|node| @brokers[node]&.wake}
         end
 
         # ---- responses ----
@@ -319,7 +333,7 @@ module Async
           code = data.error_code
           if code.zero?
             accept(state, entry, data)
-          elsif code == 1
+          elsif code == Errors::Code::OFFSET_OUT_OF_RANGE
             out_of_range(state, data)
           else
             error = Errors.exception_for(code,
@@ -387,7 +401,7 @@ module Async
                 offset: state.fetch_offset, detail: payload))
               @events.notify
             else
-              Console.warn(self, "offset #{state.fetch_offset} of #{state} is out of range (#{payload}); " \
+              @logger.warn(self, "offset #{state.fetch_offset} of #{state} is out of range (#{payload}); " \
                 "resetting to #{strategy}")
               state.reset_to(strategy)
               kick
@@ -402,8 +416,7 @@ module Async
         end
 
         def backoff(state)
-          Retry.backoff(state.error_count, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2,
-            @settings.random)
+          @backoff.delay(state.error_count)
         end
 
         # A request for `state` failed. Errors that may mean the leader moved (every retriable one, and
@@ -413,9 +426,9 @@ module Async
           return unless state.current?(token)
           state.error_count += 1
           state.backoff_until = clock + backoff(state)
-          if Retry.retriable_error?(error) || error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError)
+          if error.is_a?(Error) && error.transient?
             mark_stale(state, sent_at)
-            Console.debug(self, "#{state}: #{error.class}: #{error.message}")
+            @logger.debug(self, "#{state}: #{error.class}: #{error.message}")
           else
             state.error = error
             @events.notify
@@ -423,20 +436,49 @@ module Async
         end
 
         # The partition lost its leader: route it again once metadata at least as new as the failed request is
-        # in. A refresh that started after the request was sent (and covers the topic) already counts.
+        # in. The tracker knows whether a refresh that started after the request was sent (and covers the topic)
+        # already counts; otherwise the partition waits for the epoch of the round it asked for.
         def mark_stale(state, sent_at)
           state.leader = nil
           state.invalidate!
-          covered = sent_at && @last_refresh_started && sent_at < @last_refresh_started &&
-            @last_refresh_topics.include?(state.topic)
-          needed = covered ? @started_seq : @started_seq + 1
-          if needed > @completed_seq
-            state.await_seq = needed
-            @refresh_topics << state.topic if needed > @started_seq
-          else
-            state.await_seq = nil
+          begin
+            epoch = @tracker.stale!([state.topic], sent_at: sent_at)
+            state.await_epoch = @tracker.epoch_reached?(epoch) ? nil : epoch
+          rescue ClosedError
+            state.await_epoch = nil # the cluster is closed: nothing will refresh, and the next request fails anyway
           end
           @wakeup.set
+        end
+
+        # After every round of the cluster's tracker (it runs in the tracker's fiber): partitions waiting for a round
+        # that has succeeded are released to be routed again. A failure that is not transient (authentication, TLS,
+        # authorization) is handed to poll through the partitions of the topics of that round; the tracker retries
+        # it with backoff, and broker trouble quietly.
+        def metadata_round(topics, error)
+          return if @closed
+          if error.nil?
+            done = @tracker.completed_epoch
+            @positions.states.each do |state|
+              state.await_epoch = nil if state.await_epoch && state.await_epoch <= done
+            end
+          elsif !(error.is_a?(Error) && error.transient?)
+            @positions.states.each do |state|
+              state.error ||= error if topics.include?(state.topic)
+            end
+            @events.notify
+          end
+          @wakeup.set
+        end
+
+        # Keeps this fetcher's watches in the tracker equal to the topics of the assigned partitions.
+        def sync_watches
+          topics = @positions.states.map(&:topic).to_set
+          return if topics == @watching
+          added = (topics - @watching).to_a
+          removed = (@watching - topics).to_a
+          @tracker.watch(added) unless added.empty?
+          @tracker.unwatch(removed) unless removed.empty?
+          @watching = topics
         end
 
         # ---- the manager fiber ----
@@ -452,10 +494,10 @@ module Async
 
         def schedule
           now = clock
+          sync_watches
           deadlines = [route(now), start_resets(now)]
-          deadlines << refresh_schedule(now)
-          deadlines << start_refresh(now)
           ensure_brokers
+          deadlines << evict_brokers(now)
           wake_brokers
           deadlines.compact.min
         end
@@ -466,7 +508,7 @@ module Async
           snapshot = @cluster.cached_metadata
           missing = Set.new
           @positions.states.each do |state|
-            next if state.leader || state.await_seq || state.halted
+            next if state.leader || state.await_epoch || state.halted
             info = snapshot&.topics&.[](state.topic)
             part = info && info.error_code.zero? ? info.partition(state.partition) : nil
             if part&.leader? && snapshot.brokers.key?(part.leader)
@@ -484,91 +526,64 @@ module Async
             return nil
           end
           if now >= @unavailable_refresh_at
-            @refresh_topics.merge(missing)
+            ask_for_metadata(missing)
             @unavailable_attempts += 1
-            @unavailable_refresh_at = now + Retry.backoff(@unavailable_attempts, @settings.retry_backoff,
-              @settings.retry_backoff_max, 2, 0.2, @settings.random)
+            @unavailable_refresh_at = now + @backoff.delay(@unavailable_attempts)
           end
           @unavailable_refresh_at
         end
 
         def report_unavailable(state, info, part, now)
           return if now - state.unavailable_since < @settings.metadata_wait || state.error
-          code = if info.nil? || !info.error_code.zero? then (info && info.error_code) || 3
-          elsif part.nil? then 3
-          else 5
+          code = if info.nil? || !info.error_code.zero? then (info && info.error_code) || Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
+          elsif part.nil? then Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
+          else Errors::Code::LEADER_NOT_AVAILABLE
           end
-          code = 3 if code.zero?
+          code = Errors::Code::UNKNOWN_TOPIC_OR_PARTITION if code.zero?
           state.error = Errors.exception_for(code, "#{state} is not available (no leader after " \
-            "#{@settings.metadata_wait}s; does the topic exist? the consumer never auto-creates topics)")
+            "#{@settings.metadata_wait}s; does the topic exist? the consumer never auto-creates topics: create it first, " \
+            "e.g. with Async::Kafka::Admin#create_topic)")
           state.unavailable_since = now
           @events.notify
         end
 
-        # Renews old metadata for the assigned topics; returns when to look again.
-        def refresh_schedule(now)
-          age = @cluster.metadata_age
-          return nil if age.nil? || @positions.size.zero?
-          if age >= @cluster.metadata_max_age
-            @refresh_topics.merge(@positions.states.map(&:topic))
-            nil
-          else
-            now + (@cluster.metadata_max_age - age)
-          end
-        end
-
-        def start_refresh(now)
-          return nil if @refresh_task || @refresh_topics.empty?
-          return @refresh_not_before if now < @refresh_not_before
-          topics = @refresh_topics.to_a
-          @refresh_topics.clear
-          @started_seq += 1
-          seq = @started_seq
-          @last_refresh_started = now
-          @last_refresh_topics = topics
-          task = @root.async(annotation: "kafka consumer metadata refresh") do
-            @cluster.refresh_metadata!(topics: topics, force: true)
-            refresh_done(seq, topics)
-          rescue StandardError => e
-            Console.debug(self, "metadata refresh failed", e)
-            surface_refresh_failure(topics, e)
-            @refresh_failures += 1
-            @refresh_not_before = clock + Retry.backoff(@refresh_failures, @settings.retry_backoff,
-              @settings.retry_backoff_max, 2, 0.2, @settings.random)
-            @refresh_topics.merge(topics)
-          ensure
-            @refresh_task = nil
-            @wakeup.set
-          end
-          # The task runs at once and may already be over (a factory that raises before any I/O): its ensure has
-          # cleared the field, so the finished task must not be stored again or no refresh would ever start.
-          @refresh_task = task if task.alive?
+        # Asks the tracker to fetch `topics` (paced by the callers: see `route`); it coalesces with everybody else.
+        def ask_for_metadata(topics)
+          @tracker.stale!(topics.to_a)
+        rescue ClosedError
           nil
         end
 
-        # Broker trouble is retried quietly; anything else (authentication, TLS, authorization) is handed to
-        # poll through the partitions that were waiting for the metadata, and the refresh is retried with backoff.
-        def surface_refresh_failure(topics, error)
-          return if error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || Retry.retriable_error?(error)
-          @positions.states.each do |state|
-            state.error ||= error if topics.include?(state.topic)
-          end
-          @events.notify
-        end
-
-        def refresh_done(seq, _topics)
-          @completed_seq = seq
-          @refresh_failures = 0
-          @positions.states.each do |state|
-            state.await_seq = nil if state.await_seq && state.await_seq <= seq
-          end
-        end
-
         def ensure_brokers
-          @positions.states.each do |state|
-            node = state.leader or next
+          @positions.leader_nodes.each do |node|
             @brokers[node] ||= BrokerFetcher.new(self, node).start(@root)
           end
+        end
+
+        # Stops the fetch fiber (and closes the connection) of a broker that led none of the assigned partitions for
+        # connections_max_idle seconds, so brokers that came and went do not pile up. Returns when to look again.
+        def evict_brokers(now)
+          return nil if @brokers.empty?
+          ttl = @settings.connections_max_idle
+          leaders = @positions.leader_nodes
+          next_check = nil
+          @brokers.keys.each do |node|
+            if leaders.include?(node)
+              @unused_since.delete(node)
+              next
+            end
+            since = @unused_since[node] ||= now
+            due = since + ttl
+            if now >= due && @brokers[node].idle?
+              @brokers.delete(node).stop
+              @unused_since.delete(node)
+              @cluster.close_owner_connection(node, :fetch, self)
+            else
+              due = now + 1.0 if now >= due # a request is in flight: ask again shortly
+              next_check = due if next_check.nil? || due < next_check
+            end
+          end
+          next_check
         end
 
         # ---- offset resets (a partition without a position) ----
@@ -578,7 +593,7 @@ module Async
           soonest = nil
           @positions.states.each do |state|
             next unless state.position.nil? && %i[earliest latest].include?(state.reset_strategy)
-            next if state.halted || state.paused || state.held || state.reset_inflight || state.leader.nil? || state.await_seq
+            next if state.halted || state.paused || state.held || state.reset_inflight || state.leader.nil? || state.await_epoch
             if state.backoff_until > now
               soonest = state.backoff_until if soonest.nil? || state.backoff_until < soonest
               next
@@ -610,13 +625,13 @@ module Async
             # A position() lookup may have resolved the partition while this reset was on the wire: keep its answer.
             next unless state.current?(token) && state.position.nil?
             answer = answers[state.tp]
-            code = answer ? answer.error_code : 3
+            code = answer ? answer.error_code : Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
             if code.zero? && answer.offset >= 0
               state.position = state.fetch_offset = answer.offset
               state.error_count = 0
               state.backoff_until = 0
             else
-              error = Errors.exception_for(code.zero? ? 78 : code, "ListOffsets (offset reset) for #{state}")
+              error = Errors.exception_for(code.zero? ? Errors::Code::OFFSET_NOT_AVAILABLE : code, "ListOffsets (offset reset) for #{state}")
               fail_partition(state, token, error, sent_at)
             end
           end

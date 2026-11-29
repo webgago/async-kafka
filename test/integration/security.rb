@@ -273,7 +273,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
         deadline = is_now + 30
         got.concat(consumer.poll(timeout: 0.5)) while got.size < sent.size && is_now < deadline
         consumer.commit
-        [producer.cluster, consumer.instance_variable_get(:@cluster)].each do |cluster|
+        [producer.instance_variable_get(:@cluster), consumer.instance_variable_get(:@cluster)].each do |cluster|
           cluster.connections.each do |conn|
             reauths << conn.reauthentications
             lifetimes << conn.session_lifetime_ms
@@ -300,8 +300,9 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
         producer = IT::Producer.new(bootstrap_servers: is_bootstrap(:sasl_ssl), linger: 0.005, **options)
         120.times {|i| producer.produce(topic, "p#{i}", key: "k#{i}")}
         producer.close
-        IT.consume([topic], bootstrap_servers: is_bootstrap(:sasl_ssl), group_id: group, commit: :message,
-          auto_offset_reset: :earliest, **options) do |message, processor|
+        processor = IT::Processor.new([topic], bootstrap_servers: is_bootstrap(:sasl_ssl), group_id: group, commit: :message,
+          auto_offset_reset: :earliest, **options)
+        processor.run do |message|
           seen << message.value
           processor.stop if seen.size == 120
         end

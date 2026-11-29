@@ -101,11 +101,11 @@ describe "Async::Kafka::Producer delivery" do
         sleep 0.05
         expect(handle.done?).to be == false
         now += 119
-        producer.wake
+        pt_dispatcher(producer).wake
         sleep 0.05
         expect(handle.done?).to be == false
         now += 2
-        producer.wake
+        pt_dispatcher(producer).wake
         expect(pt_outcome {handle.wait(timeout: 2)}).to be_a(PK::DeliveryTimeoutError)
       end
     end
@@ -229,8 +229,8 @@ describe "Async::Kafka::Producer delivery" do
             armed = true
             FakeBroker::ApplyThenDisconnect.new
           end
-          original = producer.cluster.method(:connection)
-          producer.cluster.define_singleton_method(:connection) do |node_id, **options|
+          original = pt_cluster(producer).method(:connection)
+          pt_cluster(producer).define_singleton_method(:connection) do |node_id, **options|
             if armed && !failed && options[:purpose] == :produce
               failed = true
               raise error.call
@@ -256,8 +256,8 @@ describe "Async::Kafka::Producer delivery" do
           armed = true
           FakeBroker::ApplyThenDisconnect.new
         end
-        original = producer.cluster.method(:connection)
-        producer.cluster.define_singleton_method(:connection) do |node_id, **options|
+        original = pt_cluster(producer).method(:connection)
+        pt_cluster(producer).define_singleton_method(:connection) do |node_id, **options|
           if armed && !stalled && options[:purpose] == :produce
             stalled = true
             sleep # the dial never completes: the delivery budget ends it
@@ -366,6 +366,43 @@ describe "Async::Kafka::Producer delivery" do
       end
     end
 
+    it "fails only the batch whose Produce response is garbled and keeps the producer running" do
+      pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+        calls = 0
+        broker.on(0) do |request|
+          calls += 1
+          calls == 1 ? FakeBroker::GarbageBody.new : broker.send(:default_response, request)
+        end
+        error = pt_outcome {producer.produce_sync("t", "bad", timeout: 3)}
+        expect(error).to be_a(PK::Protocol::DecodeError)
+        expect(error).to be_a(PK::Error)
+        expect(error).not.to be_a(PK::ProducerFatalError)
+        producer.produce_sync("t", "good", timeout: 3)
+        expect(pt_values(broker)).to be(:include?, "good")
+      end
+    end
+
+    it "fails only the batch that cannot be encoded and keeps the producer running" do
+      pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+        producer.produce_sync("t", "warm", timeout: 3)
+        sender = pt_dispatcher(producer).instance_variable_get(:@senders).values.first
+        real = sender.method(:build_request)
+        broken = true
+        sender.define_singleton_method(:build_request) do |batches|
+          if broken
+            broken = false
+            raise PK::Protocol::EncodeError, "cannot encode"
+          end
+          real.call(batches)
+        end
+        error = pt_outcome {producer.produce_sync("t", "bad", timeout: 3)}
+        expect(error).to be_a(PK::Protocol::EncodeError)
+        expect(error).not.to be_a(PK::ProducerFatalError)
+        producer.produce_sync("t", "good", timeout: 3)
+        expect(pt_values(broker)).to be(:include?, "good")
+      end
+    end
+
     it "waits out the throttle time the broker asks for" do
       pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
         producer.produce_sync("t", "warm", timeout: 3)
@@ -451,7 +488,7 @@ describe "Async::Kafka::Producer delivery" do
       pt_run(directory: directory, linger: 10, delivery_timeout: 60) do |producer, broker|
         producer.produce("t", "warm", partition: 1)
         producer.flush(timeout: 5)
-        queue = producer.accumulator.send(:queue_for, "t", 0)
+        queue = pt_accumulator(producer).send(:queue_for, "t", 0)
         queue.next_sequence = queue.acked_sequence = 2**31 - 3
         [5, 2, 1].each do |count|
           count.times {|i| producer.produce("t", "w#{i}", partition: 0)}
@@ -526,7 +563,7 @@ describe "Async::Kafka::Producer delivery" do
           expect(batches.map(&:producer_id).uniq.size).to be == 1
           expect(batches.first.producer_id).to be == 1002 # the second id handed out
           expect(pt_log(broker, "t", 0).map {|r| r.value[0, 2]}).to be == %w[v0 v1 v2 v3]
-          expect(producer.idempotence.resets_total).to be == 1
+          expect(producer.instance_variable_get(:@idempotence).resets_total).to be == 1
         end
       end
 
@@ -608,7 +645,7 @@ describe "Async::Kafka::Producer delivery" do
       pt_run(topics: {"t" => 1}, metadata_max_age: 0.1, connect_timeout: 0.2, retry_backoff: 0.2,
         retry_backoff_max: 0.5) do |producer, broker, _task|
         producer.produce_sync("t", "v", timeout: 3)
-        cluster = producer.instance_variable_get(:@cluster)
+        cluster = pt_cluster(producer)
         calls = 0
         cluster.singleton_class.prepend(Module.new {define_method(:refresh_metadata!) {|*a, **k| calls += 1; super(*a, **k)}})
         broker.stop
@@ -716,7 +753,7 @@ describe "Async::Kafka::Producer delivery_timeout for batches in flight" do
       delivery_timeout: 0.6, request_timeout_overhead: 5) do |producer, broker, task|
       producer.produce("t", "warm", partition: 0)
       producer.flush(timeout: 3)
-      conn = producer.cluster.connection(broker.node_id, purpose: :produce, owner: producer)
+      conn = pt_cluster(producer).connection(broker.node_id, purpose: :produce, owner: producer)
       mutex = conn.instance_variable_get(:@write_mutex)
       held = Thread::Queue.new
       holder = task.async {mutex.synchronize {held << 1; sleep 5}}
@@ -741,7 +778,7 @@ end
 describe "Async::Kafka::Producer InitProducerId failures" do
   it "asks for fresh metadata when the cached brokers cannot be reached, so moved brokers are found" do
     pt_run(topics: {"t" => 1}) do |producer, broker|
-      cluster = producer.instance_variable_get(:@cluster)
+      cluster = pt_cluster(producer)
       state = {refreshes: 0, failed: 0, refreshes_when_failed: nil}
       cluster.singleton_class.prepend(Module.new do
         define_method(:refresh_metadata!) do |*args, **kwargs|
@@ -771,7 +808,7 @@ end
 describe "Async::Kafka::Producer throttling" do
   Throttled = Struct.new(:responses, :throttle_time_ms) unless defined?(Throttled)
 
-  def sender_of(producer) = producer.instance_variable_get(:@senders).values.first
+  def sender_of(producer) = pt_dispatcher(producer).instance_variable_get(:@senders).values.first
   def throttle!(sender, ms) = sender.send(:handle_response, [], Throttled.new([], ms))
   def throttled_until(sender) = sender.instance_variable_get(:@throttled_until)
 

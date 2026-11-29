@@ -1,15 +1,11 @@
 # frozen_string_literal: true
 
+require_relative "error"
 require_relative "errors/codes"
+require_relative "protocol/errors"
 
 module Async
   module Kafka
-    # Root of every error this client raises itself (the codec has its own Protocol::Error tree).
-    class Error < StandardError
-      # Whether repeating the same operation, unchanged, may succeed.
-      def retriable? = false
-    end
-
     # An error code returned by a broker. Concrete classes live in Errors (one per code).
     class KafkaError < Error
       attr_reader :code, :error_name, :context
@@ -30,8 +26,10 @@ module Async
     # Transport-level failure on one broker connection.
     #
     # `request_sent?` tells whether bytes of the request may have reached the broker. A dial error
-    # (nothing sent) is always safe to retry; after a send the request may have been applied, so
-    # `retriable?` is false and `maybe_delivered?` is true. Retry.run(idempotent: true) retries those too.
+    # (nothing sent) is always safe to resend (`safe_to_resend?`); after a send the request may have been
+    # applied, so `safe_to_resend?` and `retriable?` are false and `maybe_delivered?` is true.
+    # Retry.run(idempotent: true) retries those too. The failure itself is always `transient?`: another
+    # attempt (a new connection, another broker) may well succeed.
     class ConnectionError < Error
       attr_reader :host, :port
 
@@ -43,7 +41,10 @@ module Async
       end
 
       def request_sent? = @request_sent
-      def retriable? = !@request_sent
+      # Nothing of the request reached the broker, so sending it again cannot apply it twice.
+      def safe_to_resend? = !@request_sent
+      def retriable? = safe_to_resend?
+      def transient? = true
       def maybe_delivered? = @request_sent
 
       # A copy of this error carrying its own `request_sent?` verdict. Used when one failure is fanned out to
@@ -65,8 +66,15 @@ module Async
     # Raised for a request on a connection that is closed (or was closed while the request waited).
     class ConnectionClosedError < ConnectionError; end
 
+    # Marker for every timeout this library raises, so one `rescue Async::Kafka::TimeoutError` catches them all:
+    # WaitTimeoutError, DeliveryTimeoutError and RequestTimeoutError. A module, not a class, because
+    # RequestTimeoutError has to stay a ConnectionError.
+    module TimeoutError; end
+
     # The response deadline passed. The connection is closed and every request in flight on it fails.
-    class RequestTimeoutError < ConnectionError; end
+    class RequestTimeoutError < ConnectionError
+      include TimeoutError
+    end
 
     # A response carried a correlation id that matches no request in flight. Fatal for the connection.
     class UnexpectedCorrelationIdError < ConnectionError; end
@@ -125,13 +133,17 @@ module Async
       def initialize(message = nil, **) = super(message, request_sent: false, **)
     end
 
-    # Version negotiation found no version both sides support (or the broker lacks the API).
-    class UnsupportedVersionError < Error; end
+    # Version negotiation found no version both sides support (or the broker lacks the API), or a message was
+    # asked for a version outside its range. One class for both: it is Protocol::UnsupportedVersionError.
+    UnsupportedVersionError = Protocol::UnsupportedVersionError
 
     # --- Producer errors (client side; broker rejections are Errors::* KafkaErrors) ---
 
-    # Conflicting or invalid producer settings (an ArgumentError, so `rescue ArgumentError` still works).
-    class ConfigError < ArgumentError; end
+    # Conflicting or invalid settings of the producer, consumer, processor or security options. Raised from the
+    # constructor, never later. It is not an ArgumentError (that class cannot be mixed in), so `rescue
+    # Async::Kafka::Error` catches it but `rescue ArgumentError` does not. Per-call bad arguments (a malformed
+    # topic name, header or offset) stay plain ArgumentErrors.
+    class ConfigError < Error; end
 
     # The producer was used outside an Async reactor.
     class ReactorRequiredError < Error; end
@@ -144,10 +156,16 @@ module Async
     class BufferFullError < Error; end
 
     # A blocking wait (DeliveryHandle#wait, Producer#flush) ran out of time. The records are not cancelled.
-    class WaitTimeoutError < Error; end
+    class WaitTimeoutError < Error
+      include TimeoutError
+    end
+
+    # Something was used (or waited for) after the producer or the consumer was closed. Parent of
+    # ProducerClosedError and ConsumerClosedError.
+    class ClosedError < Error; end
 
     # The producer was closed (or its reactor stopped) before the record was delivered.
-    class ProducerClosedError < Error; end
+    class ProducerClosedError < ClosedError; end
 
     # The producer hit an error it cannot recover from (or an internal failure); every pending record fails
     # with it and the producer refuses new records. `cause` holds the original error.
@@ -156,6 +174,8 @@ module Async
     # delivery_timeout passed before the record was acknowledged. `last_error` is the last retriable error
     # seen for the batch (nil if it never got that far).
     class DeliveryTimeoutError < Error
+      include TimeoutError
+
       attr_reader :last_error
 
       def initialize(message = nil, last_error: nil)
@@ -167,7 +187,7 @@ module Async
     # --- Consumer errors ---
 
     # The consumer was closed (or its reactor stopped); raised by poll and friends.
-    class ConsumerClosedError < Error; end
+    class ConsumerClosedError < ClosedError; end
 
     # The consumer hit an internal failure it cannot recover from; `cause` holds the original error.
     class ConsumerFatalError < Error; end
@@ -175,6 +195,18 @@ module Async
     # An operation that is not allowed in the consumer's current mode: `assign` on a subscribed consumer, `subscribe`
     # on one with manual assignment, ...
     class StateError < Error; end
+
+    # A partition was named that is not assigned to this consumer (`seek`, `pause`, `position`, ... on a partition
+    # that was never assigned, or that a rebalance took away).
+    class NotAssignedError < StateError
+      attr_reader :topic, :partition
+
+      def initialize(topic, partition)
+        @topic = topic
+        @partition = partition
+        super("partition #{topic}-#{partition} is not assigned to this consumer")
+      end
+    end
 
     # An offset commit was refused because the member is no longer part of the group generation it joined (the
     # group rebalanced, the session expired, or the static instance id was taken over), or it is not a member
@@ -220,6 +252,22 @@ module Async
     # A fetched batch is corrupt, uses an unregistered compression codec, or is otherwise undecodable.
     # `cause` holds the codec error.
     class RecordDecodeError < FetchError; end
+
+    # A `key_deserializer:` / `value_deserializer:` raised for a record (`cause` is its error). `record` is the
+    # undeserialized record (`raw_value` / `raw_key` hold the bytes), `field` is :key or :value. `Consumer#poll`
+    # raises it without consuming the record (see Consumer); a Processor passes it to `on_error`.
+    class DeserializationError < Error
+      attr_reader :record, :field, :topic, :partition, :offset
+
+      def initialize(message, record:, field:)
+        @record = record
+        @field = field
+        @topic = record.topic
+        @partition = record.partition
+        @offset = record.offset
+        super("#{topic}-#{partition} at offset #{offset}: #{message}")
+      end
+    end
 
     # A single record batch is larger than the largest fetch size the consumer is willing to use.
     class RecordTooLargeError < FetchError; end
@@ -273,7 +321,7 @@ module Async
         @topic = topic
         @partition = partition
         @offset = offset
-        entry = Errors.for_code(1)
+        entry = Errors.for_code(Errors::Code::OFFSET_OUT_OF_RANGE)
         super(entry.code, entry.name, "offset #{offset} is out of range for #{topic}-#{partition}#{detail && " (#{detail})"}",
           nil, retriable: false)
       end
