@@ -78,7 +78,7 @@ handle has settled, then raises the error of the first failed one. If time runs 
 | `acks:` | `:all` (default), `1` or `0`: how many replicas must acknowledge a write |
 | `idempotent:` | `true` by default; see [Idempotence](#idempotence) |
 | `linger:` | seconds a batch may wait for more records (default 0.01) |
-| `compression:` | `:none` (default), `:gzip`, or a codec you registered |
+| `compression:` | `:none` (default), `:gzip`, `:snappy`, `:lz4`, `:zstd` (each needs its gem, see [Compression](#compression)), or a codec you registered |
 
 ```ruby
 Async::Kafka::Producer.open(bootstrap_servers: "localhost:9092", acks: :all, linger: 0.05,
@@ -93,6 +93,22 @@ end
 
 One sender fiber per broker puts the batches of all its partitions into one Produce request. A batch may wait up to
 `linger` seconds for more records, and `max_batch_bytes` caps its size.
+
+### Compression
+
+`:gzip` is built in. `:snappy`, `:lz4` and `:zstd` are registered too, but each needs a gem that async-kafka does not
+depend on. Add the one you use to your Gemfile:
+
+| `compression:` | Gem | Notes |
+|---|---|---|
+| `:snappy` | `snappy` | written with the Xerial framing the Java client uses |
+| `:lz4` | `extlz4` | standard LZ4 frame; needs the system `liblz4` library |
+| `:zstd` | `zstd-ruby` | |
+
+The gem is loaded the first time the codec is used. If it is missing, `Producer.open` raises `ConfigError` that names
+the gem. To use another implementation, register it for the same id with `Async::Kafka::Compression.register` (see
+[Internals](INTERNALS.md#record-batches)). These codecs were checked with unit tests and the Kafka source, not against a
+real broker yet; see `docs/dev/BACKLOG.md` B-07 and B-44.
 
 Without idempotence at most one request per partition is in flight. With idempotence up to `max_in_flight` (5)
 are. A retried batch is resent byte for byte, with the same producer id, epoch and sequence, before any later batch.

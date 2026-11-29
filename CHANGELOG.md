@@ -7,6 +7,14 @@ to earlier unpublished drafts, not to a released version.
 
 ## Unreleased
 
+### Added
+
+- **Snappy, LZ4 and ZSTD codecs.** `Compression.default` now registers snappy (id 2), lz4 (id 3) and zstd (id 4). They
+  are optional and lazy: add the `snappy`, `extlz4` or `zstd-ruby` gem to use one; without its gem the codec raises
+  `Protocol::UnsupportedCompressionError` naming the gem (a `Producer` with that `compression:` raises `ConfigError` at
+  start-up). No new runtime dependency. Snappy uses the Xerial `SnappyOutputStream` framing the Java client writes.
+  `Compression::Registry.standard` is a new registry with these codecs. See BACKLOG B-07 and B-44 for what was verified.
+
 ## 0.2.0 (not yet released)
 
 The first release. In short:
