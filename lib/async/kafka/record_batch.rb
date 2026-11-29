@@ -315,7 +315,7 @@ module Async
           if count > dec.remaining / MIN_RECORD_SIZE
             raise Protocol::DecodeError, "record count #{count} exceeds payload size"
           end
-          records = Array.new(count) do
+          records = Array.new(count) do |index|
             len = dec.varint
             raise Protocol::DecodeError, "invalid record length #{len}" if len < 0
             start = dec.pos
@@ -333,7 +333,11 @@ module Async
               klen = dec.varint
               raise Protocol::DecodeError, "invalid header key length #{klen}" if klen < 0
               hk = dec.take(klen).force_encoding(Encoding::UTF_8)
-              [hk, read_nullable(dec)]
+              hv = read_nullable(dec)
+              # The last value of the last record ends the buffer, and CRuby shares such a slice with its parent:
+              # keeping it would keep the whole fetch response alive. (Slices from the middle are copied.)
+              hv = String.new(hv, capacity: hv.bytesize) if hv && index == count - 1 && dec.eof?
+              [hk, hv]
             end
             unless dec.pos - start == len
               raise Protocol::DecodeError, "record length mismatch (declared #{len}, parsed #{dec.pos - start})"

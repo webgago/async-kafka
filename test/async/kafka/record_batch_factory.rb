@@ -55,4 +55,17 @@ describe "RecordBatch record_factory and FetchParser" do
     expect(parsed.next_offset).to be == 106
     expect(parsed.bytes).to be == parsed.records.sum {|r| 128 + (r.key&.bytesize || 0) + (r.value&.bytesize || 0) + r.headers.sum {|k, v| k.bytesize + (v&.bytesize || 0)}}
   end
+
+  it "does not let the last header value of a batch keep the whole response alive (CRuby shares tail slices)" do
+    skip "CRuby only" unless RUBY_ENGINE == "ruby"
+    require "objspace"
+    recs = Array.new(300) {|i| K::Record.new(timestamp: TS0 + i, key: "k#{i}", value: "v" * 100, headers: [["h", "tail-value-#{i}" * 4]])}
+    data = K::RecordBatch.build(recs)
+    parsed = K::Consumer::FetchParser.parse(topic: "t", partition: 0, fetch_offset: 0, data: data)
+    last = parsed.records.last.headers.last.last
+    expect(last).to be == "tail-value-299" * 4
+    expect(ObjectSpace.dump(last)).not.to be(:include?, '"shared":true')
+    # and decoding stays equal to what was encoded
+    expect(parsed.records.map {|r| r.headers.first.last}).to be == recs.map {|r| r.headers.first.last}
+  end
 end
