@@ -7,6 +7,7 @@ require "async/queue"
 require "console"
 
 require_relative "errors"
+require_relative "topic_partition"
 require_relative "owner_watch"
 require_relative "cluster"
 require_relative "partitioner"
@@ -56,7 +57,7 @@ module Async
       MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
       INT32_MAX = 0x7fff_ffff
       INT64_MAX = 2**63 - 1
-      TOPIC_NAME = /\A[a-zA-Z0-9._-]{1,249}\z/
+      TOPIC_NAME = TopicPartition::TOPIC_NAME
       ACKS = {all: -1, "all" => -1, -1 => -1, 1 => 1, 0 => 0}.freeze
       MAX_IDEMPOTENT_IN_FLIGHT = 5
       # Default of `acks:`, so an explicit `acks: :all` and an omitted one can be told apart.
