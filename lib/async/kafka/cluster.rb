@@ -46,7 +46,7 @@ module Async
         @metadata = nil
         @full = false
         @full_fetched_at = nil
-        @topic_fetched_at = {}
+        @refreshed_at = nil
         @flight = nil
         @parent = parent
         @pool = ConnectionPool.new do |host, port, node_id|
@@ -90,6 +90,8 @@ module Async
 
       # Cached metadata; fetched on first use and again once the last full (all topics) refresh is older than
       # `metadata_max_age`. A partial refresh updates its topics but does not reset that age for the others.
+      # Callers that need only the broker list (`broker`, `brokers`, `connection`) do not go through here: they
+      # read the cache and never block on a full refresh just because it is old.
       def metadata
         refresh_metadata!(force: true) if @metadata.nil? || @clock.call - @full_fetched_at >= @metadata_max_age
         @metadata
@@ -97,12 +99,13 @@ module Async
 
       # The last snapshot without any network I/O (nil before the first refresh), and its age in seconds.
       def cached_metadata = @metadata
-      def metadata_age = @metadata ? age(@metadata) : nil
+      # Seconds since the last refresh of any kind (full or partial); see #topic_age for the age of one topic.
+      def metadata_age = @refreshed_at && @clock.call - @refreshed_at
 
       # Seconds since `name` was last fetched (by a full or a partial refresh), nil when it never was. A partial
       # refresh of other topics does not make it younger.
       def topic_age(name)
-        fetched = @topic_fetched_at[name]
+        fetched = @metadata&.topic_fetched_at&.[](name)
         fetched && @clock.call - fetched
       end
 
@@ -118,12 +121,19 @@ module Async
         run_refresh(topics)
       end
 
-      def brokers = metadata.brokers.values
+      # The brokers of the cached metadata (loaded on first use; never refreshed for being old).
+      def brokers = (@metadata || metadata).brokers.values
       def topics = metadata.topics.values
       def topic(name) = metadata.topics[name]
 
+      # The Broker with this node id, from the cached broker list. Only when the node is not in it, the broker list
+      # is refreshed (a Metadata request for no topics, single-flight, and subject to `metadata_min_age`), once; a
+      # node that is still missing raises BROKER_NOT_AVAILABLE. Age alone never triggers a refresh here.
       def broker(node_id)
-        metadata.brokers.fetch(node_id) do
+        found = @metadata&.brokers&.[](node_id)
+        return found if found
+        snapshot = @metadata ? refresh_metadata!(topics: []) : metadata # the very first load is a full one
+        snapshot.brokers.fetch(node_id) do
           raise Errors.exception_for(Errors::Code::BROKER_NOT_AVAILABLE, "node #{node_id} is not in the cluster metadata")
         end
       end
@@ -162,11 +172,18 @@ module Async
         fetched.nil? || (!topics.nil? && (topics - fetched).empty?)
       end
 
-      def age(snapshot) = @clock.call - snapshot.fetched_at
-
+      # Whether the cache is younger than `metadata_min_age` for what a caller asking for `topics` needs: every
+      # named topic fetched within the floor (a refresh of other topics does not count); all topics (nil) fetched
+      # by a full refresh within it; no topics ([], brokers only) a refresh of any kind within it.
       def fresh?(topics)
-        covered = topics.nil? ? @full : topics.all? {|name| @metadata.topics.key?(name)}
-        covered && age(@metadata) < @metadata_min_age
+        now = @clock.call
+        if topics.nil?
+          @full && now - @full_fetched_at < @metadata_min_age
+        elsif topics.empty?
+          now - @refreshed_at < @metadata_min_age
+        else
+          topics.all? {|name| (fetched = @metadata.topic_fetched_at[name]) && now - fetched < @metadata_min_age}
+        end
       end
 
       # The fetch runs in a task of its own, not in the caller's fiber: a refresh holds the shared :normal
@@ -189,11 +206,10 @@ module Async
             @metadata = update
             @full = topics.nil?
             @full_fetched_at = update.fetched_at
-            @topic_fetched_at = update.topics.keys.to_h {|name| [name, update.fetched_at]} if topics.nil?
           else
             @metadata = @metadata.merge_topics(update)
           end
-          update.topics.each_key {|name| @topic_fetched_at[name] = update.fetched_at}
+          @refreshed_at = update.fetched_at
           drop_moved_brokers(previous, @metadata)
           completed = true
           flight.finish(value: @metadata)

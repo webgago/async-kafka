@@ -593,7 +593,7 @@ describe "Async::Kafka::Cluster" do
         cluster.refresh_metadata!(force: true)
         clock.now += 301
         expect(cluster.broker(1).node_id).to be == 1
-        expect(cluster.connection(1)).to be(:connected?)
+        expect(cluster.connection(1)).to be_a(AKCL::Connection)
         expect(broker.requests_for(3).size).to be == 1 # no second Metadata request, in particular no all-topics one
         cluster.close
       end
