@@ -17,11 +17,14 @@ module Async
 
         # `on_change` is called with (delta_bytes, delta_records) whenever the contents change, so a registry can
         # keep totals over all partitions.
-        def initialize(on_change: nil)
+        # `on_empty_change` is called with true when the buffer goes from empty to holding something (a gap counts)
+        # and with false when it goes back to empty.
+        def initialize(on_change: nil, on_empty_change: nil)
           @chunks = []
           @bytes = 0
           @record_count = 0
           @on_change = on_change
+          @on_empty_change = on_empty_change
         end
 
         def empty? = @chunks.empty?
@@ -35,7 +38,9 @@ module Async
             return self
           end
           chunk.index = 0
+          was_empty = @chunks.empty?
           @chunks << chunk
+          @on_empty_change&.call(true) if was_empty
           adjust(chunk.bytes, chunk.records.size)
           self
         end
@@ -70,12 +75,15 @@ module Async
               @chunks.shift
             end
           end
+          @on_empty_change&.call(false) if @chunks.empty? && position
           [out, position]
         end
 
         def clear
           adjust(-@bytes, -@record_count)
+          was_empty = @chunks.empty?
           @chunks.clear
+          @on_empty_change&.call(false) unless was_empty
           self
         end
 

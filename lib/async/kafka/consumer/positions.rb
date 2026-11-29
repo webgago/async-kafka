@@ -22,11 +22,13 @@ module Async
           :backoff_until, :error_count, :error, :halted, :deferred, :await_epoch, :fetch_size, :unavailable_since,
           :reset_inflight, :revoked, :high_watermark, :held, :committable
 
-        def initialize(topic, partition, fetch_size:, on_change: nil)
+        # `on_buffered` is called with (self, true/false) when the buffer starts or stops holding data.
+        def initialize(topic, partition, fetch_size:, on_change: nil, on_buffered: nil)
           @topic = topic
           @partition = partition
           @tp = TopicPartition.new(topic, partition)
-          @buffer = PartitionBuffer.new(on_change: on_change)
+          @buffer = PartitionBuffer.new(on_change: on_change,
+            on_empty_change: on_buffered && ->(buffered) {on_buffered.call(self, buffered)})
           @base_fetch_size = fetch_size
           @fetch_size = fetch_size
           @token = 0
@@ -106,6 +108,7 @@ module Async
           @fetch_size = fetch_size
           @default_reset = default_reset
           @states = {}
+          @buffered = {} # the states whose buffer holds data (an ordered set), kept by the buffers' callbacks
           @order = []
           @cursor = 0
           @buffered_bytes = 0
@@ -118,6 +121,11 @@ module Async
         def assigned?(tp) = @states.key?(tp)
         def assignment = @order.map(&:tp)
 
+        # The partitions that have data waiting for `take`, without scanning the assignment.
+        def buffered_states = @buffered.keys
+        # Is there data waiting in a partition other than `tp`? O(1): the Processor asks it for every partition.
+        def buffered_besides?(tp) = @buffered.size > 1 || (@buffered.size == 1 && @buffered.first[0].tp != tp)
+
         # Replaces the assignment. Partitions that stay keep their state; `offsets` ({tp => offset}) seeks the
         # listed ones. New partitions start without a position (so auto_offset_reset applies) unless listed.
         # Returns [added states, removed states].
@@ -128,7 +136,8 @@ module Async
           added = []
           wanted.each do |tp|
             next if @states.key?(tp)
-            state = @states[tp] = PartitionState.new(tp.topic, tp.partition, fetch_size: @fetch_size, on_change: method(:adjust))
+            state = @states[tp] = PartitionState.new(tp.topic, tp.partition, fetch_size: @fetch_size, on_change: method(:adjust),
+              on_buffered: method(:track_buffered))
             added << state
             start_unpositioned(state)
           end
@@ -206,9 +215,14 @@ module Async
           state = @states.delete(tp)
           state.revoked = true
           state.buffer.clear
+          @buffered.delete(state)
           state.invalidate!
           @cursor = 0
           state
+        end
+
+        def track_buffered(state, buffered)
+          buffered ? @buffered[state] = true : @buffered.delete(state)
         end
 
         def adjust(bytes, records)
