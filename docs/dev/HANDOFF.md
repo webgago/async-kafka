@@ -3,7 +3,7 @@
 Snapshot: 2026-11-29, `main` at `7f8df84` (merge of PR #17) plus the pull request that brought this version of the
 file. Pull requests #1 to #10 and #12 to #17 are merged (#11 was never used) and none are open. This document is for
 whoever picks the project up next (a person or another agent): what exists, how it was built and reviewed, what is
-still open, and what to be careful about. Read `docs/PLAN.md` for the design decisions and per-milestone notes,
+still open, and what to be careful about. Read `docs/dev/PLAN.md` for the design decisions and per-milestone notes,
 `README.md` for the user-facing documentation, and `CHANGELOG.md` for the behaviour changes; this file does not repeat
 them.
 
@@ -14,7 +14,7 @@ written from scratch (nothing from `ruby-kafka`). Ruby >= 3.3, the only runtime 
 The optional `async/kafka/runner` file integrates with the author's `async-runner` gem (not on RubyGems at 0.2.0:
 `gems.rb` takes it from `github: "webgago/async-runner"` or from `ASYNC_RUNNER_PATH`).
 
-Built (milestones 1 to 8 of `docs/PLAN.md`): protocol codecs generated from the Kafka 4.0.0 message JSON; RecordBatch
+Built (milestones 1 to 8 of `docs/dev/PLAN.md`): protocol codecs generated from the Kafka 4.0.0 message JSON; RecordBatch
 v2 with CRC-32C and pluggable compression (gzip built in); connections with pipelining, ApiVersions negotiation, a
 pool, cluster metadata and retries; producer (batching, Java-compatible partitioning, idempotence, acks 0/1/all,
 delivery timeout); consumer (manual assignment, fetch loop, read_committed) and classic consumer groups (eager
@@ -22,7 +22,7 @@ protocol, static membership, commit modes); a processing layer (`Async::Kafka.co
 backpressure) with the runner integration; TLS and SASL (PLAIN, SCRAM, OAUTHBEARER, re-authentication).
 
 Not built: compression codecs for snappy, lz4 and zstd (the plug-in registry exists), KIP-848 (new group protocol),
-cooperative-sticky rebalancing, transactions (producer side), admin API. See `docs/PLAN.md` sections 6 and 7.
+cooperative-sticky rebalancing, transactions (producer side), admin API. See `docs/dev/PLAN.md` sections 6 and 7.
 
 Size: about 100 files under `lib/` and about 75 under `test/`; 1,222 unit tests at `7f8df84` (the last change to
 `lib/` or `test/` was #15; #16 and #17 changed docs, packaging and examples only). The version in
