@@ -231,54 +231,45 @@ describe "Async::Kafka::Producer::Accumulator request size with expanding compre
   end
 end
 
-describe "Async::Kafka::Producer::Accumulator batch_sealed notifications" do
+describe "Async::Kafka::Producer::Accumulator on_batch_sealed (internal sticky-partitioner callback)" do
   def notifying_accumulator(**options)
     notices = []
     accumulator, now = acc_build(on_batch_sealed: ->(topic, partition) {notices << [topic, partition]}, **options)
     [accumulator, now, notices]
   end
 
-  it "calls the hook only from deliver_sealed, never from append, seal_all or drain" do
+  it "calls the callback inline when a batch is sealed by size or seal_all" do
     accumulator, now, notices = notifying_accumulator(max_batch_bytes: 400)
     4.times {acc_add(accumulator, "t", 0, "x" * 100)} # the fourth record seals the first batch
+    expect(notices).to be == [["t", 0]]
     acc_add(accumulator, "t", 1, "y")
     accumulator.seal_all
-    now[0] = 1.0
-    acc_drain(accumulator, 1, now[0])
-    expect(notices).to be == []
-    accumulator.deliver_sealed
     expect(notices.sort).to be == [["t", 0], ["t", 0], ["t", 1]]
-    accumulator.deliver_sealed
-    expect(notices.size).to be == 3 # each notification is delivered once
   end
 
-  it "announces a batch sealed by its linger inside drain only afterwards" do
+  it "calls the callback inline for a batch sealed by its linger inside drain" do
     accumulator, now, notices = notifying_accumulator
     acc_add(accumulator, "t", 0, "x")
     now[0] = 1.0 # linger (0.5) is over
     expect(acc_drain(accumulator, 1, now[0]).size).to be == 1
-    expect(notices).to be == []
-    accumulator.deliver_sealed
     expect(notices).to be == [["t", 0]]
   end
 
-  class HookCancelled < Exception; end # not a StandardError: like Async::Stop, it passes the hook's rescue
-
-  it "keeps the notifications that were not sent when delivery was interrupted" do
-    calls = []
-    armed = false
-    accumulator, = acc_build(on_batch_sealed: ->(topic, partition) {
-      calls << [topic, partition]
-      raise HookCancelled if armed && calls.size == 1
-    }, max_batch_bytes: 300)
+  it "logs and ignores a raising callback: the batch stays sealed and queued" do
+    logged = []
+    logger = Object.new
+    logger.define_singleton_method(:warn) {|*args| logged << args}
+    accumulator, = acc_build(on_batch_sealed: ->(*) {raise "callback failure"}, logger: logger)
     acc_add(accumulator, "t", 0, "x")
-    acc_add(accumulator, "t", 1, "x")
-    accumulator.seal_all
-    armed = true
-    calls.clear
-    expect {accumulator.deliver_sealed}.to raise_exception(HookCancelled)
-    accumulator.deliver_sealed
-    expect(calls.sort).to be == [["t", 0], ["t", 1]]
+    expect {accumulator.seal_all}.not.to raise_exception
+    expect(accumulator.pending?).to be == true
+    expect(logged.any? {|args| args.last.is_a?(RuntimeError)}).to be == true
+  end
+
+  it "works without a callback" do
+    accumulator, = acc_build
+    acc_add(accumulator, "t", 0, "x")
+    expect {accumulator.seal_all}.not.to raise_exception
   end
 end
 
