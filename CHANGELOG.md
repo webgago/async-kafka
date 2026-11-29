@@ -24,6 +24,15 @@ All notable changes to this project are recorded here. The format follows
   outstanding records and backpressure, plus an optional `async/kafka/runner` integration with `async-runner`.
 - **Security.** TLS (including mutual TLS), SASL PLAIN, SCRAM-SHA-256/512 and OAUTHBEARER, re-authentication
   (KIP-368), and configuration objects that mask secrets.
+- **Admin.** `Async::Kafka::Admin` (`Admin.open(bootstrap_servers:) {|admin| ...}` or `Admin.new(cluster:)`, which
+  does not close a cluster it was given) with `create_topic(name, partitions:, replication_factor:, config:,
+  if_not_exists:)`, `topics` (an Array of `Admin::TopicInfo(name, partitions, internal)`) and `delete_topic(name)`.
+  Requests go to the controller and are retried once after NOT_CONTROLLER; broker error codes surface as `Errors::`
+  classes, and `if_not_exists: true` swallows only TOPIC_ALREADY_EXISTS. Topics are still never auto-created.
+  `describe_group` and `delete_group` are not included yet (their protocol messages are not generated).
+- **`Async::Kafka.consume` outside a reactor** now runs its own (`Sync`), so the smallest script needs no `Sync do`;
+  Ctrl-C there stops the consumer gracefully (running handlers finish, offsets are committed, the group is left) and
+  `consume` returns nil instead of raising `Interrupt`. Inside a reactor nothing changes.
 
 - **Metadata.** `Cluster#metadata_tracker`: one `Cluster::MetadataTracker` per cluster that owns the age of each
   topic, `stale!` marks that return an epoch to wait for, and a single coalescing background refresher with backoff.
@@ -65,6 +74,12 @@ All notable changes to this project are recorded here. The format follows
   longer called, and nothing warns about it. The built-in partitioner keeps its sticky behaviour (keyless records
   stay on one partition until its batch is sealed, then move), now wired internally. An explicit `partition:` still
   bypasses the partitioner.
+
+### Changed
+
+- The `UnknownTopicOrPartition` that `Producer#produce` and `Consumer#poll` raise after `metadata_wait` for a topic
+  that does not exist now says that topics are not auto-created and to create it first (with
+  `Async::Kafka::Admin#create_topic`). The error class is unchanged.
 
 ### Changed (public types, breaking)
 
