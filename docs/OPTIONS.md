@@ -14,7 +14,7 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
   (`"host:port"` entries, comma separated). `Cluster.new` does not read the environment.
 - `Processor` takes its own options below and passes everything else to the `Consumer` it builds
   (`enable_auto_commit` is owned by the processor and cannot be turned on).
-- There is no `Admin` class yet, so it has no section here.
+- `Admin` has few options of its own; they are listed in [admin.md](admin.md), so it has no table here.
 - Options marked "test hook" (`clock:`, `random:`, `owner_check_interval:`, `logger:`, `parent:`) are
   `@api private`: they exist for the test suite, are not listed in the tables and may change without notice.
   They are listed under each table.
