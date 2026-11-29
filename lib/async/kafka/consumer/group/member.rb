@@ -13,6 +13,7 @@ require_relative "settings"
 require_relative "coordinator"
 require_relative "committer"
 require_relative "heartbeat"
+require_relative "topic_watch"
 
 module Async
   module Kafka
@@ -30,7 +31,7 @@ module Async
         # becomes :closed when close is over, so that commits from on_revoked still see the state they need.
         # The other instance variables are data, not states: @mode (what the application asked for), @idle (poll
         # was not called; the state is :unjoined meanwhile), @lost (the identity is no longer valid), @in_callback,
-        # @rejoin_reason (the pending request to rejoin) and @snapshot (partition counts at join time).
+        # @rejoin_reason (the pending request to rejoin) and the partition counts at join time (see TopicWatch).
         #
         # A rebalance, whatever starts it (the heartbeat says REBALANCE_IN_PROGRESS, the member id or generation
         # is gone, a subscribed topic gained partitions, the subscription changed):
@@ -118,7 +119,7 @@ module Async
             @wakeup = Wakeup.new
             @next_commit_at = nil
             @next_check_at = nil
-            @snapshot = nil
+            @topic_watch = TopicWatch.new(cluster: cluster, fetcher: fetcher, group: group)
             @heartbeat = nil
             @closing = false
             @in_callback = false
@@ -244,7 +245,7 @@ module Async
               @callbacks = {}
               @rejoin_reason = nil
               @idle = false
-              @snapshot = nil
+              @topic_watch.clear
               @next_commit_at = nil
               @next_check_at = nil
             end
@@ -353,20 +354,9 @@ module Async
           def check_topics(now)
             return if now < @next_check_at
             @next_check_at = now + @group.metadata_check_interval
-            return unless @snapshot
-            topics = @snapshot_topics
-            begin
-              # One attempt, through the cluster's tracker: it shares the request with whoever else needs these topics.
-              tracker = @cluster.metadata_tracker
-              return unless tracker.wait(tracker.stale!(topics), until_failure: true)
-            # Not `rescue Error` + transient?: any broker or transport failure, retriable or not, only skips this check.
-            rescue ConnectionError, NoBrokerAvailableError, KafkaError, ClosedError => e
-              Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
-              return
-            end
-            report_topic_errors(topics)
-            return if partition_counts(topics) == @snapshot
-            Console.info(self, "group #{@group.group_id.inspect}: partition counts of #{topics.join(", ")} changed; rejoining")
+            return unless @topic_watch.known? && @topic_watch.changed?
+            Console.info(self, "group #{@group.group_id.inspect}: partition counts of #{@topic_watch.topics.join(", ")} " \
+              "changed; rejoining")
             request_rejoin(:metadata)
           end
 
@@ -395,7 +385,7 @@ module Async
             stop_heartbeat
             leave_group("consumer poll timeout has expired")
             reset_identity
-            @snapshot = nil
+            @topic_watch.clear
             @rejoin_reason = nil
             transition!(:unjoined)
             @idle = true
@@ -480,7 +470,7 @@ module Async
             advance!(:joining)
             stop_heartbeat
             @rejoin_reason = nil
-            @snapshot = nil
+            @topic_watch.clear
             @coordinator.ensure!
             check_closing!
             if @group.static? && @coordinator.version_for(JOIN) < STATIC_MEMBERSHIP_JOIN_VERSION
@@ -505,21 +495,28 @@ module Async
             when Codes::MEMBER_ID_REQUIRED
               @member_id = response.member_id
               raise Rejoin
-            when Codes::UNKNOWN_MEMBER_ID
-              @member_id = ""
-              raise Rejoin
-            when Codes::REBALANCE_IN_PROGRESS
-              raise Rejoin
-            when *Codes::COORDINATOR_TROUBLE
-              @coordinator.error_seen(code)
-              raise Rejoin.new(backoff: true)
-            when Codes::FENCED_INSTANCE_ID
-              raise Errors.exception_for(code, fence_context)
             when Codes::INCONSISTENT_GROUP_PROTOCOL
               raise Errors.exception_for(code, "JoinGroup of group #{@group.group_id.inspect}: no partition assignor " \
                 "(#{@group.assignors.map(&:name).join(", ")}) is supported by all members; align partition_assignors")
             else
+              rejoin_on(code)
               Errors.raise_for(code, "JoinGroup of group #{@group.group_id.inspect}")
+            end
+          end
+
+          # The answers JoinGroup and SyncGroup treat alike: the member id is unknown or the group is rebalancing
+          # (join again), the coordinator is in trouble (join again after a pause), the instance id was fenced (fatal).
+          # Returns for any other code.
+          def rejoin_on(code)
+            case code
+            when Codes::UNKNOWN_MEMBER_ID
+              @member_id = ""
+              raise Rejoin
+            when Codes::REBALANCE_IN_PROGRESS then raise Rejoin
+            when *Codes::COORDINATOR_TROUBLE
+              @coordinator.error_seen(code)
+              raise Rejoin.new(backoff: true)
+            when Codes::FENCED_INSTANCE_ID then raise Errors.exception_for(code, fence_context)
             end
           end
 
@@ -538,15 +535,10 @@ module Async
             code = response.error_code
             case code
             when 0 then response
-            when Codes::REBALANCE_IN_PROGRESS, Codes::ILLEGAL_GENERATION then raise Rejoin
-            when Codes::UNKNOWN_MEMBER_ID
-              @member_id = ""
-              raise Rejoin
-            when *Codes::COORDINATOR_TROUBLE
-              @coordinator.error_seen(code)
-              raise Rejoin.new(backoff: true)
-            when Codes::FENCED_INSTANCE_ID then raise Errors.exception_for(code, fence_context)
-            else Errors.raise_for(code, "SyncGroup of group #{@group.group_id.inspect}")
+            when Codes::ILLEGAL_GENERATION then raise Rejoin
+            else
+              rejoin_on(code)
+              Errors.raise_for(code, "SyncGroup of group #{@group.group_id.inspect}")
             end
           end
 
@@ -559,11 +551,10 @@ module Async
             members = join.members.map {|m| member_from(m)}
             topics = members.flat_map(&:topics).uniq
             @cluster.refresh_metadata!(topics: topics, force: true)
-            report_topic_errors(topics)
-            counts = partition_counts(topics)
+            @topic_watch.report_errors(topics)
+            counts = @topic_watch.counts(topics)
             result = assignor.assign(members, counts)
-            @snapshot_topics = topics
-            @snapshot = counts
+            @topic_watch.remember(topics, counts)
             members.map do |m|
               tps = result.fetch(m.member_id) {[]}.map {|tp| TopicPartition.wrap(tp)}
               SYNC::SyncGroupRequestAssignment.new(member_id: m.member_id,
@@ -581,32 +572,6 @@ module Async
               "cannot be decoded: #{e.message}"
           end
 
-          # Topic errors that will not go away by waiting: the subscription names a topic the consumer may not read
-          # (TOPIC_AUTHORIZATION_FAILED) or that cannot exist (INVALID_TOPIC_EXCEPTION). Like the Java client's poll,
-          # each detection raises the error from the next `poll`; the consumer keeps working on its other topics.
-          # UNKNOWN_TOPIC_OR_PARTITION stays "missing": the topic may be created later.
-          TOPIC_ERRORS = [Codes::TOPIC_AUTHORIZATION_FAILED, Codes::INVALID_TOPIC_EXCEPTION].freeze
-          private_constant :TOPIC_ERRORS
-
-          def report_topic_errors(topics)
-            snapshot = @cluster.cached_metadata or return
-            topics.each do |topic|
-              info = snapshot.topics[topic]
-              next unless info && TOPIC_ERRORS.include?(info.error_code)
-              @fetcher.report_error(Errors.exception_for(info.error_code,
-                "group #{@group.group_id.inspect}: subscribed topic #{topic.inspect}"))
-            end
-          end
-
-          # {topic => partition count} for the topics that exist in the cached metadata.
-          def partition_counts(topics)
-            snapshot = @cluster.cached_metadata
-            topics.each_with_object({}) do |topic, acc|
-              info = snapshot&.topics&.[](topic)
-              acc[topic] = info.partitions.size if info && info.error_code.zero? && !info.partitions.empty?
-            end
-          end
-
           def finish_join(sync)
             assignment = Protocol::ConsumerProtocol.decode_assignment(sync.assignment)
             partitions = assignment.partitions.map {|tp| TopicPartition.wrap(tp)}.uniq
@@ -622,7 +587,7 @@ module Async
             known = committed.compact
             @committer.seed(partitions, known)
             @fetcher.assign(partitions, known, hold: true)
-            record_snapshot
+            @topic_watch.record(@topics) unless @leader && @topic_watch.known? # (the leader counted for its assignment)
             stop_if_failed
             # Lost while the metadata was refreshed: leave the partitions held (the next rebalance gives them up).
             return if membership_lost?
@@ -656,21 +621,6 @@ module Async
               raise IllegalTransition, "group #{@group.group_id.inspect}: the member cannot move from #{@state} to #{to}"
             end
             @state = to
-          end
-
-          # Followers did not compute the counts; they note what they see for their own topics.
-          def record_snapshot
-            return if @leader && @snapshot
-            @snapshot_topics = @topics
-            begin
-              # The cached metadata of these topics is good when none is older than the cluster's metadata_min_age.
-              @cluster.metadata_tracker.ensure_fresh(@topics, max_age: @cluster.metadata_min_age, until_failure: true)
-            # Not `rescue Error` + transient?: any broker or transport failure, retriable or not, is only logged.
-            rescue ConnectionError, NoBrokerAvailableError, KafkaError, ClosedError => e
-              Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
-            end
-            report_topic_errors(@topics)
-            @snapshot = partition_counts(@topics)
           end
 
           # ---- heartbeat ----
