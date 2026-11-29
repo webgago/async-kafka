@@ -108,7 +108,7 @@ module Async
         schema.option :close_timeout, default: 10, check: Validate::POSITIVE, unit: "seconds",
           java: "close(Duration)", section: "Groups", doc: "how long `close` may spend on callbacks, the final commit and LeaveGroup"
         schema.import Options::COMMON, :request_timeout, :retry_backoff, :retry_backoff_max, :metadata_wait,
-          :owner_check_interval, :clock, :random
+          :owner_check_interval, :clock, :random, :logger
         schema.amend :request_timeout, doc: "seconds for non-fetch requests (ListOffsets)"
         schema.amend :metadata_wait, doc: "seconds a partition may stay without a leader (or its topic be unknown) before poll raises UnknownTopicOrPartition / LeaderNotAvailable for it"
         schema.amend :owner_check_interval, doc: "seconds between checks that the task that created the consumer is still alive; when it was stopped without `close` the consumer stops all its fibers and connections by itself (test hook)"
@@ -126,7 +126,7 @@ module Async
         def settings(options)
           options => {isolation_level:, auto_offset_reset:, fetch_min_bytes:, fetch_max_wait:, fetch_max_bytes:,
             max_partition_fetch_bytes:, max_buffered_bytes:, max_buffered_records:, request_timeout:, retry_backoff:,
-            retry_backoff_max:, metadata_wait:, api_timeout:, clock:, random:, connections_max_idle:}
+            retry_backoff_max:, metadata_wait:, api_timeout:, connections_max_idle:}
           if fetch_max_wait >= request_timeout
             raise ConfigError, "fetch_max_wait (#{fetch_max_wait}) must be shorter than request_timeout (#{request_timeout})"
           end
@@ -135,7 +135,7 @@ module Async
             max_partition_fetch_bytes: max_partition_fetch_bytes, max_buffered_bytes: max_buffered_bytes,
             max_buffered_records: max_buffered_records, request_timeout: request_timeout,
             retry_backoff: retry_backoff, retry_backoff_max: retry_backoff_max, metadata_wait: metadata_wait,
-            api_timeout: api_timeout, clock: clock, random: random, connections_max_idle: connections_max_idle)
+            api_timeout: api_timeout, runtime: Runtime.from(options), connections_max_idle: connections_max_idle)
         end
 
         # nil without a group_id (then no group option is validated, but group_instance_id is refused).

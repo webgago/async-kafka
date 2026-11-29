@@ -601,8 +601,8 @@ describe "Async::Kafka::Consumer groups: offsets" do
       def cluster.brokers = raise(CK::NoBrokerAvailableError.new([["h:1", CK::ConnectionError.new("down")]]))
       def cluster.refresh_metadata!(**) = sleep(2.0)
       def cluster.close_owner_connections(*) = nil
-      settings = Struct.new(:retry_backoff, :retry_backoff_max, :clock, :random)
-        .new(0.01, 0.01, CK::Retry::MONOTONIC_CLOCK, Random.new(1))
+      settings = Struct.new(:retry_backoff, :retry_backoff_max, :clock, :random, :logger)
+        .new(0.01, 0.01, CK::Runtime::CLOCK, Random.new(1), Console)
       coordinator = CK::Consumer::Group::Coordinator.new(cluster: cluster, group_id: "g", settings: settings)
       started = now
       Sync {expect(ct_outcome {coordinator.ensure!(deadline: 0.2)}).to be_a(StandardError)}

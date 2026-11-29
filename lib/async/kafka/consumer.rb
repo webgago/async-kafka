@@ -68,7 +68,6 @@ module Async
     class Consumer
       include ClientLifecycle
 
-      MONOTONIC_CLOCK = Options::MONOTONIC_CLOCK
       MAX_OFFSET = 2**63 - 1 # offsets travel as signed int64
 
       OffsetAndTimestamp = Offsets::OffsetAndTimestamp
@@ -81,7 +80,8 @@ module Async
       # defaults and Java equivalents) plus the Cluster's own (request_timeout_overhead:, connect_timeout:,
       # metadata_min_age:, socket_factory:, ..., see Cluster::OPTIONS), which go to the Cluster; they are ignored when a
       # `cluster:` is given (it keeps its own settings). An unknown option raises ConfigError (with a "did you mean" hint). `clock:`,
-      # `random:` and `owner_check_interval:` are @api private test hooks.
+      # `random:`, `logger:` and `owner_check_interval:` are @api private test hooks (with a `cluster:` they apply to the
+      # consumer itself, see Runtime).
       #
       # isolation_level::           :read_uncommitted (default) or :read_committed (aborted transactions are
       #                             skipped and only records below the last stable offset are returned)
@@ -134,10 +134,11 @@ module Async
       #                             connections by itself (a group member without LeaveGroup)
       def initialize(bootstrap_servers: nil, cluster: nil, **options)
         resolved = setup_cluster!("Consumer", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
-          options: options, unchecked: options[:group_id].nil? ? GROUP_ONLY : [])
+          options: options, forward: %i[client_id clock random logger], unchecked: options[:group_id].nil? ? GROUP_ONLY : [])
         @key_deserializer = resolved[:key_deserializer]
         @value_deserializer = resolved[:value_deserializer]
         @settings = Config.settings(resolved)
+        @runtime = @settings.runtime
         @group = Config.group_settings(resolved, metadata_check_interval: @cluster.metadata_max_age)
         @closed = false
         @closing = false # close is running its revoke callback and final commit: only `commit` still works
@@ -254,7 +255,7 @@ module Async
         task = @parent.async(transient: true, annotation: "kafka async commit") do
           handle.finish(offsets: @committer.commit(offsets))
         rescue StandardError => e
-          Console.debug(self, "asynchronous commit failed: #{e.class}: #{e.message}")
+          @runtime.logger.debug(self, "asynchronous commit failed: #{e.class}: #{e.message}")
           handle.finish(error: e)
         ensure
           @async_commits.delete(Async::Task.current)
@@ -436,7 +437,7 @@ module Async
             # Like Java, give the commits that are still running a chance to finish (they carry what the application
             # asked for, and must not land after the final commit); whatever is left is cancelled.
             # One absolute deadline for both steps: close_timeout is the bound of the whole close, like Java's close(Timer).
-            deadline = MONOTONIC_CLOCK.call + @group.close_timeout if @group
+            deadline = @runtime.now + @group.close_timeout if @group
             settle_async_commits(wait: true, deadline: deadline)
             @member&.close(commit: commit, deadline: deadline)
           ensure
@@ -489,16 +490,16 @@ module Async
         end
       end
 
-      # Waits (until `deadline`, a MONOTONIC_CLOCK reading; default close_timeout from now, when `wait`) for the
+      # Waits (until `deadline`, a reading of the consumer's clock; default close_timeout from now, when `wait`) for the
       # asynchronous commits that are still running, then stops the rest and finishes their handles with
       # ConsumerClosedError, so nothing of a closed consumer keeps retrying or writes offsets later.
       def settle_async_commits(wait:, deadline: nil)
         return if @async_commits.empty?
         pending = @async_commits.dup
         if wait
-          deadline ||= MONOTONIC_CLOCK.call + @group.close_timeout
+          deadline ||= @runtime.now + @group.close_timeout
           pending.each_value do |handle|
-            left = deadline - MONOTONIC_CLOCK.call
+            left = deadline - @runtime.now
             break if left <= 0
             begin
               handle.wait(timeout: left)

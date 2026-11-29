@@ -2,7 +2,6 @@
 
 require "set"
 require "async"
-require "console"
 
 require_relative "../errors"
 require_relative "../retry"
@@ -18,7 +17,10 @@ module Async
       # Tunables of the fetch/buffer layer (the Consumer facade validates and builds it).
       Settings = Data.define(:read_committed, :auto_offset_reset, :fetch_min_bytes, :fetch_max_wait,
         :fetch_max_bytes, :max_partition_fetch_bytes, :max_buffered_bytes, :max_buffered_records, :request_timeout,
-        :retry_backoff, :retry_backoff_max, :metadata_wait, :api_timeout, :clock, :random, :connections_max_idle) do
+        :retry_backoff, :retry_backoff_max, :metadata_wait, :api_timeout, :runtime, :connections_max_idle) do
+        def clock = runtime.clock
+        def random = runtime.random
+        def logger = runtime.logger
         def isolation_level = read_committed ? 1 : 0
         # Largest per-partition fetch size the consumer will grow to for a batch that did not fit.
         def fetch_size_cap = [fetch_max_bytes, max_partition_fetch_bytes].max
@@ -45,6 +47,7 @@ module Async
           @settings = settings
           @backoff = Retry::Backoff.from(settings)
           @clock = settings.clock
+          @logger = settings.logger
           @positions = Positions.new(fetch_size: settings.max_partition_fetch_bytes,
             default_reset: settings.auto_offset_reset)
           @offsets = Offsets.new(cluster, isolation_level: settings.isolation_level,
@@ -282,7 +285,7 @@ module Async
           rescue ConsumerFatalError => e
             @fatal = e
           end
-          Console.warn(self, "consumer failed", error)
+          @logger.warn(self, "consumer failed", error)
           @events.notify
         end
 
@@ -398,7 +401,7 @@ module Async
                 offset: state.fetch_offset, detail: payload))
               @events.notify
             else
-              Console.warn(self, "offset #{state.fetch_offset} of #{state} is out of range (#{payload}); " \
+              @logger.warn(self, "offset #{state.fetch_offset} of #{state} is out of range (#{payload}); " \
                 "resetting to #{strategy}")
               state.reset_to(strategy)
               kick
@@ -425,7 +428,7 @@ module Async
           state.backoff_until = clock + backoff(state)
           if error.is_a?(Error) && error.transient?
             mark_stale(state, sent_at)
-            Console.debug(self, "#{state}: #{error.class}: #{error.message}")
+            @logger.debug(self, "#{state}: #{error.class}: #{error.message}")
           else
             state.error = error
             @events.notify
