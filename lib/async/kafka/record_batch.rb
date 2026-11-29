@@ -164,8 +164,13 @@ module Async
         end
 
         # Decodes exactly one batch from the start of `buffer`; raises if it is truncated.
-        def decode(buffer, registry: Compression.default, max_decompressed_size: Compression::DEFAULT_MAX_DECOMPRESSED_SIZE)
-          batch = parse(buffer, 0, registry, max_decompressed_size)
+        #
+        # `record_factory:` replaces the construction of each Record: it is called with (offset, timestamp, key,
+        # value, headers, partition_leader_epoch, timestamp_type) and what it returns becomes an element of
+        # `records` (the consumer builds its ConsumerRecords this way instead of converting Records afterwards).
+        def decode(buffer, registry: Compression.default, max_decompressed_size: Compression::DEFAULT_MAX_DECOMPRESSED_SIZE,
+                   record_factory: nil)
+          batch = parse(buffer, 0, registry, max_decompressed_size, record_factory)
           raise Protocol::DecodeError, "truncated record batch (#{buffer.bytesize} bytes)" if batch.nil?
           batch
         end
@@ -174,12 +179,13 @@ module Async
         #
         # Returns {batches:, partial:}. A trailing incomplete batch, which brokers may send when a fetch
         # size limit cuts it off, is skipped silently and reported through `partial: true`.
-        def decode_all(buffer, registry: Compression.default, max_decompressed_size: Compression::DEFAULT_MAX_DECOMPRESSED_SIZE)
+        def decode_all(buffer, registry: Compression.default, max_decompressed_size: Compression::DEFAULT_MAX_DECOMPRESSED_SIZE,
+                       record_factory: nil)
           batches = []
           pos = 0
           size = buffer.bytesize
           while pos < size
-            batch = parse(buffer, pos, registry, max_decompressed_size)
+            batch = parse(buffer, pos, registry, max_decompressed_size, record_factory)
             return {batches: batches, partial: true} if batch.nil?
             batches << batch
             pos += batch.bytesize
@@ -265,7 +271,7 @@ module Async
         end
 
         # Returns a RecordBatch, or nil when the buffer ends before the batch does.
-        def parse(buffer, pos, registry, max_size)
+        def parse(buffer, pos, registry, max_size, record_factory = nil)
           avail = buffer.bytesize - pos
           return nil if avail < PREFIX_SIZE
           base_offset, length = buffer.unpack("q>l>", offset: pos)
@@ -293,14 +299,16 @@ module Async
 
           # As in Apache Kafka, every record of a LogAppendTime batch carries the batch MaxTimestamp, whatever its delta.
           log_append_time = (attrs & TIMESTAMP_TYPE_FLAG).zero? ? nil : max_ts
-          records = decode_records(payload, count, base_offset, base_ts, log_append_time)
+          timestamp_type = (attrs & TIMESTAMP_TYPE_FLAG).zero? ? :create_time : :log_append_time
+          records = decode_records(payload, count, base_offset, base_ts, log_append_time, record_factory, leader_epoch, timestamp_type)
           new(base_offset: base_offset, partition_leader_epoch: leader_epoch, crc: stored_crc, attributes: attrs,
               last_offset_delta: last_delta, base_timestamp: base_ts, max_timestamp: max_ts,
               producer_id: producer_id, producer_epoch: producer_epoch, base_sequence: base_seq,
               records: records, compression: registry.name_for(codec_id), bytesize: total)
         end
 
-        def decode_records(payload, count, base_offset, base_ts, log_append_time = nil)
+        def decode_records(payload, count, base_offset, base_ts, log_append_time = nil, record_factory = nil, leader_epoch = -1,
+                           timestamp_type = :create_time)
           dec = Protocol::Decoder.new(payload)
           # A record is at least 7 bytes (length, attributes, two deltas, two null lengths, header count), so a
           # larger count can only be corrupt; this keeps the array below the size of the data.
@@ -330,7 +338,13 @@ module Async
             unless dec.pos - start == len
               raise Protocol::DecodeError, "record length mismatch (declared #{len}, parsed #{dec.pos - start})"
             end
-            Record.new(offset: base_offset + off_delta, timestamp: log_append_time || base_ts + ts_delta, key: key, value: value, headers: headers.freeze)
+            offset = base_offset + off_delta
+            timestamp = log_append_time || base_ts + ts_delta
+            if record_factory
+              record_factory.call(offset, timestamp, key, value, headers.freeze, leader_epoch, timestamp_type)
+            else
+              Record.new(offset: offset, timestamp: timestamp, key: key, value: value, headers: headers.freeze)
+            end
           end
           # Kafka rejects a batch whose declared count is smaller than the records it carries.
           raise Protocol::DecodeError, "records still remaining after the declared #{count}" unless dec.eof?
