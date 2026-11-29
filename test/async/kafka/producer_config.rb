@@ -150,9 +150,9 @@ describe "Async::Kafka::Producer::RecordInput" do
   end
 
   it "validates topic names" do
-    K2::Producer::RecordInput.validate_topic!("ok.topic-1")
+    K2::Validate.topic!("ok.topic-1")
     ["", "..", ".", "a b", nil, "x" * 250].each do |name|
-      expect {K2::Producer::RecordInput.validate_topic!(name)}.to raise_exception(ArgumentError)
+      expect {K2::Validate.topic!(name)}.to raise_exception(ArgumentError)
     end
   end
 end

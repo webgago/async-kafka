@@ -119,7 +119,7 @@ module Async
       end
 
       def validate_name!(name)
-        return if name.is_a?(String) && Producer::TOPIC_NAME.match?(name) && name != "." && name != ".."
+        return if name.is_a?(String) && TopicPartition::TOPIC_NAME.match?(name) && name != "." && name != ".."
         raise ConfigError, "invalid topic name #{name.inspect} (1-249 characters of a-z A-Z 0-9 . _ -)"
       end
 

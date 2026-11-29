@@ -9,6 +9,8 @@ require "console"
 require_relative "errors"
 require_relative "topic_partition"
 require_relative "owner_watch"
+require_relative "client_lifecycle"
+require_relative "validate"
 require_relative "cluster"
 require_relative "partitioner"
 require_relative "retry"
@@ -58,21 +60,16 @@ module Async
     #
     # Strings are sent as their raw bytes. Delivery reports carry millisecond timestamps.
     class Producer
-      MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
-      TOPIC_NAME = TopicPartition::TOPIC_NAME
+      include ClientLifecycle
 
-      def self.open(**options)
-        producer = new(**options)
-        begin
-          yield producer
-        ensure
-          producer.close
-        end
-      end
+      MONOTONIC_CLOCK = Options::MONOTONIC_CLOCK
 
       # Either `bootstrap_servers:` ("host:port,host:port" or an Array) or an existing `cluster:` (which the
-      # producer then does not close). Unknown options (request_timeout_overhead:, connect_timeout:,
-      # metadata_min_age:, socket_factory:, ...) go to the Cluster.
+      # producer then does not close). The options are those of OPTIONS (docs/OPTIONS.md lists them with their
+      # units and defaults) plus the Cluster's own (request_timeout_overhead:, connect_timeout:,
+      # metadata_min_age:, socket_factory:, ..., see Cluster::OPTIONS), which go to the Cluster; they are ignored when
+      # combined with `cluster:`. An unknown option raises ConfigError (with a "did you mean" hint). `clock:`,
+      # `random:`, `logger:` and `owner_check_interval:` are @api private test hooks.
       #
       # linger::             seconds a batch may wait for more records
       # max_batch_bytes::    upper bound of one record batch (the encoded batch never exceeds it, except a
@@ -92,39 +89,19 @@ module Async
       #                      or a non-String result raises ArgumentError naming the serializer.
       # metadata_wait::      seconds `produce` waits for the metadata of a topic it has not seen yet (the refresh
       #                      included; the first attempt always runs, so 0 means a single attempt)
-      def initialize(bootstrap_servers: nil, cluster: nil, client_id: "async-kafka-producer", acks: ACKS_UNSET,
-        idempotent: nil, linger: 0.01, max_batch_bytes: 1_000_000, max_message_bytes: nil,
-        max_buffered_records: 50_000, max_buffered_bytes: 64 * 1024 * 1024, max_request_bytes: 8_000_000,
-        retries: INT32_MAX, delivery_timeout: 120, request_timeout: 30, compression: :none, partitioner: nil,
-        max_in_flight: 5, retry_backoff: 0.1, retry_backoff_max: 1.0, retry_ambiguous: true, max_block: nil,
-        metadata_wait: 60, clock: MONOTONIC_CLOCK, random: Random, logger: Console, owner_check_interval: 1.0,
-        value_serializer: nil, key_serializer: nil, **cluster_options)
-        raise ReactorRequiredError, "Async::Kafka::Producer must be created inside an Async reactor (Sync { ... })" unless
-          Async::Task.current?
-        raise ConfigError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
-        raise ConfigError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
-
-        @config = Config.build(acks: acks, idempotent: idempotent, linger: linger, max_batch_bytes: max_batch_bytes,
-          max_message_bytes: max_message_bytes, max_buffered_records: max_buffered_records,
-          max_buffered_bytes: max_buffered_bytes, max_request_bytes: max_request_bytes, retries: retries,
-          delivery_timeout: delivery_timeout, request_timeout: request_timeout, compression: compression,
-          partitioner: partitioner, max_in_flight: max_in_flight, retry_backoff: retry_backoff,
-          retry_backoff_max: retry_backoff_max, retry_ambiguous: retry_ambiguous, max_block: max_block,
-          metadata_wait: metadata_wait, clock: clock, random: random, owner_check_interval: owner_check_interval,
-          value_serializer: value_serializer, key_serializer: key_serializer, logger: logger)
-        @logger = logger
-        @parent = Async::Task.current
-        @owns_cluster = cluster.nil?
-        @cluster = cluster || Cluster.new(bootstrap_servers: bootstrap_servers, client_id: client_id,
-          max_in_flight: max_in_flight, clock: clock, **cluster_options)
+      def initialize(bootstrap_servers: nil, cluster: nil, **options)
+        resolved = setup_cluster!("Producer", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
+          options: options, forward: %i[client_id max_in_flight clock])
+        @config = Config.from_resolved(resolved)
+        @logger = resolved[:logger]
         @tracker = @cluster.metadata_tracker
-        @lifecycle = Lifecycle.new
+        @lifecycle = Lifecycle.new(close_latch)
         @known_topics = Set.new
         @partition_cache = {}
         partitioner = @config.partitioner
-        @accumulator = Accumulator.new(max_batch_bytes: max_batch_bytes, linger: linger,
-          max_records: max_buffered_records, max_bytes: max_buffered_bytes, delivery_timeout: delivery_timeout,
-          compression: compression, clock: clock, wake: -> {@dispatcher.wake}, leader_lookup: method(:leader_of),
+        @accumulator = Accumulator.new(max_batch_bytes: @config.max_batch_bytes, linger: @config.linger,
+          max_records: @config.max_buffered_records, max_bytes: @config.max_buffered_bytes,
+          delivery_timeout: @config.delivery_timeout, compression: @config.compression, clock: @config.clock, wake: -> {@dispatcher.wake}, leader_lookup: method(:leader_of),
           on_batch_sealed: (partitioner.method(:batch_sealed) if partitioner.is_a?(Partitioner::Default)),
           on_settled: method(:entry_settled), logger: @logger)
         @idempotence = Idempotence.new(@config.idempotent).bind(accumulator: @accumulator, cluster: @cluster,
@@ -138,7 +115,7 @@ module Async
         @dispatcher.start(@parent)
         # The task that created the producer ended or was stopped without close: stop everything (async would
         # otherwise leave these transient fibers and the sockets running).
-        @watch = OwnerWatch.start(@parent, interval: owner_check_interval, annotation: "kafka producer owner") do
+        start_owner_watch(@config.owner_check_interval, "kafka producer owner") do
           close(flush: false, wait_callbacks: false) unless @lifecycle.shutting_down?
         end
       end
@@ -161,7 +138,7 @@ module Async
       def produce(topic, value, key: nil, partition: nil, headers: nil, timestamp: nil, &callback)
         raise ReactorRequiredError, "Producer#produce must be called inside an Async reactor" unless Async::Task.current?
         check_open!
-        RecordInput.validate_topic!(topic)
+        Validate.topic!(topic)
         topic = topic.dup.freeze unless topic.frozen? # the caller may mutate its String after produce returns
         input = RecordInput.build(@config, topic, value, key: key, partition: partition, headers: headers,
           timestamp: timestamp)
@@ -184,7 +161,7 @@ module Async
       def produce_many(topic, records, &callback)
         raise ReactorRequiredError, "Producer#produce_many must be called inside an Async reactor" unless Async::Task.current?
         check_open!
-        RecordInput.validate_topic!(topic)
+        Validate.topic!(topic)
         unless records.is_a?(Array) && records.all?(Hash)
           raise ArgumentError, "records must be an Array of Hashes with value:, key:, headers:, timestamp:, partition:"
         end
@@ -225,27 +202,24 @@ module Async
       # `flush: false`, or a flush that timed out, fails what is left with ProducerClosedError.
       # (`wait_callbacks:` is @api private: the owner watch passes false to abandon a callback that never returns.)
       def close(flush: true, timeout: nil, wait_callbacks: true)
-        if @lifecycle.shutting_down?
-          # The closer waits for the callback fiber to finish (see #shutdown), so a callback must not wait for it.
-          return self if @callback_task.equal?(Async::Task.current?)
-          @lifecycle.wait_done
-          return self
-        end
-        @lifecycle.transition!(:closing)
-        @watch&.stop unless @watch&.equal?(Async::Task.current?)
-        @accumulator.wake_waiters
-        begin
-          if flush && Async::Task.current? && !@lifecycle.error
-            begin
-              self.flush(timeout: timeout)
-            rescue WaitTimeoutError
-              nil
+        # The closer waits for the callback fiber to finish (see #shutdown), so a callback must not wait for it.
+        close_once(reentrant: -> {@callback_task.equal?(Async::Task.current?)}) do
+          @lifecycle.transition!(:closing)
+          @watch&.stop unless @watch&.equal?(Async::Task.current?)
+          @accumulator.wake_waiters
+          begin
+            if flush && Async::Task.current? && !@lifecycle.error
+              begin
+                self.flush(timeout: timeout)
+              rescue WaitTimeoutError
+                nil
+              end
             end
+          ensure
+            # Also when this fiber is cancelled (task stop, an outer timeout) while flushing: other closers wait
+            # for the shutdown, so it must always happen once the producer is :closing.
+            shutdown(wait_callbacks: wait_callbacks)
           end
-        ensure
-          # Also when this fiber is cancelled (task stop, an outer timeout) while flushing: other closers wait
-          # for the shutdown, so it must always happen once the producer is :closing.
-          shutdown(wait_callbacks: wait_callbacks)
         end
         self
       end
@@ -453,14 +427,10 @@ module Async
       ensure
         # The owned connections are released even when the closer was cancelled while the callback fiber was
         # still draining (otherwise the sockets would leak: later close calls return as soon as the shutdown is done).
-        begin
-          # Produce (and InitProducerId) connections are the producer's own: cancelling a request closes its
-          # connection, which must never take down another client's request on a shared cluster.
-          @cluster.close_owner_connections(self)
-          @cluster.close if @owns_cluster
-        ensure
-          @lifecycle.done!
-        end
+        # Produce (and InitProducerId) connections are the producer's own: cancelling a request closes its
+        # connection, which must never take down another client's request on a shared cluster. (`close_once` marks
+        # the close done after this.)
+        release_cluster!
       end
     end
   end
