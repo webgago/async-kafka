@@ -196,12 +196,13 @@ module Async
           end
         end
 
+        # Integer#<< on a binary String appends one byte without allocating a String.
         def write_varint(v)
           while v > 0x7f
-            @buf << ((v & 0x7f) | 0x80).chr
+            @buf << ((v & 0x7f) | 0x80)
             v >>= 7
           end
-          @buf << v.chr
+          @buf << v
           self
         end
       end
