@@ -366,6 +366,43 @@ describe "Async::Kafka::Producer delivery" do
       end
     end
 
+    it "fails only the batch whose Produce response is garbled and keeps the producer running" do
+      pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+        calls = 0
+        broker.on(0) do |request|
+          calls += 1
+          calls == 1 ? FakeBroker::GarbageBody.new : broker.send(:default_response, request)
+        end
+        error = pt_outcome {producer.produce_sync("t", "bad", timeout: 3)}
+        expect(error).to be_a(PK::Protocol::DecodeError)
+        expect(error).to be_a(PK::Error)
+        expect(error).not.to be_a(PK::ProducerFatalError)
+        producer.produce_sync("t", "good", timeout: 3)
+        expect(pt_values(broker)).to be(:include?, "good")
+      end
+    end
+
+    it "fails only the batch that cannot be encoded and keeps the producer running" do
+      pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
+        producer.produce_sync("t", "warm", timeout: 3)
+        sender = producer.instance_variable_get(:@senders).values.first
+        real = sender.method(:build_request)
+        broken = true
+        sender.define_singleton_method(:build_request) do |batches|
+          if broken
+            broken = false
+            raise PK::Protocol::EncodeError, "cannot encode"
+          end
+          real.call(batches)
+        end
+        error = pt_outcome {producer.produce_sync("t", "bad", timeout: 3)}
+        expect(error).to be_a(PK::Protocol::EncodeError)
+        expect(error).not.to be_a(PK::ProducerFatalError)
+        producer.produce_sync("t", "good", timeout: 3)
+        expect(pt_values(broker)).to be(:include?, "good")
+      end
+    end
+
     it "waits out the throttle time the broker asks for" do
       pt_run(topics: {"t" => 1}, idempotent: false) do |producer, broker|
         producer.produce_sync("t", "warm", timeout: 3)

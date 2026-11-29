@@ -22,9 +22,9 @@ describe "Async::Kafka::Producer" do
 
     it "needs bootstrap servers or a cluster, not both" do
       Sync do
-        expect {PK::Producer.new}.to raise_exception(ArgumentError, message: be(:include?, "bootstrap_servers"))
+        expect {PK::Producer.new}.to raise_exception(PK::ConfigError, message: be(:include?, "bootstrap_servers"))
         cluster = PK::Cluster.new(bootstrap_servers: "127.0.0.1:1")
-        expect {PK::Producer.new(bootstrap_servers: "a:1", cluster: cluster)}.to raise_exception(ArgumentError)
+        expect {PK::Producer.new(bootstrap_servers: "a:1", cluster: cluster)}.to raise_exception(PK::ConfigError)
         cluster.close
       end
     end
@@ -39,7 +39,7 @@ describe "Async::Kafka::Producer" do
         ]
         bad.each do |options|
           error = pt_outcome {PK::Producer.new(bootstrap_servers: "127.0.0.1:1", **options)}
-          expect(error).to be_a(ArgumentError)
+          expect(error).to be_a(PK::ConfigError)
         end
       end
     end
@@ -75,7 +75,7 @@ describe "Async::Kafka::Producer" do
         [[{acks: 1}, "acks"], [{acks: 0}, "acks"], [{retries: 0}, "retries"]].each do |options, named|
           error = pt_outcome {PK::Producer.new(bootstrap_servers: "127.0.0.1:1", idempotent: true, **options)}
           expect(error).to be_a(PK::ConfigError)
-          expect(error).to be_a(ArgumentError)
+          expect(error).to be_a(PK::Error)
           expect(error.message).to be(:include?, named)
         end
       end

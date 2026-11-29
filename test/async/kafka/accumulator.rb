@@ -285,9 +285,9 @@ describe "Async::Kafka::Producer::Sender acknowledgements" do
     producer.define_singleton_method(:idempotence) {identity}
     producer.define_singleton_method(:wake) {}
     producer.define_singleton_method(:retries) {1000}
-    producer.define_singleton_method(:retry_backoff) {0.01}
-    producer.define_singleton_method(:retry_backoff_max) {0.01}
-    producer.define_singleton_method(:random) {Random.new(1)}
+    producer.define_singleton_method(:backoff) do
+      Async::Kafka::Retry::Backoff.new(initial: 0.01, maximum: 0.01, random: Random.new(1))
+    end
     producer.define_singleton_method(:clock) {-> {now[0]}}
     producer.define_singleton_method(:reset_producer_id) {|error| resets << error}
     producer.define_singleton_method(:request_refresh) {|*, **| nil}

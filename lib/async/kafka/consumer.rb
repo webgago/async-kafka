@@ -140,8 +140,8 @@ module Async
         unless Async::Task.current?
           raise ReactorRequiredError, "Async::Kafka::Consumer must be created inside an Async reactor (Sync { ... })"
         end
-        raise ArgumentError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
-        raise ArgumentError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
+        raise ConfigError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
+        raise ConfigError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
 
         isolation_level = isolation_level.to_sym if isolation_level.is_a?(String)
         auto_offset_reset = auto_offset_reset.to_sym if auto_offset_reset.is_a?(String)

@@ -80,3 +80,92 @@ describe "Async::Kafka transport errors" do
     expect(error.retriable?).to be == true
   end
 end
+
+describe "Async::Kafka error hierarchy" do
+  it "answers transient? for the whole tree" do
+    expect(AKE::Error.new.transient?).to be == false
+    expect(AKE::Errors::LeaderNotAvailable.new(5, "LEADER_NOT_AVAILABLE", "m", retriable: true).transient?).to be == true
+    expect(AKE::Errors::UnknownMemberId.new(25, "UNKNOWN_MEMBER_ID", "m").transient?).to be == false
+    expect(AKE::NoBrokerAvailableError.new([]).transient?).to be == true
+    expect(AKE::AuthenticationError.new("x").transient?).to be == false
+    expect(AKE::TlsError.new("x").transient?).to be == false
+  end
+
+  it "keeps a connection failure transient whether or not the request may have been sent" do
+    dial = AKE::ConnectFailedError.new("refused")
+    sent = AKE::ConnectionClosedError.new("closed")
+    expect(dial.transient?).to be == true
+    expect(sent.transient?).to be == true
+    expect(dial.safe_to_resend?).to be == true
+    expect(sent.safe_to_resend?).to be == false
+    expect(sent.with_request_sent(false).safe_to_resend?).to be == true
+    expect(sent.retriable?).to be == false
+  end
+
+  it "puts the protocol codec errors under Async::Kafka::Error, never retriable" do
+    [AKE::Protocol::DecodeError, AKE::Protocol::EncodeError, AKE::Protocol::CorruptBatchError,
+      AKE::Protocol::UnsupportedCompressionError, AKE::Protocol::UnsupportedVersionError].each do |klass|
+      error = klass.new("x")
+      expect(error).to be_a(AKE::Protocol::Error)
+      expect(error).to be_a(AKE::Error)
+      expect(error.retriable?).to be == false
+      expect(error.transient?).to be == false
+    end
+  end
+
+  it "has a single UnsupportedVersionError" do
+    expect(AKE::UnsupportedVersionError).to be_equal(AKE::Protocol::UnsupportedVersionError)
+    expect(AKE::UnsupportedVersionError.new("x")).to be_a(AKE::Error)
+  end
+end
+
+describe "Async::Kafka grouping errors" do
+  it "groups the closed errors under ClosedError" do
+    expect(AKE::ProducerClosedError.new("x")).to be_a(AKE::ClosedError)
+    expect(AKE::ConsumerClosedError.new("x")).to be_a(AKE::ClosedError)
+    expect(AKE::ClosedError.superclass).to be == AKE::Error
+  end
+
+  it "groups the timeouts under TimeoutError without moving RequestTimeoutError out of ConnectionError" do
+    [AKE::WaitTimeoutError.new("x"), AKE::DeliveryTimeoutError.new("x"), AKE::RequestTimeoutError.new("x")].each do |error|
+      expect(error).to be_a(AKE::TimeoutError)
+      expect(error).to be_a(AKE::Error)
+    end
+    expect(AKE::RequestTimeoutError.new("x")).to be_a(AKE::ConnectionError)
+    caught = begin
+      raise AKE::WaitTimeoutError, "x"
+    rescue AKE::TimeoutError => e
+      e
+    end
+    expect(caught).to be_a(AKE::WaitTimeoutError)
+    expect(AKE::ProducerClosedError.new("x")).not.to be_a(AKE::TimeoutError)
+  end
+
+  it "makes NotAssignedError a StateError naming the partition" do
+    error = AKE::NotAssignedError.new("orders", 3)
+    expect(error).to be_a(AKE::StateError)
+    expect(error.topic).to be == "orders"
+    expect(error.partition).to be == 3
+    expect(error.message).to be(:include?, "orders-3")
+  end
+
+  it "is not an ArgumentError for ConfigError, but is an Error" do
+    expect(AKE::ConfigError.new("x")).to be_a(AKE::Error)
+    expect(AKE::ConfigError.new("x")).not.to be_a(ArgumentError)
+  end
+end
+
+describe "Async::Kafka::Errors::Code" do
+  it "has one named constant per table entry, with the entry's code" do
+    AKE::Errors::ENTRIES.each do |entry|
+      expect(AKE::Errors::Code.const_get(entry.name)).to be == entry.code
+    end
+    expect(AKE::Errors::Code.constants.size).to be == AKE::Errors::ENTRIES.size
+  end
+
+  it "names the codes the client reacts to" do
+    expect(AKE::Errors::Code::NOT_COORDINATOR).to be == 16
+    expect(AKE::Errors::Code::UNKNOWN_SERVER_ERROR).to be == -1
+    expect(AKE::Errors::Code::NONE).to be == 0
+  end
+end

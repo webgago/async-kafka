@@ -76,6 +76,7 @@ module Async
             @coordinator = coordinator
             @committer = committer
             @settings = settings
+            @backoff = Retry::Backoff.from(settings)
             @group = group
             @parent = parent
             @on_abandon = on_abandon
@@ -362,6 +363,7 @@ module Async
             topics = @snapshot_topics
             begin
               @cluster.refresh_metadata!(topics: topics, force: true)
+            # Not `rescue Error` + transient?: any broker or transport failure, retriable or not, only skips this check.
             rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
               Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
               return
@@ -450,39 +452,28 @@ module Async
             @leader = false
           end
 
+          # Joins and syncs until it works: no deadline of its own (the caller closes or cancels it). The backoff counts
+          # every failed round, the quiet ones (a Rejoin without `backoff`) included, and the first two of those are
+          # retried at once.
           def join_and_sync
-            failures = 0
-            loop do
-              check_closing!
-              begin
-                join = join_group
-                sync = sync_group(join)
-                return finish_join(sync)
-              rescue Rejoin => e
-                if e.backoff
-                  failures += 1
-                  pause(failures)
-                else
-                  failures += 1
-                  pause(failures) if failures > 2
-                end
-              rescue ConnectionError, NoBrokerAvailableError => e
-                failures += 1
-                Console.debug(self, "joining group #{@group.group_id.inspect}: #{e.class}: #{e.message}")
-                @coordinator.invalidate!
-                pause(failures)
-              rescue KafkaError => e
-                raise unless e.retriable?
-                failures += 1
-                Console.debug(self, "joining group #{@group.group_id.inspect}: #{e.message}")
-                pause(failures)
+            classify = lambda do |error, failures|
+              case error
+              when Rejoin then error.backoff || failures > 2 ? :retry : :retry_now
+              when Error then error.transient? ? :retry : :raise
+              else :raise
               end
             end
-          end
-
-          def pause(failures)
-            sleep(Retry.backoff(failures, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2,
-              @settings.random))
+            on_retry = lambda do |error, _failures, _delay|
+              next if error.is_a?(Rejoin)
+              Console.debug(self, "joining group #{@group.group_id.inspect}: #{error.class}: #{error.message}")
+              @coordinator.invalidate! unless error.is_a?(KafkaError) # transport trouble: the coordinator may have moved
+            end
+            Retry.until_deadline(nil, backoff: @backoff, classify: classify, on_retry: on_retry) do
+              check_closing!
+              join = join_group
+              sync = sync_group(join)
+              finish_join(sync)
+            end
           end
 
           def join_group
@@ -622,10 +613,8 @@ module Async
             start_heartbeat
             begin
               committed = @committer.fetch(partitions)
-            rescue ConnectionError, NoBrokerAvailableError => e
-              raise Rejoin.new("fetching committed offsets failed: #{e.message}", backoff: true)
-            rescue KafkaError => e
-              raise unless e.retriable?
+            rescue Error => e
+              raise unless e.transient?
               raise Rejoin.new("fetching committed offsets failed: #{e.message}", backoff: true)
             end
             stop_if_failed # the heartbeat may have ended the membership while the offsets were fetched
@@ -660,6 +649,7 @@ module Async
             @snapshot_topics = @topics
             begin
               @cluster.refresh_metadata!(topics: @topics)
+            # Not `rescue Error` + transient?: any broker or transport failure, retriable or not, is only logged.
             rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
               Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
             end
@@ -731,6 +721,7 @@ module Async
             if !code.zero? && code != Codes::UNKNOWN_MEMBER_ID
               Console.warn(self, "LeaveGroup of group #{@group.group_id.inspect} answered #{Errors.for_code(code).name}")
             end
+          # Not `rescue Error` + transient?: leaving is best effort, every broker or transport failure is only logged.
           rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
             Console.warn(self, "LeaveGroup of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
           end

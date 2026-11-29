@@ -3,6 +3,8 @@
 require "async"
 require "async/condition"
 
+require_relative "../waiting"
+
 module Async
   module Kafka
     # The broker-side result of one record. `offset` is -1 when it is unknown (acks=0, or a retried batch the
@@ -12,9 +14,6 @@ module Async
 
     # What `Producer#produce` returns: settles exactly once, with a DeliveryReport or an error.
     class DeliveryHandle
-      class Expired < StandardError; end
-      private_constant :Expired
-
       attr_reader :topic, :partition, :report, :error
 
       def initialize(topic, partition)
@@ -33,16 +32,8 @@ module Async
       # this wait (WaitTimeoutError); the record stays in flight.
       def wait(timeout: nil)
         unless @done
-          condition = (@condition ||= Async::Condition.new)
-          begin
-            if timeout
-              Async::Task.current.with_timeout(timeout, Expired) {condition.wait until @done}
-            else
-              condition.wait until @done
-            end
-          rescue Expired
+          Waiting.wait(@condition ||= Async::Condition.new, timeout) {@done} or
             raise WaitTimeoutError, "record for #{@topic}-#{@partition} was not delivered within #{timeout}s"
-          end
         end
         raise @error if @error
         @report

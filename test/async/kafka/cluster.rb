@@ -43,8 +43,8 @@ describe "Async::Kafka::Cluster" do
     end
 
     it "rejects empty and malformed lists" do
-      expect {AKCL::Cluster.parse_servers([])}.to raise_exception(ArgumentError)
-      expect {AKCL::Cluster.parse_servers("a:b")}.to raise_exception(ArgumentError)
+      expect {AKCL::Cluster.parse_servers([])}.to raise_exception(AKCL::ConfigError)
+      expect {AKCL::Cluster.parse_servers("a:b")}.to raise_exception(AKCL::ConfigError)
     end
   end
 

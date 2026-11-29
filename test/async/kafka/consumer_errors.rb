@@ -288,6 +288,25 @@ describe "Async::Kafka::Consumer error handling" do
     end
   end
 
+  describe "a garbled Fetch response" do
+    it "hands the decode error to poll and resumes after a seek, instead of failing the whole consumer" do
+      ct_run(topics: {"t" => 1}) do |consumer, broker|
+        ct_log(broker).append(%w[a b c])
+        calls = 0
+        broker.on(1) do |request|
+          calls += 1
+          calls == 1 ? FakeBroker::GarbageBody.new : broker.send(:default_response, request)
+        end
+        consumer.assign([["t", 0]], offsets: {["t", 0] => 0})
+        failure, = ce_poll_until_error(consumer)
+        expect(failure).to be_a(CK::Protocol::DecodeError)
+        expect(failure).not.to be_a(CK::ConsumerFatalError)
+        consumer.seek("t", 0, 0)
+        expect(ct_values(ct_collect(consumer, 3))).to be == %w[a b c]
+      end
+    end
+  end
+
   describe "a socket_factory that raises a non-Kafka error" do
     it "hands the error to poll and keeps refreshing with backoff instead of killing the refresh task" do
       calls = 0

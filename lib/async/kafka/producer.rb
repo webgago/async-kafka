@@ -64,8 +64,8 @@ module Async
       private_constant :ACKS_UNSET
 
       # @api private -- read by the sender fibers.
-      attr_reader :cluster, :accumulator, :idempotence, :clock, :random, :acks, :retries, :request_timeout,
-        :retry_backoff, :retry_backoff_max, :retry_ambiguous, :max_in_flight, :max_request_bytes, :partition_limit,
+      attr_reader :cluster, :accumulator, :idempotence, :clock, :backoff, :acks, :retries, :request_timeout,
+        :retry_ambiguous, :max_in_flight, :max_request_bytes, :partition_limit,
         :delivery_timeout
 
       def self.open(**options)
@@ -104,8 +104,8 @@ module Async
         **cluster_options)
         raise ReactorRequiredError, "Async::Kafka::Producer must be created inside an Async reactor (Sync { ... })" unless
           Async::Task.current?
-        raise ArgumentError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
-        raise ArgumentError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
+        raise ConfigError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
+        raise ConfigError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
 
         @logger = logger
         acks_given = !ACKS_UNSET.equal?(acks)
@@ -123,7 +123,7 @@ module Async
         positive!(:retry_backoff_max, retry_backoff_max)
         positive!(:metadata_wait, metadata_wait, allow_zero: true)
         unless owner_check_interval.is_a?(Numeric) && owner_check_interval.positive?
-          raise ArgumentError, "owner_check_interval must be a positive number (got #{owner_check_interval.inspect})"
+          raise ConfigError, "owner_check_interval must be a positive number (got #{owner_check_interval.inspect})"
         end
         positive!(:retries, retries, allow_zero: true)
         positive!(:max_block, max_block, allow_zero: true) unless max_block.nil?
@@ -131,13 +131,13 @@ module Async
         @max_buffered_bytes = max_buffered_bytes
         positive!(:max_message_bytes, @max_message_bytes)
         if delivery_timeout < linger + request_timeout
-          raise ArgumentError, "delivery_timeout (#{delivery_timeout}) must be at least linger + request_timeout " \
+          raise ConfigError, "delivery_timeout (#{delivery_timeout}) must be at least linger + request_timeout " \
             "(#{linger + request_timeout})"
         end
         begin
           Compression.default.id_for(compression)
         rescue ArgumentError, KeyError, Protocol::Error => e
-          raise ArgumentError, "unknown compression #{compression.inspect}: #{e.message}"
+          raise ConfigError, "unknown compression #{compression.inspect}: #{e.message}"
         end
         @idempotent = resolve_idempotence(idempotent, retries, max_in_flight, acks_given)
 
@@ -154,8 +154,9 @@ module Async
         @partition_limit = @idempotent ? max_in_flight : 1
         @clock = clock
         @random = random
+        @backoff = Retry::Backoff.new(initial: retry_backoff, maximum: retry_backoff_max, random: random)
         @partitioner = partitioner || Partitioner::Default.new
-        raise ArgumentError, "partitioner must respond to call" unless @partitioner.respond_to?(:call)
+        raise ConfigError, "partitioner must respond to call" unless @partitioner.respond_to?(:call)
 
         @parent = Async::Task.current
         @owns_cluster = cluster.nil?
@@ -356,7 +357,7 @@ module Async
 
       def positive!(name, value, allow_zero: false)
         ok = value.is_a?(Numeric) && (allow_zero ? value >= 0 : value.positive?)
-        raise ArgumentError, "#{name} must be #{allow_zero ? "zero or " : ""}a positive number (got #{value.inspect})" unless ok
+        raise ConfigError, "#{name} must be #{allow_zero ? "zero or " : ""}a positive number (got #{value.inspect})" unless ok
       end
 
       # Mirrors ProducerConfig of Apache Kafka 4.0.0. `idempotent: false` is never checked. Otherwise, in this
@@ -490,29 +491,28 @@ module Async
       # stop waiting for it when the budget is gone.
       def wait_for_topic(topic)
         deadline = @clock.call + @metadata_wait
-        attempt = 0
-        last_error = nil
-        loop do
-          check_open!
-          begin
-            snapshot = refresh_topic(topic, deadline, first: attempt.zero?)
-            info = snapshot.topics[topic]
-            if usable?(info)
-              @known_topics << topic
-              return info
-            end
-            code = info ? info.error_code : 3
-            last_error = Errors.exception_for(code.zero? ? 5 : code, "topic #{topic.inspect} is not available")
-            raise last_error unless last_error.retriable?
-          rescue ConnectionError, NoBrokerAvailableError => e
-            last_error = e
-          rescue MetadataWaitExceeded
-            raise unavailable_error(topic, last_error)
+        # Not `rescue Error` + transient?: a KafkaError raised by the refresh (even a retriable one) must propagate,
+        # only transport failures are waited out here.
+        classify = lambda do |error, _attempt|
+          case error
+          when ConnectionError, NoBrokerAvailableError then :retry
+          when MetadataWaitExceeded then :timeout
+          else :raise
           end
-          attempt += 1
-          delay = Retry.backoff(attempt, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
-          raise unavailable_error(topic, last_error) if @clock.call + delay > deadline
-          sleep(delay)
+        end
+        Retry.until_deadline(deadline, backoff: @backoff, classify: classify, clock: @clock,
+          timeout: ->(last_error) {unavailable_error(topic, last_error)}) do |attempt|
+          check_open!
+          snapshot = refresh_topic(topic, deadline, first: attempt == 1)
+          info = snapshot.topics[topic]
+          if usable?(info)
+            @known_topics << topic
+            next info
+          end
+          code = info ? info.error_code : Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
+          error = Errors.exception_for(code.zero? ? Errors::Code::LEADER_NOT_AVAILABLE : code, "topic #{topic.inspect} is not available")
+          raise error unless error.retriable?
+          raise Retry::Again.new(error)
         end
       end
 
@@ -631,7 +631,7 @@ module Async
         elsif now >= @leaderless_refresh_at
           leaderless.each {|topic| @refresh_topics << topic}
           @leaderless_attempts += 1
-          @leaderless_refresh_at = now + Retry.backoff(@leaderless_attempts, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
+          @leaderless_refresh_at = now + @backoff.delay(@leaderless_attempts)
         end
         deadline = @leaderless_refresh_at unless leaderless.empty?
 
@@ -675,7 +675,7 @@ module Async
           previous.each {|topic, started| started ? @refresh_started[topic] = started : @refresh_started.delete(topic)}
           @refresh_deferred.merge(@refresh_coalesced)
           @refresh_failures += 1
-          @refresh_retry_at = @clock.call + Retry.backoff(@refresh_failures, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
+          @refresh_retry_at = @clock.call + @backoff.delay(@refresh_failures)
           Console.debug(self, "metadata refresh failed", e)
           fail_leaderless(topics, e) unless transient?(e)
         ensure
@@ -691,7 +691,7 @@ module Async
       # Errors a later refresh may get past: broker trouble and anything marked retriable. The rest
       # (authentication, TLS, authorization) would only repeat.
       def transient?(error)
-        error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || Retry.retriable_error?(error)
+        error.is_a?(Error) && error.transient?
       end
 
       # A refresh that succeeded can still say that a topic is not usable: its batches that wait for a leader fail
@@ -741,37 +741,38 @@ module Async
         @init_task = task if task.alive? # a child that finished eagerly has already cleared the slot
       end
 
+      # Asks for a producer id until it gets one: no deadline of its own (the delivery timeout of the buffered records
+      # ends it, see below). Retries transport failures (after a metadata refresh) and retriable answers.
       def init_producer_id
-        attempt = 0
-        loop do
+        Retry.until_deadline(nil, backoff: @backoff, classify: Retry::TRANSIENT) do |attempt|
           # Every buffered record may have failed (delivery timeout) while this kept retrying: nobody needs an id
           # then. Stop; the next produce starts initialization again (start_init_producer_id).
-          return unless @accumulator.pending?
+          next unless @accumulator.pending?
           error = nil
           begin
-            response = init_producer_id_request(attempt)
+            response = init_producer_id_request(attempt - 1)
             if response.error_code.zero?
               @idempotence.install(response.producer_id, response.producer_epoch)
               @accumulator.reset_sequences
-              return
+              next
             end
             error = Errors.exception_for(response.error_code, "InitProducerId")
-          rescue ConnectionError, NoBrokerAvailableError => e
-            error = e
+          rescue UnsupportedVersionError => e
+            next fatal!(self.class.fatal_error("the broker cannot give out producer ids: #{e.message} " \
+              "(pass idempotent: false)", e))
+          rescue Error => e
+            raise unless e.transient?
             # The cached broker list may be stale (every advertised address unreachable): nothing else asks for
             # metadata while the leaders are cached, so ask here; a refresh falls back to the bootstrap addresses.
             request_refresh(@known_topics.to_a)
-          rescue UnsupportedVersionError => e
-            return fatal!(self.class.fatal_error("the broker cannot give out producer ids: #{e.message} " \
-              "(pass idempotent: false)", e))
+            raise # transient: the loop sleeps and asks again
           end
-          unless error.retriable? || error.is_a?(ConnectionError)
-            hint = error.respond_to?(:code) && error.code == 31 ? " (idempotence needs the IdempotentWrite permission; " \
+          unless error.transient?
+            hint = error.respond_to?(:code) && error.code == Errors::Code::CLUSTER_AUTHORIZATION_FAILED ? " (idempotence needs the IdempotentWrite permission; " \
               "pass idempotent: false to go without)" : ""
-            return fatal!(self.class.fatal_error("InitProducerId failed: #{error.message}#{hint}", error))
+            next fatal!(self.class.fatal_error("InitProducerId failed: #{error.message}#{hint}", error))
           end
-          attempt += 1
-          sleep(Retry.backoff(attempt, @retry_backoff, @retry_backoff_max, 2, 0.2, @random))
+          raise Retry::Again.new(error)
         end
       end
 

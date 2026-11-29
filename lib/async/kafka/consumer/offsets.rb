@@ -32,6 +32,7 @@ module Async
           @api_timeout = api_timeout
           @clock = clock
           @random = random
+          @backoff = Retry::Backoff.new(initial: retry_backoff, maximum: retry_backoff_max, random: random)
         end
 
         # Closes the connections of this object (see `request`), failing whatever is still in flight on them.
@@ -77,9 +78,15 @@ module Async
           pending = timestamps.dup
           results = {}
           deadline = @clock.call + @api_timeout
-          attempt = 0
           last_error = nil # kept across attempts: running out of time must not hide the broker's real answer
-          until pending.empty?
+          # Nothing the attempt raises is retried (every failure it can recover from is handled inside, because the
+          # attempt keeps its partial results): it asks for another round with Retry::Again, carrying `last_error`.
+          never = ->(_error, _attempt) {:raise}
+          on_timeout = ->(error) {error || Error.new("ListOffsets did not complete within #{@api_timeout}s")}
+          # a refresh that, with the backoff sleep, fits the deadline
+          refresh_first = ->(_error, _attempt, delay) {refresh(pending.keys.map(&:first).uniq, deadline - @clock.call - delay)}
+          Retry.until_deadline(deadline, backoff: @backoff, classify: never, timeout: on_timeout, on_retry: refresh_first,
+            clock: @clock) do
             group_by_leader(pending, deadline) do |node_id, targets, error|
               if error
                 last_error = error unless error.is_a?(Deadline::Exceeded) && last_error
@@ -93,14 +100,15 @@ module Async
               end
               begin
                 answers = request(node_id, targets.to_h {|tp| [tp, [pending.fetch(tp), nil]]}, budget: remaining)
-              rescue ConnectionError, NoBrokerAvailableError => e
+              rescue Error => e
+                raise unless e.transient?
                 last_error = e unless e.is_a?(Deadline::Exceeded) && last_error
                 next
               end
               targets.each do |tp|
                 answer = answers[tp]
                 if answer.nil?
-                  last_error = Errors.exception_for(3, "ListOffsets for #{tp.join("-")}: the broker did not answer for it")
+                  last_error = Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "ListOffsets for #{tp.join("-")}: the broker did not answer for it")
                 elsif answer.error_code.zero?
                   results[tp] = answer
                   pending.delete(tp)
@@ -111,16 +119,9 @@ module Async
                 end
               end
             end
-            break if pending.empty?
-            attempt += 1
-            delay = Retry.backoff(attempt, @retry_backoff, @retry_backoff_max, 2, 0.2, @random)
-            if @clock.call + delay > deadline
-              raise last_error || Error.new("ListOffsets did not complete within #{@api_timeout}s")
-            end
-            refresh(pending.keys.map(&:first).uniq, deadline - @clock.call - delay)
-            sleep(delay)
+            next results if pending.empty?
+            raise Retry::Again.new(last_error)
           end
-          results
         end
 
         private
@@ -146,6 +147,8 @@ module Async
           Deadline.within(remaining, "metadata refresh exceeded the ListOffsets deadline") do
             @cluster.refresh_metadata!(topics: topics, force: true)
           end
+        # Not `rescue Error` + transient?: the refresh can also raise a retriable KafkaError (a Metadata answer), which
+        # must keep failing the lookup as before.
         rescue ConnectionError, NoBrokerAvailableError
           nil
         end

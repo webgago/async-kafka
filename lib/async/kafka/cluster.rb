@@ -8,6 +8,7 @@ require_relative "metadata"
 require_relative "connection"
 require_relative "connection_pool"
 require_relative "security"
+require_relative "single_flight"
 
 module Async
   module Kafka
@@ -22,36 +23,6 @@ module Async
       MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
       # First Metadata version with allow_auto_topic_creation; older ones cannot ask the broker not to create topics.
       MIN_METADATA_VERSION = 4
-
-      # One refresh in progress for `topics` (nil = all topics); waiters block in #wait and get its result (or error).
-      class Flight
-        def initialize(topics)
-          @topics = topics
-          @condition = Async::Condition.new
-          @done = false
-        end
-
-        def done? = @done
-
-        # Whether this refresh fetches everything a caller asking for `topics` needs.
-        def covers?(topics)
-          @topics.nil? || (!topics.nil? && (topics - @topics).empty?)
-        end
-
-        def wait
-          @condition.wait until @done
-          raise @error if @error
-          @value
-        end
-
-        def finish(value: nil, error: nil)
-          @value = value
-          @error = error
-          @done = true
-          @condition.signal
-        end
-      end
-      private_constant :Flight
 
       attr_reader :bootstrap_servers, :client_id, :metadata_max_age, :security
 
@@ -90,10 +61,10 @@ module Async
         list = servers.is_a?(String) ? servers.split(",") : Array(servers)
         parsed = list.map(&:strip).reject(&:empty?).map do |entry|
           match = entry.match(/\A(?:\[(?<host>[^\]]+)\]|(?<host>[^:]+))(?::(?<port>\d+))?\z/) or
-            raise ArgumentError, "invalid bootstrap server #{entry.inspect} (expected host:port)"
+            raise ConfigError, "invalid bootstrap server #{entry.inspect} (expected host:port)"
           [match[:host], match[:port] ? Integer(match[:port], 10) : DEFAULT_PORT]
         end
-        raise ArgumentError, "bootstrap_servers is empty" if parsed.empty?
+        raise ConfigError, "bootstrap_servers is empty" if parsed.empty?
         parsed
       end
 
@@ -141,7 +112,7 @@ module Async
         topics = topics&.map(&:to_s)&.uniq
         while (flight = @flight) && !flight.done?
           snapshot = flight.wait
-          return snapshot if flight.covers?(topics)
+          return snapshot if covers?(flight.key, topics)
         end
         return @metadata if !force && @metadata && fresh?(topics)
         run_refresh(topics)
@@ -153,7 +124,7 @@ module Async
 
       def broker(node_id)
         metadata.brokers.fetch(node_id) do
-          raise Errors.exception_for(8, "node #{node_id} is not in the cluster metadata")
+          raise Errors.exception_for(Errors::Code::BROKER_NOT_AVAILABLE, "node #{node_id} is not in the cluster metadata")
         end
       end
 
@@ -163,14 +134,14 @@ module Async
         snapshot = metadata
         what = "#{topic_name}-#{partition}"
         topic = snapshot.topics[topic_name] or
-          raise Errors.exception_for(3, "topic #{topic_name.inspect} is not in the cached metadata")
+          raise Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "topic #{topic_name.inspect} is not in the cached metadata")
         Errors.raise_for(topic.error_code, "topic #{topic_name.inspect}")
-        info = topic.partition(partition) or raise Errors.exception_for(3, "partition #{what} does not exist")
+        info = topic.partition(partition) or raise Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "partition #{what} does not exist")
         unless info.leader?
-          raise Errors.exception_for(info.error_code.zero? ? 5 : info.error_code, "partition #{what} has no leader")
+          raise Errors.exception_for(info.error_code.zero? ? Errors::Code::LEADER_NOT_AVAILABLE : info.error_code, "partition #{what} has no leader")
         end
         snapshot.brokers.fetch(info.leader) do
-          raise Errors.exception_for(8, "leader #{info.leader} of #{what} is not in the cluster metadata")
+          raise Errors.exception_for(Errors::Code::BROKER_NOT_AVAILABLE, "leader #{info.leader} of #{what} is not in the cluster metadata")
         end
       end
 
@@ -186,6 +157,11 @@ module Async
 
       private
 
+      # Whether a refresh of `fetched` (nil = all topics) fetches everything a caller asking for `topics` needs.
+      def covers?(fetched, topics)
+        fetched.nil? || (!topics.nil? && (topics - fetched).empty?)
+      end
+
       def age(snapshot) = @clock.call - snapshot.fetched_at
 
       def fresh?(topics)
@@ -198,7 +174,7 @@ module Async
       # would terminate that connection and fail every unrelated request in flight on it. The caller only waits
       # for the flight, so cancelling it merely stops the waiting; the refresh finishes and caches its answer.
       def run_refresh(topics)
-        flight = @flight = Flight.new(topics)
+        flight = @flight = SingleFlight.new(topics)
         owner = @parent&.alive? ? @parent : Async::Task.current
         owner.async(annotation: "kafka metadata refresh") {fly(flight, topics)}
         flight.wait

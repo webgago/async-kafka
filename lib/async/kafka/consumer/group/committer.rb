@@ -43,6 +43,7 @@ module Async
             @closed = closed
             @coordinator = coordinator
             @settings = settings
+            @backoff = Retry::Backoff.from(settings)
             @identity = identity
             @on_membership_error = on_membership_error
             @committed = {}
@@ -77,52 +78,42 @@ module Async
             pending = changed(offsets)
             return {} if pending.empty?
             issued_over = pending.keys.to_h {|tp| [tp, @revisions[tp]]}
-            started = @settings.clock.call
-            attempt = 0
+            clock = @settings.clock
+            started = clock.call
+            left = -> {timeout - (clock.call - started)}
             stored = {}
             # Every attempt of this commit is made under the identity it was issued with: a retry must never be
             # accepted under a newer generation after a rebalance.
             identity = @identity.call
-            last_error = nil
-            loop do
-              left = timeout - (@settings.clock.call - started)
-              # the backoff sleep overran the deadline: report what the last attempt said, do not start another
-              raise last_error if left <= 0 && last_error
-              error = begin
+            # The broker's verdict on a partition (or a membership refusal) is final even when it names a retriable
+            # code: it is raised from the attempt and must not be mistaken for a transient failure of the attempt.
+            final = nil
+            # a transient error from the coordinator lookup or the transport is retried; the answers of OffsetCommit are
+            # classified in attempt_commit and raised unchanged
+            classify = ->(error, _attempt) {error.is_a?(Error) && error.transient? && !error.equal?(final) ? :retry : :raise}
+            on_timeout = ->(last_error) {last_error || Error.new("committing offsets of group #{group_id.inspect} did not complete in #{timeout}s")}
+            Retry.until_deadline(started + timeout, backoff: @backoff, classify: classify, timeout: on_timeout,
+              clock: clock) do |attempt|
+              if attempt > 1 # woke up after a retry delay
                 check_open!
-                @coordinator.ensure!(deadline: [left, 0].max)
-                check_open!
-                # The lookup (or joining another fiber's lookup) can suspend this fiber for a long time, long enough
-                # for a newer commit of the same partition to complete: check again right before every send,
-                # the first one included, with nothing that suspends in between.
+                current = @identity.call
+                raise identity_changed(identity, current) unless current == identity
+                # a later commit of the same partition was stored while this one was waiting: it wins, never overwrite it
                 drop_superseded(pending, issued_over)
-                return stored if pending.empty?
-                left = timeout - (@settings.clock.call - started) # the lookup used part of it
-                retriable, final = attempt_commit(pending, identity, stored, left, issued_over)
-                raise final if final
-                retriable
-              rescue ConnectionError, NoBrokerAvailableError => e
-                e
-              rescue KafkaError => e
-                # a retriable error from the coordinator lookup is retried; the answers of OffsetCommit are
-                # classified in attempt_commit and raised here unchanged
-                raise unless e.retriable? && !final
-                e
+                next stored if pending.empty?
               end
-              return stored if pending.empty?
-              last_error = error
-              attempt += 1
-              delay = Retry.backoff(attempt, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2, @settings.random)
-              if @settings.clock.call - started + delay > timeout
-                raise error || Error.new("committing offsets of group #{group_id.inspect} did not complete in #{timeout}s")
-              end
-              sleep(delay)
               check_open!
-              current = @identity.call
-              raise identity_changed(identity, current) unless current == identity
-              # a later commit of the same partition was stored while this one was waiting: it wins, never overwrite it
+              @coordinator.ensure!(deadline: [left.call, 0].max)
+              check_open!
+              # The lookup (or joining another fiber's lookup) can suspend this fiber for a long time, long enough
+              # for a newer commit of the same partition to complete: check again right before every send,
+              # the first one included, with nothing that suspends in between.
               drop_superseded(pending, issued_over)
-              return stored if pending.empty?
+              next stored if pending.empty?
+              retriable, final = attempt_commit(pending, identity, stored, left.call, issued_over) # the lookup used part of it
+              raise final if final
+              next stored if pending.empty?
+              raise Retry::Again.new(retriable)
             end
           end
 
@@ -130,27 +121,15 @@ module Async
           # UNSTABLE_OFFSET_COMMIT: a transaction has pending offsets) for up to `timeout` seconds.
           def fetch(tps, timeout: @settings.api_timeout)
             return {} if tps.empty?
-            started = @settings.clock.call
-            attempt = 0
-            last_error = nil
-            loop do
-              left = timeout - (@settings.clock.call - started)
-              raise last_error if left <= 0 && last_error # the backoff sleep overran the deadline
-              begin
-                check_open!("the consumer was closed before the read of the committed offsets finished")
-                @coordinator.ensure!(deadline: [left, 0].max)
-                check_open!("the consumer was closed before the read of the committed offsets finished")
-                left = timeout - (@settings.clock.call - started) # the lookup used part of it
-                return attempt_fetch(tps, left)
-              rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
-                raise unless e.retriable? || e.is_a?(ConnectionError)
-                last_error = e
-                attempt += 1
-                delay = Retry.backoff(attempt, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2, @settings.random)
-                raise e if @settings.clock.call - started + delay > timeout
-                sleep(delay)
-                check_open!("the consumer was closed before the read of the committed offsets finished")
-              end
+            clock = @settings.clock
+            started = clock.call
+            left = -> {timeout - (clock.call - started)}
+            closed = "the consumer was closed before the read of the committed offsets finished"
+            Retry.until_deadline(started + timeout, backoff: @backoff, classify: Retry::TRANSIENT, clock: clock) do
+              check_open!(closed)
+              @coordinator.ensure!(deadline: [left.call, 0].max)
+              check_open!(closed)
+              attempt_fetch(tps, left.call) # the lookup used part of the budget
             end
           end
 

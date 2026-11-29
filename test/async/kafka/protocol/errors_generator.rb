@@ -36,6 +36,18 @@ describe Async::Kafka::Protocol::Codegen::ErrorsGenerator do
     end
   end
 
+  it "generates a named constant per code in Errors::Code" do
+    classes = {"UnknownTopicOrPartitionException" => "InvalidMetadataException", "InvalidMetadataException" => "RetriableException",
+               "InvalidTopicException" => "ApiException"}
+    with_cache(errors_java, classes) do |generator, output|
+      generator.generate(output)
+      table = File.read(output)
+      expect(table).to be =~ /module Code\b/
+      expect(table).to be =~ /^\s+UNKNOWN_TOPIC_OR_PARTITION = 3$/
+      expect(table).to be =~ /^\s+INVALID_TOPIC_EXCEPTION = 17$/
+    end
+  end
+
   it "refuses to write a table when an exception class is missing from the cache" do
     classes = {"InvalidTopicException" => "ApiException"}
     with_cache(errors_java, classes) do |generator, output|

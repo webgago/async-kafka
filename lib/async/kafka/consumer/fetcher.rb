@@ -44,6 +44,7 @@ module Async
         def initialize(cluster:, settings:, parent:)
           @cluster = cluster
           @settings = settings
+          @backoff = Retry::Backoff.from(settings)
           @clock = settings.clock
           @positions = Positions.new(fetch_size: settings.max_partition_fetch_bytes,
             default_reset: settings.auto_offset_reset)
@@ -295,7 +296,7 @@ module Async
         end
 
         def state_for(tp)
-          @positions[tp] or raise ArgumentError, "partition #{tp.join("-")} is not assigned to this consumer"
+          @positions[tp] or raise NotAssignedError.new(*tp)
         end
 
         # Something changed that the fibers must look at.
@@ -319,7 +320,7 @@ module Async
           code = data.error_code
           if code.zero?
             accept(state, entry, data)
-          elsif code == 1
+          elsif code == Errors::Code::OFFSET_OUT_OF_RANGE
             out_of_range(state, data)
           else
             error = Errors.exception_for(code,
@@ -402,8 +403,7 @@ module Async
         end
 
         def backoff(state)
-          Retry.backoff(state.error_count, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2,
-            @settings.random)
+          @backoff.delay(state.error_count)
         end
 
         # A request for `state` failed. Errors that may mean the leader moved (every retriable one, and
@@ -413,7 +413,7 @@ module Async
           return unless state.current?(token)
           state.error_count += 1
           state.backoff_until = clock + backoff(state)
-          if Retry.retriable_error?(error) || error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError)
+          if error.is_a?(Error) && error.transient?
             mark_stale(state, sent_at)
             Console.debug(self, "#{state}: #{error.class}: #{error.message}")
           else
@@ -486,19 +486,18 @@ module Async
           if now >= @unavailable_refresh_at
             @refresh_topics.merge(missing)
             @unavailable_attempts += 1
-            @unavailable_refresh_at = now + Retry.backoff(@unavailable_attempts, @settings.retry_backoff,
-              @settings.retry_backoff_max, 2, 0.2, @settings.random)
+            @unavailable_refresh_at = now + @backoff.delay(@unavailable_attempts)
           end
           @unavailable_refresh_at
         end
 
         def report_unavailable(state, info, part, now)
           return if now - state.unavailable_since < @settings.metadata_wait || state.error
-          code = if info.nil? || !info.error_code.zero? then (info && info.error_code) || 3
-          elsif part.nil? then 3
-          else 5
+          code = if info.nil? || !info.error_code.zero? then (info && info.error_code) || Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
+          elsif part.nil? then Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
+          else Errors::Code::LEADER_NOT_AVAILABLE
           end
-          code = 3 if code.zero?
+          code = Errors::Code::UNKNOWN_TOPIC_OR_PARTITION if code.zero?
           state.error = Errors.exception_for(code, "#{state} is not available (no leader after " \
             "#{@settings.metadata_wait}s; does the topic exist? the consumer never auto-creates topics)")
           state.unavailable_since = now
@@ -533,8 +532,7 @@ module Async
             Console.debug(self, "metadata refresh failed", e)
             surface_refresh_failure(topics, e)
             @refresh_failures += 1
-            @refresh_not_before = clock + Retry.backoff(@refresh_failures, @settings.retry_backoff,
-              @settings.retry_backoff_max, 2, 0.2, @settings.random)
+            @refresh_not_before = clock + @backoff.delay(@refresh_failures)
             @refresh_topics.merge(topics)
           ensure
             @refresh_task = nil
@@ -549,7 +547,7 @@ module Async
         # Broker trouble is retried quietly; anything else (authentication, TLS, authorization) is handed to
         # poll through the partitions that were waiting for the metadata, and the refresh is retried with backoff.
         def surface_refresh_failure(topics, error)
-          return if error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || Retry.retriable_error?(error)
+          return if error.is_a?(Error) && error.transient?
           @positions.states.each do |state|
             state.error ||= error if topics.include?(state.topic)
           end
@@ -610,13 +608,13 @@ module Async
             # A position() lookup may have resolved the partition while this reset was on the wire: keep its answer.
             next unless state.current?(token) && state.position.nil?
             answer = answers[state.tp]
-            code = answer ? answer.error_code : 3
+            code = answer ? answer.error_code : Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
             if code.zero? && answer.offset >= 0
               state.position = state.fetch_offset = answer.offset
               state.error_count = 0
               state.backoff_until = 0
             else
-              error = Errors.exception_for(code.zero? ? 78 : code, "ListOffsets (offset reset) for #{state}")
+              error = Errors.exception_for(code.zero? ? Errors::Code::OFFSET_NOT_AVAILABLE : code, "ListOffsets (offset reset) for #{state}")
               fail_partition(state, token, error, sent_at)
             end
           end

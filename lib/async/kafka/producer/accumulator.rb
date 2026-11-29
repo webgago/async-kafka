@@ -3,6 +3,7 @@
 require "async"
 require "async/condition"
 
+require_relative "../waiting"
 require_relative "batch"
 require_relative "../errors"
 
@@ -87,15 +88,10 @@ module Async
         # called before every wait and must raise when the producer is no longer accepting records.
         def reserve(size, max_block: nil)
           deadline = max_block && @clock.call + max_block
-          while over_limit?(size)
-            yield
-            remaining = deadline && deadline - @clock.call
-            if remaining
-              raise BufferFullError, buffer_full_message(max_block) if remaining <= 0
-              wait_for(@space, remaining) or raise BufferFullError, buffer_full_message(max_block)
-            else
-              @space.wait
-            end
+          if over_limit?(size)
+            # The block runs before every wait: it raises when the producer stopped accepting records.
+            Waiting.wait(@space, deadline && deadline - @clock.call) {yield; !over_limit?(size)} or
+              raise BufferFullError, buffer_full_message(max_block)
           end
           yield
           @buffered_records += 1
@@ -316,31 +312,11 @@ module Async
         def wait_settled(timeout: nil, upto: nil)
           target = upto || @entry_serial
           done = -> {@unsettled.empty? || @unsettled.first[0] > target}
-          deadline = timeout && @clock.call + timeout
-          until done.call
-            if deadline
-              remaining = deadline - @clock.call
-              raise WaitTimeoutError, "flush timed out after #{timeout}s with #{@unsettled.size} records pending" if remaining <= 0
-              wait_for(@settled, remaining) or
-                raise WaitTimeoutError, "flush timed out after #{timeout}s with #{@unsettled.size} records pending"
-            else
-              @settled.wait
-            end
-          end
+          Waiting.wait(@settled, timeout, &done) or
+            raise WaitTimeoutError, "flush timed out after #{timeout}s with #{@unsettled.size} records pending"
         end
 
         private
-
-        class Expired < StandardError; end
-        private_constant :Expired
-
-        # Waits on a condition for at most `seconds`; false when the time ran out.
-        def wait_for(condition, seconds)
-          Async::Task.current.with_timeout(seconds, Expired) {condition.wait}
-          true
-        rescue Expired
-          false
-        end
 
         def over_limit?(size)
           @buffered_records >= @max_records || (@buffered_records.positive? && @buffered_bytes + size > @max_bytes)

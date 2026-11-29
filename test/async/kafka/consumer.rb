@@ -44,9 +44,9 @@ describe "Async::Kafka::Consumer" do
 
     it "needs bootstrap servers or a cluster, not both" do
       Sync do
-        expect {CK::Consumer.new}.to raise_exception(ArgumentError, message: be(:include?, "bootstrap_servers"))
+        expect {CK::Consumer.new}.to raise_exception(CK::ConfigError, message: be(:include?, "bootstrap_servers"))
         cluster = CK::Cluster.new(bootstrap_servers: "127.0.0.1:1")
-        expect {CK::Consumer.new(bootstrap_servers: "a:1", cluster: cluster)}.to raise_exception(ArgumentError)
+        expect {CK::Consumer.new(bootstrap_servers: "a:1", cluster: cluster)}.to raise_exception(CK::ConfigError)
         cluster.close
       end
     end
@@ -61,7 +61,7 @@ describe "Async::Kafka::Consumer" do
         ]
         bad.each do |options|
           error = ct_outcome {CK::Consumer.new(bootstrap_servers: "127.0.0.1:1", **options)}
-          expect(error).to be_a(ArgumentError)
+          expect(error).to be_a(CK::ConfigError)
         end
         [:read_committed, "read_committed", :read_uncommitted].each do |level|
           consumer = CK::Consumer.new(bootstrap_servers: "127.0.0.1:1", isolation_level: level)
@@ -79,9 +79,9 @@ describe "Async::Kafka::Consumer" do
         expect {consumer.assign([["t", 0]], offsets: {["t", 1] => 0})}.to raise_exception(ArgumentError, message: be(:include?, "t-1"))
         expect {consumer.assign([["t", 0]], offsets: {["t", 0] => -1})}.to raise_exception(ArgumentError)
         consumer.assign([["t", 0]])
-        expect {consumer.seek("t", 1, 0)}.to raise_exception(ArgumentError, message: be(:include?, "not assigned"))
+        expect {consumer.seek("t", 1, 0)}.to raise_exception(CK::NotAssignedError, message: be(:include?, "not assigned"))
         expect {consumer.seek("t", 0, -5)}.to raise_exception(ArgumentError)
-        expect {consumer.pause(["t", 9])}.to raise_exception(ArgumentError, message: be(:include?, "t-9"))
+        expect {consumer.pause(["t", 9])}.to raise_exception(CK::NotAssignedError, message: be(:include?, "t-9"))
         expect {consumer.poll(timeout: -1)}.to raise_exception(ArgumentError)
         expect {consumer.poll(max_records: 0)}.to raise_exception(ArgumentError)
         expect {consumer.offsets_for_times({["t", 0] => -1})}.to raise_exception(ArgumentError)

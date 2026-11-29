@@ -283,7 +283,7 @@ class FakeBroker
     when NoReply then nil
     when GarbageBody
       header = Protocol::ResponseHeader.new(correlation_id: request.correlation_id)
-      client.write(Protocol::Framing.frame(header.encode(Protocol::ResponseHeader.version_for(3, request.version)) + "\xff\xff\xff".b))
+      client.write(Protocol::Framing.frame(header.encode(Protocol::ResponseHeader.version_for(request.api_key, request.version)) + "\xff\xff\xff".b))
     when Oversize then client.write([0x7fff_fff0].pack("l>") + "xxxx")
     when V0Reply then client.write(frame_for(request, reply.response, version: 0))
     when Delay
