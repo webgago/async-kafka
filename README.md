@@ -84,7 +84,8 @@ Reference:
 
 ## Status
 
-This is work in progress; see [`docs/dev/PLAN.md`](docs/dev/PLAN.md). Not supported yet: cooperative and sticky
+This is work in progress; the internal notes (current status, backlog, design plan) are indexed in
+[`docs/dev/`](docs/dev/README.md). Not supported yet: cooperative and sticky
 assignors, the new group protocol (KIP-848), and GSSAPI/Kerberos.
 
 ## Contributing

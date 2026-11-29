@@ -3,6 +3,8 @@
 The layers below the public `Producer`, `Consumer` and `Processor`: protocol codecs, record batches, and the
 connection and cluster classes. Most applications never touch these.
 
+For the state of the project, how to run the tests and what is still open, see [`docs/dev/`](dev/README.md).
+
 ## Protocol codecs
 
 The wire primitives live in `lib/async/kafka/protocol/{encoder,decoder}.rb`. Message codecs under
