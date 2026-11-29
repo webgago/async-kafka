@@ -59,3 +59,87 @@ jobs:
       - name: Stop the broker
         if: always()
         run: docker compose down -v
+
+  examples:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BUNDLE_WITH: runner
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Start the examples broker
+        run: docker compose -f examples/docker-compose.yml up -d --wait
+      - name: Run the examples
+        run: EXAMPLES_RUNNER=1 bundle exec rake test:integration:examples
+      - name: Broker logs
+        if: failure()
+        run: docker compose -f examples/docker-compose.yml logs kafka
+      - name: Stop the broker
+        if: always()
+        run: docker compose -f examples/docker-compose.yml down -v
+
+  # The TLS/SASL broker publishes ports 9092-9097, so it gets a runner of its own.
+  security:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Start the security broker
+        run: test/integration/security/up.sh "$RUNNER_TEMP/kafka-security"
+      - name: Security integration tests
+        run: KAFKA_SECURITY_DIR="$RUNNER_TEMP/kafka-security" bundle exec rake test:integration:security
+      - name: Broker logs
+        if: failure()
+        run: docker logs --tail 200 asynckafka-m8
+      - name: Stop the broker
+        if: always()
+        run: docker rm -fv asynckafka-m8
+
+  # Restarts the broker's container, so it runs against a broker of its own.
+  restart:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Start the Kafka broker
+        run: docker compose up -d --wait
+      - name: Wait for the broker
+        run: |
+          for i in $(seq 1 45); do
+            if docker compose exec -T kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1; then
+              echo "broker ready after ~$((i * 2))s"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "broker did not become ready in 90s" >&2
+          docker compose logs kafka
+          exit 1
+      - name: Restart integration tests
+        run: KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration:restart
+      - name: Broker logs
+        if: failure()
+        run: docker compose logs kafka
+      - name: Stop the broker
+        if: always()
+        run: docker compose down -v
