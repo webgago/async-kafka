@@ -2,7 +2,7 @@
 
 # Integration tests against a real Kafka broker. They define nothing unless KAFKA_BOOTSTRAP is set, so the
 # default `bundle exec sus` stays fast and network-free. Run them with `bundle exec rake test:integration`
-# (KAFKA_BOOTSTRAP defaults to localhost:9092 there); see README.
+# (KAFKA_BOOTSTRAP defaults to localhost:9092 there); see docs/TESTING.md.
 require "async/kafka"
 
 require_relative "support"
