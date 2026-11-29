@@ -1,87 +1,96 @@
 # async-kafka
 
-A pure-Ruby Kafka client built on fibers (the [async](https://github.com/socketry/async) gem). It speaks the Kafka
-wire protocol directly and runs all I/O in an Async reactor: a producer with batching and idempotence, a consumer
-with manual assignment or consumer groups, and a processing layer that runs your handler per message with ordering,
-concurrency limits and offset commits. TLS and SASL are supported.
+[![Gem Version](https://badge.fury.io/rb/async-kafka.svg)](https://rubygems.org/gems/async-kafka)
+[![Test](https://github.com/webgago/async-kafka/actions/workflows/test.yaml/badge.svg)](https://github.com/webgago/async-kafka/actions/workflows/test.yaml)
 
-## Install
+A Kafka client written in pure Ruby on top of [async](https://github.com/socketry/async). It speaks the Kafka wire
+protocol itself and runs all I/O on fibers, so there is no librdkafka and no native extension.
 
-```ruby
-gem "async-kafka"
+## Features
+
+- A producer with batching, compression, Java-compatible partitioning and idempotence.
+- A consumer with manual assignment or consumer groups, rebalance callbacks and static membership.
+- A processor that runs your block for every message, with ordering, a concurrency limit and offset commits.
+- TLS and SASL (PLAIN, SCRAM, OAUTHBEARER).
+- A small admin client to create, list and delete topics.
+
+## Requirements
+
+- Ruby 3.3 or newer and `async ~> 2.46`.
+- Apache Kafka. The tests run against 4.0.0 (`apache/kafka:4.0.0`); other broker versions are not tested. The client
+  negotiates API versions and also works with brokers that speak Fetch v4-v11. Static group membership needs Kafka 2.3+.
+
+## Installation
+
+```sh
+bundle add async-kafka
 ```
-
-Ruby 3.3 or newer (`required_ruby_version` in the gemspec) and `async ~> 2.46`. Brokers: the client negotiates API
-versions (Fetch v12, with v4-v11 brokers working too); static group membership needs Kafka 2.3+. The test suite and the live integration tests run against Apache Kafka 4.0.0 (`apache/kafka:4.0.0`); other broker
-versions are not tested.
-
-Status: work in progress, see [`docs/dev/PLAN.md`](docs/dev/PLAN.md). Not supported yet: cooperative and sticky assignors,
-the new group protocol (KIP-848), GSSAPI/Kerberos.
 
 ## Quick start
 
-Start a local broker and create the topic (topics are not auto-created):
+Start a local broker:
 
 ```sh
-bundle install
-docker compose -f examples/docker-compose.yml up -d --wait     # a local Kafka on localhost:9092
-bundle exec ruby examples/01_setup_topics.rb
-bundle exec ruby examples/02_producer.rb
-MAX_MESSAGES=20 bundle exec ruby examples/05_processor.rb
+docker compose -f examples/docker-compose.yml up -d --wait
 ```
 
-Then produce and consume. Every client must be created and used inside an Async reactor, so wrap your code in
-`Sync do ... end` (outside one the clients raise `ReactorRequiredError`):
+Then create a topic, produce a message and consume it:
 
 ```ruby
 require "async/kafka"
 
+kafka = {bootstrap_servers: "localhost:9092"}
+
 Sync do
-  Async::Kafka::Producer.open(bootstrap_servers: "localhost:9092") do |producer|
+  Async::Kafka::Admin.open(**kafka) {|admin| admin.create_topic("orders", partitions: 3, if_not_exists: true)}
+
+  Async::Kafka::Producer.open(**kafka) do |producer|
     producer.produce_sync("orders", {id: 1}.to_json, key: "1")
   end
 
-  Async::Kafka.consume(["orders"], bootstrap_servers: "localhost:9092", group_id: "demo",
-    auto_offset_reset: :earliest) {|message| puts message.value}   # runs until stopped
-end
-```
-
-`Producer.open` and `Consumer.open` close the client when the block ends. `Async::Kafka.consume` joins the group
-and runs until it is stopped.
-
-**Stopping with Ctrl-C.** The `Interrupt` is raised in the reactor's main loop, not inside your task. The clients
-still shut down gracefully (the consumer commits, leaves the group and closes), but a script has to rescue
-`Interrupt` outside `Sync` to avoid a backtrace:
-
-```ruby
-begin
-  Sync do
-    # ... clients ...
+  Async::Kafka.consume(["orders"], group_id: "demo", auto_offset_reset: :earliest, **kafka) do |message|
+    puts "#{message.partition}@#{message.offset}: #{message.value}"
   end
-rescue Interrupt
-  puts "stopped"
 end
 ```
 
-[`examples/04_consumer_group.rb`](examples/04_consumer_group.rb) shows this, including turning SIGTERM into an
-`Interrupt`.
-
-**Topics.** Topics are not auto-created. See [Admin](docs/admin.md) to create, list and delete them.
-
-[`examples/README.md`](examples/README.md) walks through runnable examples: producer, manual and group consumers,
-the processor, a consume-transform-produce pipeline and a small benchmark.
+Every client must run inside `Sync` (a reactor), and Ctrl-C needs a small `rescue`; see
+[Getting started](docs/getting-started.md). Topics are not auto-created, so create them first with the
+[Admin](docs/admin.md) client.
 
 ## Guides
 
-* [Producer](docs/producer.md): A fiber-based producer with batching, Java-compatible partitioning, `acks`, retries and idempotence.
-* [Consumer](docs/consumer.md): A fiber-based consumer: manual partition assignment.
-* [Consumer groups](docs/consumer-groups.md): With `group_id:` the consumer can `subscribe` instead of `assign`.
-* [Processing](docs/processing.md): `Async::Kafka::Processor` (and `Async::Kafka.consume`, the same in one call) is the layer most applications want.
-* [Errors](docs/errors.md): Everything the library raises on its own descends from `Async::Kafka::Error`.
-* [Admin](docs/admin.md): An `Async::Kafka::Admin` creates, lists and deletes topics.
-* [Security](docs/SECURITY.md): TLS and SASL reference.
-* [Optional: async-runner](docs/runner.md): `require "async/kafka/runner"` adds `consume` and `kafka_defaults` to the script DSL of async-runner.
-* [Options](docs/OPTIONS.md): every option of every class, with its default, unit and Java equivalent (generated by `rake docs:options`).
-* [Performance](docs/PERFORMANCE.md): Measurements behind the hot-path changes.
-* [Internals](docs/INTERNALS.md): protocol codecs, record batches, connections, `Cluster` and `Retry` (advanced), sharing a `cluster:` between clients.
-* [Testing](docs/TESTING.md): running the unit and integration tests.
+Using it:
+
+- [Getting started](docs/getting-started.md): set up a broker and write your first producer and consumer.
+- [Producer](docs/producer.md): send messages, wait for delivery, tune batching and partitioning.
+- [Consumer](docs/consumer.md): poll records yourself and manage partitions and offsets by hand.
+- [Consumer groups](docs/consumer-groups.md): share a topic between several consumers and commit offsets.
+- [Processing](docs/processing.md): handle messages with a block, with ordering, concurrency and error handling.
+- [Admin](docs/admin.md): create, list and delete topics from Ruby.
+
+Operating it:
+
+- [Errors](docs/errors.md): which classes the library raises and which ones to retry.
+- [Security](docs/SECURITY.md): connect with TLS and SASL.
+- [Options](docs/OPTIONS.md): every option with its default, unit and Java equivalent.
+- [async-runner](docs/runner.md): run consumers as a multi-instance service.
+- [Performance](docs/PERFORMANCE.md): measurements behind the hot-path changes.
+
+Reference:
+
+- [Internals](docs/INTERNALS.md): codecs, record batches, connections and sharing a `cluster:` between clients.
+- [Testing](docs/TESTING.md): run the unit and integration tests.
+
+## Status
+
+This is work in progress; see [`docs/dev/PLAN.md`](docs/dev/PLAN.md). Not supported yet: cooperative and sticky
+assignors, the new group protocol (KIP-848), and GSSAPI/Kerberos.
+
+## Contributing
+
+Run the tests as described in [`docs/TESTING.md`](docs/TESTING.md) before you open a pull request.
+
+## License
+
+[MIT](LICENSE).
