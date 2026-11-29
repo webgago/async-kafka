@@ -1,10 +1,24 @@
 # Changelog
 
 All notable changes to this project are recorded here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The version in `lib/async/kafka/version.rb` is still
-`0.0.1` and nothing has been published yet, so everything below is under "Unreleased".
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions 0.0.1 and 0.1.0 were never published, so
+0.2.0 is the first release and everything below is part of it. Entries marked "breaking" describe changes relative
+to earlier unpublished drafts, not to a released version.
 
 ## Unreleased
+
+## 0.2.0 (not yet released)
+
+The first release. In short:
+
+- A pure-Ruby Kafka client on fibers: a producer (batching, idempotence, compression, Java-compatible partitioning),
+  a consumer (manual assignment and consumer groups), and a processor that runs a handler per message with ordering,
+  concurrency limits and offset commits.
+- TLS and SASL (PLAIN, SCRAM-SHA-256/512, OAUTHBEARER) with re-authentication, and an `Admin` client for topics.
+- Typed public API (`TopicPartition`, `ConsumerRecord`, serializers) and one error hierarchy under
+  `Async::Kafka::Error` with `transient?`.
+- Per-topic metadata freshness (no 300 s stalls) and hot-path performance work.
+- Documentation split into a short README and guides under `docs/`.
 
 ### Fixed
 
@@ -15,7 +29,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Documentation
 
-- Documentation: README shortened; guides moved to docs/
+- The README is now a short entry point; the details moved into guides under `docs/`.
 
 ### Changed (one runtime for the logger, clock and random source; I-L3)
 
