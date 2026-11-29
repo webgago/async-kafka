@@ -349,7 +349,10 @@ module Async
       def paused = @fetcher.paused
 
       # The partitions that have fetched records waiting for `poll` (no I/O).
-      def buffered_partitions = @fetcher.positions.states.reject {|state| state.buffer.empty?}.map(&:tp)
+      def buffered_partitions = @fetcher.positions.buffered_states.map(&:tp)
+
+      # Is there fetched data waiting in a partition other than `tp`? O(1), unlike `buffered_partitions`.
+      def buffered_besides?(tp) = @fetcher.positions.buffered_besides?(tp)
 
       # Up to `max_records` records, partitions interleaved fairly and each partition in offset order. Waits at
       # most `timeout` seconds for the first record (0 does not wait); returns [] on timeout. Raises the error of

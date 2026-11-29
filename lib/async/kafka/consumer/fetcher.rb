@@ -18,7 +18,7 @@ module Async
       # Tunables of the fetch/buffer layer (the Consumer facade validates and builds it).
       Settings = Data.define(:read_committed, :auto_offset_reset, :fetch_min_bytes, :fetch_max_wait,
         :fetch_max_bytes, :max_partition_fetch_bytes, :max_buffered_bytes, :max_buffered_records, :request_timeout,
-        :retry_backoff, :retry_backoff_max, :metadata_wait, :api_timeout, :clock, :random) do
+        :retry_backoff, :retry_backoff_max, :metadata_wait, :api_timeout, :clock, :random, :connections_max_idle) do
         def isolation_level = read_committed ? 1 : 0
         # Largest per-partition fetch size the consumer will grow to for a batch that did not fit.
         def fetch_size_cap = [fetch_max_bytes, max_partition_fetch_bytes].max
@@ -56,6 +56,7 @@ module Async
           @assignment_version = 0
           @wakeup = Wakeup.new
           @brokers = {}
+          @unused_since = {} # node => since when no assigned partition is led by it (a candidate for eviction)
           @tracker = cluster.metadata_tracker
           @watching = Set.new # the topics this fetcher holds a watch of in the tracker
           @tracker_round = @tracker.subscribe {|topics, error| metadata_round(topics, error)}
@@ -231,17 +232,15 @@ module Async
         def fetchable(node_id, now, rotation)
           return [] if @positions.over_limits?(@settings.max_buffered_bytes, @settings.max_buffered_records)
           cap = @settings.max_partition_fetch_bytes
-          list = @positions.states.select do |s|
-            s.leader == node_id && s.fetchable?(now) && s.buffer.bytes < cap
-          end
+          list = @positions.led_by(node_id).select {|s| s.fetchable?(now) && s.buffer.bytes < cap}
           list.rotate(rotation % [list.size, 1].max)
         end
 
         # Seconds until a partition of `node_id` that is waiting out a backoff may fetch again (nil: nothing is).
         def idle_timeout(node_id, now)
           soonest = nil
-          @positions.states.each do |s|
-            next unless s.leader == node_id && s.fetchable?(Float::INFINITY) && s.backoff_until > now
+          @positions.led_by(node_id).each do |s|
+            next unless s.fetchable?(Float::INFINITY) && s.backoff_until > now
             wait = s.backoff_until - now
             soonest = wait if soonest.nil? || wait < soonest
           end
@@ -275,6 +274,7 @@ module Async
         end
 
         def wake_brokers = @brokers.each_value(&:wake)
+        def broker_nodes = @brokers.keys
 
         def fatal!(error, message: nil)
           return if @fatal || @closed
@@ -305,10 +305,22 @@ module Async
         end
 
         def take(max_records)
+          was_over = over_limits?
           records, touched = @positions.take(max_records)
           touched.each {|state| apply_deferred(state) if state.deferred && state.buffer.empty?}
-          wake_brokers unless touched.empty?
+          wake_after_take(touched, was_over) unless touched.empty?
           records
+        end
+
+        def over_limits? = @positions.over_limits?(@settings.max_buffered_bytes, @settings.max_buffered_records)
+
+        # Room was freed. A broker that stopped because of the global buffer limits is told when they are no longer
+        # hit; otherwise only the brokers of the partitions that were drained can have something new to fetch.
+        def wake_after_take(touched, was_over)
+          return wake_brokers if was_over && !over_limits?
+          nodes = {}
+          touched.each {|state| nodes[state.leader] = true if state.leader}
+          nodes.each_key {|node| @brokers[node]&.wake}
         end
 
         # ---- responses ----
@@ -483,6 +495,7 @@ module Async
           sync_watches
           deadlines = [route(now), start_resets(now)]
           ensure_brokers
+          deadlines << evict_brokers(now)
           wake_brokers
           deadlines.compact.min
         end
@@ -540,10 +553,35 @@ module Async
         end
 
         def ensure_brokers
-          @positions.states.each do |state|
-            node = state.leader or next
+          @positions.leader_nodes.each do |node|
             @brokers[node] ||= BrokerFetcher.new(self, node).start(@root)
           end
+        end
+
+        # Stops the fetch fiber (and closes the connection) of a broker that led none of the assigned partitions for
+        # connections_max_idle seconds, so brokers that came and went do not pile up. Returns when to look again.
+        def evict_brokers(now)
+          return nil if @brokers.empty?
+          ttl = @settings.connections_max_idle
+          leaders = @positions.leader_nodes
+          next_check = nil
+          @brokers.keys.each do |node|
+            if leaders.include?(node)
+              @unused_since.delete(node)
+              next
+            end
+            since = @unused_since[node] ||= now
+            due = since + ttl
+            if now >= due && @brokers[node].idle?
+              @brokers.delete(node).stop
+              @unused_since.delete(node)
+              @cluster.close_owner_connection(node, :fetch, self)
+            else
+              due = now + 1.0 if now >= due # a request is in flight: ask again shortly
+              next_check = due if next_check.nil? || due < next_check
+            end
+          end
+          next_check
         end
 
         # ---- offset resets (a partition without a position) ----

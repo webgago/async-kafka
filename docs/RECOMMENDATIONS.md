@@ -232,7 +232,7 @@ blocks while the queue (callback + handle + report per record) grows without lim
 **Fix:** a bounded queue (`Async::LimitedQueue` sized to `max_buffered_records`), or keep the record's buffer
 space reserved until its callback has been taken off the queue.
 
-#### I-M6. Hot paths rescan everything on each wakeup, and some tables never shrink
+#### I-M6. Hot paths rescan everything on each wakeup, and some tables never shrink (done; see docs/PERFORMANCE.md)
 
 - **Consumer:** `Fetcher#take` wakes every broker fiber on each poll that returns records (`fetcher.rb:310`).
   Each fiber then scans all partition states (`fetchable`, 232-239; `idle_timeout`, 242-250), so a poll costs

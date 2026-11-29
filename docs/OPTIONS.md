@@ -39,6 +39,7 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 | `max_in_flight` | 5 | requests | max.in.flight.requests.per.connection | requests in flight per broker (and, with idempotence, batches per partition) |
 | `retry_ambiguous` | true | true/false |  | retry a request whose outcome is unknown (at least once); false fails those records instead (at most once) |
 | `max_block` | nil (forever) | seconds | max.block.ms | how long `produce` waits for buffer room before BufferFullError |
+| `metadata_max_idle` | 300 | seconds | metadata.max.idle.ms | a topic nothing was produced to for this long is forgotten (its buffer state and metadata renewal are dropped); producing to it again works as for a new topic |
 | `client_id` | "async-kafka-producer" | string | client.id | sent to the brokers in every request |
 | `request_timeout` | 30 | seconds | request.timeout.ms | how long the broker may take to answer a request |
 | `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay between retries (jittered, exponential up to retry_backoff_max) |
@@ -63,6 +64,7 @@ Test hooks (`@api private`): `logger`, `owner_check_interval`, `clock`, `random`
 | `max_partition_fetch_bytes` | 1048576 | bytes | max.partition.fetch.bytes | per partition and request; also the size at which a partition's buffer counts as full. A larger batch makes the consumer ask for more (doubling) before RecordTooLargeError |
 | `max_buffered_bytes` | 67108864 | bytes |  | bound on decoded records not yet returned by poll (an estimate: key + value + headers + 128 per record; soft) |
 | `max_buffered_records` | 50000 | records |  | bound on decoded records not yet returned by poll (soft) |
+| `connections_max_idle` | 600 | seconds | connections.max.idle.ms (here only for brokers that lead none of the assigned partitions) | a broker that led none of the assigned partitions for this long gets its fetch fiber and connection released (they come back if it leads one again) |
 | `api_timeout` | 30 | seconds | default.api.timeout.ms | how long beginning_offsets & co. keep retrying retriable errors |
 | `client_id` | "async-kafka-consumer" | string | client.id | sent to the brokers in every request |
 | `request_timeout` | 30 | seconds | request.timeout.ms | seconds for non-fetch requests (ListOffsets) |

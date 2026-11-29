@@ -6,6 +6,16 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+### Performance and memory (I-M6)
+
+- The Accumulator keeps deadline heaps and a set of leaderless queues instead of scanning every queue on each
+  wakeup; the Processor no longer scans all partitions once per partition while saturated; the consumer indexes
+  partition states by leader and wakes only the broker fibers a poll affected. Numbers: docs/PERFORMANCE.md.
+- New option `Producer` `metadata_max_idle:` (default 300 s): idle topics lose their metadata watch, caches and
+  queues. New option `Consumer` `connections_max_idle:` (default 600 s): fetch fibers and connections of brokers that
+  lead none of the assigned partitions are released.
+- New public `Consumer#buffered_besides?(tp)` (O(1)); `buffered_partitions` no longer scans all partitions.
+
 ### Added
 
 - **Protocol.** Wire primitives and request/response codecs generated from the Apache Kafka 4.0.0 message

@@ -64,6 +64,10 @@ module Async
           doc: "retry a request whose outcome is unknown (at least once); false fails those records instead (at most once)"
         schema.option :max_block, nullable: true, default_label: "nil (forever)", check: Validate::NON_NEGATIVE,
           unit: "seconds", java: "max.block.ms", doc: "how long `produce` waits for buffer room before BufferFullError"
+        schema.option :metadata_max_idle, default: 300, check: Validate::POSITIVE, unit: "seconds",
+          java: "metadata.max.idle.ms",
+          doc: "a topic nothing was produced to for this long is forgotten (its buffer state and metadata renewal are dropped); " \
+            "producing to it again works as for a new topic"
         schema.option :client_id, default: "async-kafka-producer", unit: "string", java: "client.id",
           doc: "sent to the brokers in every request"
         schema.option :logger, default: Console, api_private: true, doc: "receives warnings and info lines"
@@ -81,7 +85,7 @@ module Async
         :max_buffered_bytes, :max_request_bytes, :retries, :delivery_timeout, :request_timeout, :compression,
         :partitioner, :max_in_flight, :partition_limit, :retry_backoff, :retry_backoff_max, :retry_ambiguous,
         :max_block, :metadata_wait, :clock, :random, :backoff, :owner_check_interval, :value_serializer,
-        :key_serializer) do
+        :key_serializer, :metadata_max_idle) do
         # `Producer.new`'s own options (those of OPTIONS), validated and with their defaults.
         def self.build(**given) = from_resolved(OPTIONS.resolve(given))
 
@@ -91,7 +95,7 @@ module Async
           options => {acks:, idempotent:, linger:, max_batch_bytes:, max_buffered_records:, max_buffered_bytes:,
             max_request_bytes:, retries:, delivery_timeout:, request_timeout:, compression:, max_in_flight:,
             retry_backoff:, retry_backoff_max:, retry_ambiguous:, max_block:, metadata_wait:, clock:, random:,
-            owner_check_interval:, value_serializer:, key_serializer:, logger:}
+            owner_check_interval:, value_serializer:, key_serializer:, logger:, metadata_max_idle:}
           acks_given = !ACKS_UNSET.equal?(acks)
           acks = :all unless acks_given
           wire_acks = ACKS.fetch(acks)
@@ -112,7 +116,7 @@ module Async
             max_block: max_block, metadata_wait: metadata_wait, clock: clock, random: random,
             backoff: Retry::Backoff.new(initial: retry_backoff, maximum: retry_backoff_max, random: random),
             owner_check_interval: owner_check_interval, value_serializer: value_serializer,
-            key_serializer: key_serializer)
+            key_serializer: key_serializer, metadata_max_idle: metadata_max_idle)
         end
 
         # Mirrors ProducerConfig of Apache Kafka 4.0.0. `idempotent: false` is never checked. Otherwise, in this

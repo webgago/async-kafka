@@ -523,7 +523,7 @@ module Async
           return if part.queued < @max_lane
           # pausing drops the partition's fetch buffer and refetching costs a round trip: only worth it when another
           # partition has fetched records that wait for room in the queue
-          return unless @consumer.buffered_partitions.any? {|tp| tp != part.tp}
+          return unless @consumer.buffered_besides?(part.tp)
         end
         part.paused = true
         @consumer.pause(part.tp)
