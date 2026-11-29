@@ -401,7 +401,7 @@ internals before anything they would call.
 - State the reactor requirement (`Sync do ... end`) once, up front. Move the async-runner Gemfile details under
   "Optional".
 - Add an install line, the supported Ruby version (3.3+) and the supported broker versions.
-- The "Try it" section and [`examples/README.md`](../examples/README.md) are a first step.
+- The "Try it" section and [`examples/README.md`](../../examples/README.md) are a first step.
 
 ```ruby
 require "async/kafka"

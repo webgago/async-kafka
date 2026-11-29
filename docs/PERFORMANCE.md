@@ -1,6 +1,6 @@
 # Performance notes
 
-Measurements behind the hot-path changes of I-M6, I-M7 and I-M8 (docs/RECOMMENDATIONS.md). The I-M6 numbers come
+Measurements behind the hot-path changes of I-M6, I-M7 and I-M8 (docs/dev/RECOMMENDATIONS.md). The I-M6 numbers come
 first, the encode and decode numbers (I-M7, I-M8) start at "Encode and decode". Machine: one Mac, Ruby 3.4.7, one local
 Kafka 4.0.0 broker in Docker (so nothing here measures a multi-broker cluster), quiet machine, nothing else running.
 Rule used: a change was kept only when a macro or micro measurement showed a gain.

@@ -34,7 +34,7 @@ docker compose -f examples/docker-compose.yml up -d --wait
 | `07_benchmark.rb` | Rough produce/consume throughput on your machine (`COUNT`, `SIZE`, `COMPRESSION`). |
 | `08_codec_benchmark.rb` | Record batch build/decode, CRC-32C and framing micro-benchmark; no broker needed. |
 | `consume_standalone.rb` | The processor in its smallest form, with SIGTERM handling. |
-| `consume.rb` | The same as an [async-runner](https://github.com/webgago/async-runner) script (multi-process, needs the optional `runner` bundle group, see the [main README](../README.md#optional-async-runner)). |
+| `consume.rb` | The same as an [async-runner](https://github.com/webgago/async-runner) script (multi-process, needs the optional `runner` bundle group, see the [runner guide](../docs/runner.md)). |
 
 ```sh
 bundle exec ruby examples/01_setup_topics.rb
