@@ -8,8 +8,11 @@ module Async
     #
     #   CRC32C.checksum("56789", CRC32C.checksum("1234")) == CRC32C.checksum("123456789") # => true
     #
-    # The default implementation is table-driven "slice-by-8" in pure Ruby. To use a native implementation
-    # later, assign a callable taking (string, crc) to `CRC32C.implementation=`; it is never required here.
+    # The default implementation is table-driven "slice-by-8" in pure Ruby. When the `digest-crc` gem (a C extension,
+    # about 15 times faster) is installed, it is picked up automatically at load time: this gem lists no
+    # dependency on it, you add `gem "digest-crc"` to your own Gemfile. Set ASYNC_KAFKA_PURE_CRC32C=1 to keep the
+    # pure Ruby version even then. Any other implementation can be plugged in by assigning a callable taking
+    # (string, crc) to `CRC32C.implementation=` (nil restores pure Ruby).
     module CRC32C
       POLYNOMIAL = 0x82F63B78
 
@@ -34,9 +37,37 @@ module Async
       # Input is unpacked in pieces of this many bytes to bound the temporary Array.
       CHUNK = 64 * 1024
 
+      # Environment variable that disables the automatic use of a native implementation.
+      FORCE_PURE_ENV = "ASYNC_KAFKA_PURE_CRC32C"
+
       class << self
         # Optional hook for an accelerated implementation: a callable (string, crc) -> Integer.
         attr_accessor :implementation
+
+        # A callable backed by an installed native CRC-32C (the `digest-crc` gem's `digest/crc32c`), or nil when there is
+        # none. A library that answers the check value "123456789" wrongly is not used. A non-zero starting `crc`
+        # (incremental use) goes through the pure version, so the callable accepts the same arguments as `checksum`.
+        def detect_native
+          require "digest/crc32c"
+          native = ::Digest::CRC32c
+          return nil unless native.respond_to?(:checksum) && native.checksum("123456789") == 0xE3069283
+          ->(string, crc) { crc.zero? ? native.checksum(string) : pure(string, crc) }
+        rescue LoadError, NameError, NoMethodError, TypeError
+          nil
+        end
+
+        # The implementation in use: :native (picked up automatically), :custom (assigned) or :pure.
+        def implementation_name
+          return :pure if implementation.nil?
+          implementation.equal?(@detected) ? :native : :custom
+        end
+
+        # Installs what `detect_native` finds unless FORCE_PURE_ENV is set; called once when this file loads.
+        def autodetect!
+          return if ENV[FORCE_PURE_ENV].to_s.strip.then {|v| !v.empty? && v != "0"}
+          @detected = detect_native
+          self.implementation ||= @detected
+        end
 
         def checksum(string, crc = 0)
           return implementation.call(string, crc) if implementation
@@ -77,5 +108,7 @@ module Async
         end
       end
     end
+
+    CRC32C.autodetect!
   end
 end
