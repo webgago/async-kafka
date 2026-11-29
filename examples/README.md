@@ -33,7 +33,7 @@ docker compose -f examples/docker-compose.yml up -d --wait
 | `06_pipeline.rb` | Consume -> transform -> produce: running totals per customer published to `order-totals`, at-least-once. |
 | `07_benchmark.rb` | Rough produce/consume throughput on your machine (`COUNT`, `SIZE`, `COMPRESSION`). |
 | `consume_standalone.rb` | The processor in its smallest form, with SIGTERM handling. |
-| `consume.rb` | The same as an [async-runner](https://github.com/webgago/async-runner) script (multi-process, needs the optional `runner` bundle group, see the main README). |
+| `consume.rb` | The same as an [async-runner](https://github.com/webgago/async-runner) script (multi-process, needs the optional `runner` bundle group, see the [main README](../README.md#optional-async-runner)). |
 
 ```sh
 bundle exec ruby examples/01_setup_topics.rb
