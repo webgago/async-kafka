@@ -31,7 +31,8 @@ module Async
       #
       # A transient failure (see Error#transient?) is retried quietly. Any other failure is retried too (with the
       # same backoff, which grows to its maximum), but is also handed to the callers waiting for the round that
-      # failed: `wait` raises it. Everything the tracker needs from outside is injected: `fetch` (called with the
+      # failed: `wait` raises it. `subscribe` observes every round, successful or not. Everything the tracker needs
+      # from outside is injected: `fetch` (called with the
       # topics of a round, in the refresher fiber), `clock`, `backoff` (which carries the random source) and `logger`.
       class MetadataTracker
         MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
@@ -61,6 +62,9 @@ module Async
           @retry_at = 0 # no round before this time (backoff)
           @failed_through = 0 # the last round whose failure was not transient and not yet followed by a success
           @failed_error = nil
+          @last_error = nil # the error of the last failed round, transient or not
+          @last_failed_round = 0
+          @subscribers = []
           @in_flight = nil
           @dirty = false
           @closed = false
@@ -128,16 +132,35 @@ module Async
 
         # Blocks until `epoch` is reached; true then. False when `timeout` seconds pass first. Raises the error of a
         # failed round (not a transient one) that `epoch` was waiting for, and ClosedError when the tracker closes.
-        def wait(epoch, timeout: nil)
-          reached = Waiting.wait(@progress, timeout) {epoch <= @completed || @closed || (@failed_error && epoch <= @failed_through)}
+        # With `until_failure: true` it also returns false as soon as a round numbered `epoch` or later has failed
+        # (whatever the error), for a caller that wants one attempt and not the tracker's retries; see #last_error.
+        def wait(epoch, timeout: nil, until_failure: false)
+          reached = Waiting.wait(@progress, timeout) do
+            epoch <= @completed || @closed || (@failed_error && epoch <= @failed_through) ||
+              (until_failure && epoch <= @last_failed_round)
+          end
           return false unless reached
           return true if epoch <= @completed
           raise @failed_error if @failed_error && epoch <= @failed_through
-          raise ClosedError, "metadata tracker closed"
+          raise ClosedError, "metadata tracker closed" if @closed
+          false
         end
 
-        # The error of the last failed round, nil after a round succeeded.
-        def last_error = @failed_error
+        # The error of the last failed round (transient or not), nil after a round succeeded.
+        def last_error = @last_error
+
+        # Calls the block as `block.call(topics, error)` after every round, in the refresher fiber: `error` is nil
+        # when the round succeeded (its metadata is then in the cluster's cache). A block that raises is logged and
+        # does not stop the tracker. Returns the block, for #unsubscribe.
+        def subscribe(&block)
+          @subscribers << block
+          block
+        end
+
+        def unsubscribe(block)
+          @subscribers.delete(block)
+          self
+        end
 
         # Stops the refresher; waiters get ClosedError.
         def close
@@ -227,15 +250,26 @@ module Async
             @started_epoch[topic] = epoch
           end
           @in_flight = topics
+          error = nil
           begin
             @fetch.call(topics)
           rescue StandardError => e
+            error = e
             round_failed(topics, previous, epoch, e)
           else
             round_succeeded(topics, started, epoch)
           ensure
             @in_flight = nil
             @progress.signal
+          end
+          notify(topics, error)
+        end
+
+        def notify(topics, error)
+          @subscribers.dup.each do |subscriber|
+            subscriber.call(topics, error)
+          rescue StandardError => e
+            @logger.warn(self, "metadata tracker subscriber raised", e)
           end
         end
 
@@ -245,6 +279,7 @@ module Async
           @failures = 0
           @retry_at = 0
           @failed_error = nil
+          @last_error = nil
         end
 
         # Nothing was fetched, so the round covers no request: the topics are as they were before it began, and are
@@ -259,6 +294,8 @@ module Async
           @failures += 1
           @retry_at = @clock.call + @backoff.delay(@failures)
           @logger.debug(self, "metadata refresh failed", error)
+          @last_error = error
+          @last_failed_round = epoch
           unless error.is_a?(Error) && error.transient?
             @failed_error = error
             @failed_through = epoch

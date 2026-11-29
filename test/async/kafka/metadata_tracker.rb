@@ -6,7 +6,7 @@ require "async/kafka"
 
 describe "Async::Kafka::Cluster::MetadataTracker" do
   let(:tracker_class) {Async::Kafka::Cluster::MetadataTracker}
-  let(:quiet) {Class.new {def debug(*) = nil}.new}
+  let(:quiet) {Class.new {def debug(*) = nil; def warn(*) = nil}.new}
 
   # A settable clock.
   let(:clock_class) do
@@ -274,6 +274,73 @@ describe "Async::Kafka::Cluster::MetadataTracker" do
       tracker.close
       expect {outcome.wait}.to raise_exception(Async::Kafka::ClosedError)
       expect {tracker.stale!(["a"])}.to raise_exception(Async::Kafka::ClosedError)
+    end
+  end
+
+  it "tells subscribers the topics and the error of every round, successful or failed" do
+    Sync do
+      fetch, = recording(->(_topics, n) {raise Async::Kafka::NoBrokerAvailableError.new([]) if n == 1})
+      backoff = Async::Kafka::Retry::Backoff.new(initial: 0.02, maximum: 0.02, jitter: 0)
+      tracker = build(fetch, backoff: backoff)
+      seen = []
+      subscriber = tracker.subscribe {|topics, error| seen << [topics.sort, error&.class]}
+      expect(tracker.wait(tracker.stale!(%w[b a]), timeout: 2)).to be == true
+      expect(seen).to be == [[%w[a b], Async::Kafka::NoBrokerAvailableError], [%w[a b], nil]]
+      tracker.unsubscribe(subscriber)
+      tracker.wait(tracker.stale!(["a"]), timeout: 2)
+      expect(seen.size).to be == 2
+      tracker.close
+    end
+  end
+
+  it "keeps running rounds when a subscriber raises" do
+    Sync do
+      fetch, = recording
+      tracker = build(fetch)
+      tracker.subscribe {|*| raise "subscriber bug"}
+      expect(tracker.wait(tracker.stale!(["a"]), timeout: 2)).to be == true
+      expect(tracker.wait(tracker.stale!(["a"]), timeout: 2)).to be == true
+      tracker.close
+    end
+  end
+
+  it "remembers the error of a transient failure in last_error, though no waiter is given it" do
+    Sync do
+      gate = Async::Queue.new
+      fetch, = recording(->(_topics, n) {n == 1 ? raise(Async::Kafka::NoBrokerAvailableError.new([])) : gate.pop})
+      backoff = Async::Kafka::Retry::Backoff.new(initial: 0.01, maximum: 0.01, jitter: 0)
+      tracker = build(fetch, backoff: backoff)
+      expect(tracker.wait(tracker.stale!(["a"]), timeout: 0.1)).to be == false
+      expect(tracker.last_error).to be_a(Async::Kafka::NoBrokerAvailableError)
+      tracker.close
+    end
+  end
+
+  it "returns false from wait(until_failure: true) when the round that was asked for fails, however transient" do
+    Sync do
+      fetch, = recording(->(_topics, _n) {raise Async::Kafka::NoBrokerAvailableError.new([])})
+      backoff = Async::Kafka::Retry::Backoff.new(initial: 5, maximum: 5, jitter: 0)
+      tracker = build(fetch, backoff: backoff)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      expect(tracker.wait(tracker.stale!(["a"]), until_failure: true)).to be == false
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+      expect(tracker.last_error).to be_a(Async::Kafka::NoBrokerAvailableError)
+      tracker.close
+    end
+  end
+
+  it "does not count the failure of an earlier round for wait(until_failure: true)" do
+    Sync do
+      gate = Async::Queue.new
+      fetch, = recording(->(_topics, n) {n == 1 ? (gate.pop; raise(Async::Kafka::NoBrokerAvailableError.new([]))) : nil})
+      backoff = Async::Kafka::Retry::Backoff.new(initial: 0.01, maximum: 0.01, jitter: 0)
+      tracker = build(fetch, backoff: backoff)
+      tracker.stale!(["a"])
+      settle
+      epoch = tracker.stale!(["b"]) # round 2: asked for while round 1 is in flight
+      gate.push(true) # round 1 fails; round 2 (a and b together) succeeds
+      expect(tracker.wait(epoch, until_failure: true, timeout: 2)).to be == true
+      tracker.close
     end
   end
 
