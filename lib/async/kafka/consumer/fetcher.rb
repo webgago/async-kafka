@@ -222,6 +222,7 @@ module Async
           # Nothing can drain the buffers any more; do not keep the payloads alive with the closed consumer.
           @positions.states.each {|state| state.buffer.clear}
           @offsets.close
+          @cluster.close_owner_connections(self) # the Fetch connections (see BrokerFetcher)
           @events.notify
         end
 

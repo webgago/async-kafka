@@ -55,7 +55,7 @@ module Async
           entries = states.map {|s| Entry.new(s, s.token, s.fetch_offset, s.fetch_size)}
           sent_at = @fetcher.clock
           begin
-            connection = @fetcher.cluster.connection(@node_id, purpose: :fetch)
+            connection = @fetcher.cluster.connection(@node_id, purpose: :fetch, owner: @fetcher)
             version = connection.version_for(FETCH)
             response = connection.request(build_request(entries), version: version)
           rescue UnsupportedVersionError => e
