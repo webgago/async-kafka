@@ -1,0 +1,97 @@
+# Security
+
+Reference for the TLS and SASL options. The README has the short version.
+
+All four Kafka security protocols work for `Cluster`, `Producer`, `Consumer`, `Async::Kafka.consume`/`Processor` and the
+async-runner `consume`/`kafka_defaults` helpers: `:plaintext` (default), `:ssl`, `:sasl_plaintext` and `:sasl_ssl`,
+with the SASL mechanisms PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER, including re-authentication
+(KIP-368). **GSSAPI/Kerberos is not supported**, and neither are SASL delegation tokens.
+
+The options are the same everywhere (they travel through `**cluster_options`), inline or as one prebuilt object (every option of every class, with its default, unit and Java equivalent, is listed in [OPTIONS.md](OPTIONS.md)):
+
+```ruby
+# TLS only (the broker's certificate must chain to a CA you trust)
+Async::Kafka::Producer.new(bootstrap_servers: "broker:9093",
+  security_protocol: :ssl, ssl: {ca_file: "/etc/kafka/ca.pem"})
+
+# SASL_SSL with SCRAM; the password may be a callable, resolved on every (re)authentication
+Async::Kafka::Consumer.new(bootstrap_servers: "broker:9095", group_id: "billing",
+  security_protocol: :sasl_ssl,
+  ssl: {ca_file: "/etc/kafka/ca.pem"},
+  sasl: {mechanism: :scram_sha_512, username: "billing", password: -> {File.read("/run/secrets/kafka-pw").strip}})
+
+# SASL_PLAINTEXT with PLAIN (credentials cross the network in clear: only on a trusted network)
+sasl = {mechanism: :plain, username: "app", password: ENV.fetch("KAFKA_PASSWORD")}
+Async::Kafka::Producer.new(bootstrap_servers: "broker:9094", security_protocol: :sasl_plaintext, sasl: sasl)
+
+# OAUTHBEARER: the callable returns the JWT (a String, or Token.new(value:, extensions: {...}))
+Async::Kafka.consume(["orders"], bootstrap_servers: "broker:9095", group_id: "billing", commit: :message,
+  security_protocol: :sasl_ssl, ssl: {ca_file: "/etc/kafka/ca.pem"},
+  sasl: {mechanism: :oauthbearer, token: -> {token_cache.fetch}, extensions: {"traceId" => "x"}}) {|m| handle(m)}
+
+# Mutual TLS (the client certificate is the identity)
+ssl = {ca_file: "ca.pem", cert_file: "client.crt", key_file: "client.key", key_password: -> {read_secret}}
+
+# One prebuilt, immutable, validated object shared by a pool, a producer and consumers
+security = Async::Kafka::Security.new(protocol: :sasl_ssl, ssl: ssl, sasl: sasl)
+cluster  = Async::Kafka::Cluster.new(bootstrap_servers: "broker:9095", security: security)
+producer = Async::Kafka::Producer.new(cluster: cluster)
+```
+
+With async-runner: `kafka_defaults bootstrap_servers: "...", security_protocol: :sasl_ssl, ssl: {...}, sasl: {...}`
+(or the same keywords on `consume`).
+
+**Options.** `security_protocol:` is `:plaintext`, `:ssl`, `:sasl_plaintext` or `:sasl_ssl`. `ssl:` (only with an SSL
+protocol; `ssl: {}` means the system trust store, no client certificate) takes `ca_file`, `ca_path`, `cert_file` +
+`key_file` (+ `key_password`, a String or callable), `verify` (default true; only `true` or `false` are accepted, `nil` or anything else raises `ConfigError` instead of turning verification off), `hostname_verification` (default true),
+`min_version` (`:TLS1_2` default, or `:TLS1_3`), `ciphers`, and `ssl_context` (a ready `OpenSSL::SSL::SSLContext`
+replaces all the others except `hostname_verification`, which also applies to it when it has `verify_hostname` set; it stays your
+object, is not copied, frozen or changed, and its live `verify_mode` decides whether the broker is verified). `sasl:` (required with a SASL protocol) takes `mechanism`,
+`username`/`password`/`authzid` (PLAIN, SCRAM; OAUTHBEARER rejects all three), `token`/`extensions` (OAUTHBEARER; the extensions of a returned `Token`
+are validated like these, and the configuration keeps frozen copies), and `scram_min_iterations` (default 4096) and
+`scram_max_iterations` (default 1_000_000, at most 2**31-1): a SCRAM server that asks for a count outside the range
+is refused before the key derivation runs, which would otherwise block the process. Contradictory combinations raise `Async::Kafka::ConfigError` (SASL options with a non-SASL protocol,
+SSL options with `:plaintext`, unknown mechanism or option, missing credentials). `verify: false` is allowed and logs
+a warning when the configuration is built; so does `hostname_verification: false`.
+
+**Truststore.** Point `ca_file:` at the PEM file with your CA (several certificates in one file are fine) or
+`ca_path:` at an OpenSSL hashed directory. With neither, the system store (OpenSSL's default paths) is used. A Java
+truststore (`truststore.jks`/`.p12`) is not read: export the CA with
+`keytool -exportcert -rfc -alias ca -keystore truststore.p12 > ca.pem`.
+
+**Host name verification** checks the certificate against the host name the client actually dials: the bootstrap
+host for bootstrap connections, the advertised `host:port` from the metadata for every other broker. Names match
+`DNS` SANs (wildcards included) and IP addresses match `IP` SANs; SNI is sent for names, not for IP literals.
+Advertised listeners must therefore carry names your certificates cover. A failure raises `Async::Kafka::TlsError`
+(not a `ConnectionError`, so producers and consumers surface it instead of retrying).
+
+**Authentication errors.** A rejected login raises `Async::Kafka::AuthenticationError` (`mechanism`, `host`, `port`,
+`code`, the broker's `server_message`; never the secret). It is not retriable: `produce`/`poll`/`commit` raise it, a
+producer batch fails with it. A mechanism the broker did not enable lists the ones it did. SCRAM verifies the server
+signature (a server that does not know the password is refused) and refuses fewer than `scram_min_iterations`.
+Non-ASCII passwords and user names are sent as UTF-8 without SASLprep: a String in another encoding (say ISO-8859-1)
+is transcoded, a binary String is taken to hold UTF-8 bytes, and text that is invalid in its encoding is refused. OAUTHBEARER never caches: `token:` is called on every
+(re)authentication, which is how you refresh; getting the token (OIDC, client credentials) is the application's job.
+Authorization failures (`TOPIC_/GROUP_/CLUSTER_/TRANSACTIONAL_ID_AUTHORIZATION_FAILED`) are non-retriable
+`Async::Kafka::Errors::*` errors from `produce`, `poll`, `commit` and the Processor.
+
+**Mismatches.** A TLS client against a plaintext listener, or a plaintext client against a TLS listener, fails fast
+with `Async::Kafka::SecurityProtocolMismatchError` (a `ConnectionError`, because a restarting broker looks the same)
+whose message names the likely misconfiguration. A TLS 1.3 broker that rejects the client certificate does so after
+the handshake, with a certificate alert (`certificate required`, `bad certificate`, ...): while the connection is
+being set up that is raised as a non-retriable `Async::Kafka::TlsError` naming the client certificate, for every caller
+of that connection attempt and for later ones. Only an early EOF or reset right after the handshake (the listener may
+simply not be TLS, or it dropped the connection without an alert) keeps the retriable
+`SecurityProtocolMismatchError` hint that mentions mutual TLS.
+
+**Re-authentication (KIP-368).** When the broker announces a session lifetime (`connections.max.reauth.ms`) the
+connection re-authenticates in place at 85-95% of it: requests in flight finish first, new requests wait in arrival
+order and are sent in that order afterwards (idempotent ordering and group requests stay in order), and
+SaslHandshake/SaslAuthenticate bypass the queue. A failed re-authentication closes the connection; waiting requests
+fail with a retriable `ConnectionClosedError`, and the next attempt dials and authenticates from scratch. A long
+backlog is released in chunks: once the next re-authentication is due the release pauses, what was released finishes,
+the connection authenticates again, and the rest follows, so a replay never runs past the session lifetime.
+
+Never logged: passwords, tokens, key passwords. `inspect`/`to_s` of the configuration show `[FILTERED]`.
+Not supported: GSSAPI, delegation tokens, SASL extensions other than OAUTHBEARER's, certificate or credential reload
+for TLS contexts while running (build a new `Security`/client), CRL/OCSP checks beyond what OpenSSL does by default.

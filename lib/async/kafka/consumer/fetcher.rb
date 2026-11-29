@@ -541,7 +541,8 @@ module Async
           end
           code = Errors::Code::UNKNOWN_TOPIC_OR_PARTITION if code.zero?
           state.error = Errors.exception_for(code, "#{state} is not available (no leader after " \
-            "#{@settings.metadata_wait}s; does the topic exist? the consumer never auto-creates topics)")
+            "#{@settings.metadata_wait}s; does the topic exist? the consumer never auto-creates topics: create it first, " \
+            "e.g. with Async::Kafka::Admin#create_topic)")
           state.unavailable_since = now
           @events.notify
         end

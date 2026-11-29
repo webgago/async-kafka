@@ -48,7 +48,7 @@ Tooling quirks that cost time:
 - Integration tests need a real broker and are inert unless `KAFKA_BOOTSTRAP` is set: `docker compose up -d`, then
   `bundle exec rake test:integration`; `rake test:integration:security` (needs
   `test/integration/security/up.sh DIR` and `KAFKA_SECURITY_DIR=DIR`); `rake test:integration:restart` restarts the
-  broker container. `README.md` section "Tests" documents the environment variables in full.
+  broker container. `docs/TESTING.md` documents the environment variables in full.
 - The Rake tasks only auto-discover the local Compose container when `KAFKA_BOOTSTRAP` is `localhost:9092`;
   otherwise `KAFKA_CONTAINER` must be set (so a remote broker is never mixed up with the local container).
 - On a shared development machine: give Compose an explicit project name (`COMPOSE_PROJECT_NAME=asynckafka-it`) and

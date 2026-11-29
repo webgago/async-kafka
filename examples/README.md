@@ -34,7 +34,7 @@ docker compose -f examples/docker-compose.yml up -d --wait
 | `07_benchmark.rb` | Rough produce/consume throughput on your machine (`COUNT`, `SIZE`, `COMPRESSION`). |
 | `08_codec_benchmark.rb` | Record batch build/decode, CRC-32C and framing micro-benchmark; no broker needed. |
 | `consume_standalone.rb` | The processor in its smallest form, with SIGTERM handling. |
-| `consume.rb` | The same as an [async-runner](https://github.com/webgago/async-runner) script (multi-process, needs the optional `runner` bundle group, see the main README). |
+| `consume.rb` | The same as an [async-runner](https://github.com/webgago/async-runner) script (multi-process, needs the optional `runner` bundle group, see the [main README](../README.md#optional-async-runner)). |
 
 ```sh
 bundle exec ruby examples/01_setup_topics.rb
@@ -75,5 +75,4 @@ docker compose -f examples/docker-compose.yml down -v          # stops the broke
 * Ctrl-C raises `Interrupt` in the reactor: the consumer and the processor shut down gracefully (handlers finish,
   offsets are committed, the group is left) and the scripts rescue the `Interrupt` outside `Sync`. They also turn
   SIGTERM into an `Interrupt`, because Ruby's default SIGTERM exits without that shutdown.
-* `support.rb` holds the bootstrap address and a `create_topics` helper built on the low-level
-  `Cluster#request`; the gem has no admin API yet.
+* `support.rb` holds the bootstrap address and a `create_topics` helper built on `Async::Kafka::Admin`.
