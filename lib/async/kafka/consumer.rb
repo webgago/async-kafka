@@ -125,6 +125,14 @@ module Async
       # enable_auto_commit, auto_commit_interval::  see above
       # leave_on_close::            send LeaveGroup on close (default: true, false for static members)
       # close_timeout::             seconds `close` may spend on callbacks, the final commit and LeaveGroup
+      # key_deserializer, value_deserializer::  callables taking the bytes of a (non-nil) key / value; what they return
+      #                             is the record's `key` / `value`, the bytes stay in `raw_key` / `raw_value`. Default
+      #                             none: records carry binary Strings. When one raises, `poll` returns the records
+      #                             before it and then raises DeserializationError (naming topic, partition, offset) without
+      #                             consuming the failing record: the position of its partition (and of every partition with
+      #                             records after it in that batch) is rewound to the first undelivered record, so the
+      #                             error repeats until the caller `seek`s past it. (A Processor handles it per record, see
+      #                             its on_error.)
       # owner_check_interval::      seconds between checks that the task that created the consumer is still alive; when
       #                             it was stopped (or ended) without `close` the consumer stops all its fibers and
       #                             connections by itself (a group member without LeaveGroup)
@@ -136,10 +144,15 @@ module Async
         group_instance_id: nil, session_timeout: 45, heartbeat_interval: 3, rebalance_timeout: 300,
         max_poll_interval: :default, partition_assignors: DEFAULT_ASSIGNORS, enable_auto_commit: true,
         auto_commit_interval: 5, leave_on_close: nil, close_timeout: 10, owner_check_interval: 1.0,
-        **cluster_options)
+        key_deserializer: nil, value_deserializer: nil, **cluster_options)
         unless Async::Task.current?
           raise ReactorRequiredError, "Async::Kafka::Consumer must be created inside an Async reactor (Sync { ... })"
         end
+        {key_deserializer: key_deserializer, value_deserializer: value_deserializer}.each do |name, callable|
+          raise ConfigError, "#{name} must respond to #call (got #{callable.inspect})" unless callable.nil? || callable.respond_to?(:call)
+        end
+        @key_deserializer = key_deserializer
+        @value_deserializer = value_deserializer
         raise ConfigError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
         raise ConfigError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
 
@@ -400,7 +413,8 @@ module Async
           max_records.is_a?(Integer) && max_records.positive?
         check_open!
         @member&.polled!
-        @fetcher.poll(timeout, max_records)
+        records = @fetcher.poll(timeout, max_records)
+        @key_deserializer || @value_deserializer ? deserialize_records(records) : records
       end
 
       # Yields each non-empty poll result (an Array of records) until the consumer is closed.
@@ -434,14 +448,14 @@ module Async
       def beginning_offsets(partitions) = lookup_offsets(partitions, Offsets::EARLIEST).transform_values(&:offset)
       def end_offsets(partitions) = lookup_offsets(partitions, Offsets::LATEST).transform_values(&:offset)
 
-      # {TopicPartition => timestamp (ms)} -> {TopicPartition => OffsetAndTimestamp(offset:, timestamp:, leader_epoch:)}: the earliest
+      # {TopicPartition => timestamp (a Time or Integer ms)} -> {TopicPartition => OffsetAndTimestamp(offset:, timestamp:, leader_epoch:)}: the earliest
       # offset whose timestamp is at or after the given one, nil when there is none.
       def offsets_for_times(timestamps)
         check_open!
         wanted = timestamps.to_h do |tp, ts|
-          raise ArgumentError, "timestamp for #{tp.inspect} must be a non-negative Integer (ms)" unless
-            ts.is_a?(Integer) && ts >= 0
-          [TopicPartition.wrap(tp), ts]
+          ms = ts.is_a?(Integer) || ts.is_a?(Time) ? ConsumerRecord.milliseconds(ts) : nil
+          raise ArgumentError, "timestamp for #{tp.inspect} must be a Time or a non-negative Integer (ms)" unless ms && ms >= 0
+          [TopicPartition.wrap(tp), ms]
         end
         found = @fetcher.offsets.lookup(wanted)
         found.transform_values do |result|
@@ -589,6 +603,22 @@ module Async
         tps = partitions.empty? ? @fetcher.positions.assignment : wrap_all(partitions)
         @fetcher.reset(tps, strategy)
         self
+      end
+
+      # The records with the deserializers applied. On a failure the records from the failing one on are given back
+      # to the fetcher (their partitions are rewound with `seek`), so nothing is lost and nothing is skipped silently.
+      def deserialize_records(records)
+        result = []
+        records.each_with_index do |record, index|
+          result << record.deserialize(key_deserializer: @key_deserializer, value_deserializer: @value_deserializer)
+        rescue DeserializationError => e
+          first = {}
+          records.drop(index).each {|r| first[r.topic_partition] ||= r.offset}
+          first.each {|tp, offset| @fetcher.seek(tp, offset)}
+          raise e if result.empty?
+          return result
+        end
+        result
       end
 
       def lookup_offsets(partitions, timestamp)

@@ -94,6 +94,10 @@ module Async
       # compression::        :none, :gzip or any codec registered in Async::Kafka::Compression
       # partitioner::        see Async::Kafka::Partitioner (default Partitioner::Default.new)
       # max_in_flight::      requests in flight per broker (and, with idempotence, batches per partition)
+      # value_serializer, key_serializer::  callables turning the `value:` / `key:` given to `produce` into a String
+      #                      (e.g. `->(v) {JSON.generate(v)}`); not called for nil (a tombstone stays nil). Default
+      #                      none: values and keys must already be Strings (or nil). An error from the serializer
+      #                      or a non-String result raises ArgumentError naming the serializer.
       # metadata_wait::      seconds `produce` waits for the metadata of a topic it has not seen yet (the refresh
       #                      included; the first attempt always runs, so 0 means a single attempt)
       def initialize(bootstrap_servers: nil, cluster: nil, client_id: "async-kafka-producer", acks: ACKS_UNSET,
@@ -102,12 +106,17 @@ module Async
         retries: INT32_MAX, delivery_timeout: 120, request_timeout: 30, compression: :none, partitioner: nil,
         max_in_flight: 5, retry_backoff: 0.1, retry_backoff_max: 1.0, retry_ambiguous: true, max_block: nil,
         metadata_wait: 60, clock: MONOTONIC_CLOCK, random: Random, logger: Console, owner_check_interval: 1.0,
-        **cluster_options)
+        value_serializer: nil, key_serializer: nil, **cluster_options)
         raise ReactorRequiredError, "Async::Kafka::Producer must be created inside an Async reactor (Sync { ... })" unless
           Async::Task.current?
         raise ConfigError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
         raise ConfigError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
 
+        {value_serializer: value_serializer, key_serializer: key_serializer}.each do |name, callable|
+          raise ConfigError, "#{name} must respond to #call (got #{callable.inspect})" unless callable.nil? || callable.respond_to?(:call)
+        end
+        @value_serializer = value_serializer
+        @key_serializer = key_serializer
         @logger = logger
         acks_given = !ACKS_UNSET.equal?(acks)
         acks = :all unless acks_given
@@ -199,7 +208,8 @@ module Async
       def buffered_records = @accumulator.buffered_records
       def buffered_bytes = @accumulator.buffered_bytes
 
-      # Buffers one record and returns its DeliveryHandle. `value` and `key` are Strings or nil; `headers` is a
+      # Buffers one record and returns its DeliveryHandle. `value` and `key` are Strings or nil (or
+      # whatever the serializers accept, see `value_serializer:`); `headers` is a
       # Hash or an Array of [key, value] pairs; `timestamp` is milliseconds since the epoch or a Time
       # (default: now; between 0 and 2**63 - 1); `partition` bypasses the partitioner. A block, if given, is called with the handle
       # once the record is delivered or failed (in a separate fiber, so it may call `close`).
@@ -213,8 +223,8 @@ module Async
         check_open!
         validate_topic!(topic)
         topic = topic.dup.freeze unless topic.frozen? # the caller may mutate its String after produce returns
-        key = bytes_arg(:key, key)
-        value = bytes_arg(:value, value)
+        key = bytes_arg(:key, serialize(:key, @key_serializer, key))
+        value = bytes_arg(:value, serialize(:value, @value_serializer, value))
         pairs = normalize_headers(headers)
         timestamp = normalize_timestamp(timestamp)
         partition = validate_partition_arg(partition)
@@ -386,9 +396,19 @@ module Async
         end
       end
 
+      def serialize(name, serializer, value)
+        return value if serializer.nil? || value.nil?
+        serializer.call(value)
+      rescue StandardError => e
+        raise ArgumentError, "#{name}_serializer raised #{e.class}: #{e.message}"
+      end
+
       def bytes_arg(name, value)
         return nil if value.nil?
-        raise ArgumentError, "#{name} must be a String or nil (got #{value.class})" unless value.is_a?(String)
+        unless value.is_a?(String)
+          hint = name == :key || name == :value ? "; pass #{name}_serializer: to produce other objects" : ""
+          raise ArgumentError, "#{name} must be a String or nil (got #{value.class})#{hint}"
+        end
         value.frozen? ? value : value.dup.freeze
       end
 
