@@ -2,6 +2,17 @@
 
 require_relative "security_support"
 
+# Echoes the password only in its unpadded Base64url form.
+class EchoUrlSafeSasl < FakeSasl
+  private
+
+  def authenticate(request, state, disconnect)
+    password = request.message.auth_bytes.split("\0", -1).last
+    state.exchange = nil
+    failure(58, "Authentication failed (#{[password].pack("m0").tr("+/", "-_").delete("=")})")
+  end
+end
+
 # A broker that (maliciously or sloppily) echoes the submitted credential in its error text / OAuth challenge.
 class EchoSasl < FakeSasl
   class EchoOAuth
@@ -379,7 +390,17 @@ describe "Async::Kafka SASL" do
       expect(error.message).to be(:include?, "Authentication failed") # the rest of the server text stays useful
     end
 
-    it "does not expose an echoed OAUTHBEARER token through the error challenge" do
+it "does not expose an echoed unpadded Base64url form of the password" do
+    error = FakeBroker.run(topics: {"a" => 1}, sasl: EchoUrlSafeSasl.new(users: sec_users)) do |broker|
+      security = AKS::Security.new(protocol: :sasl_plaintext, sasl: {mechanism: :plain, username: "alice", password: "~~~~"})
+      sec_outcome {sec_connection(broker, security: security).connect}
+    end
+    expect(error).to be_a(AKS::AuthenticationError)
+    [error.message, error.server_message].each {|text| expect(text).not.to be(:include?, "fn5-fg")}
+    expect(error.message).to be(:include?, AKS::Security::Secret::MASK)
+  end
+
+  it "does not expose an echoed OAUTHBEARER token through the error challenge" do
       error = echo_error({mechanism: :oauthbearer, token: -> {"jwt-SECRET-token-123"}})
       expect(error).to be_a(AKS::AuthenticationError)
       expect(error.message).not.to be(:include?, "jwt-SECRET-token-123")

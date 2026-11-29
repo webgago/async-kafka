@@ -111,10 +111,11 @@ module Async
 
           # The secrets this exchange itself sent (already resolved: a callable is not called again), in the forms
           # the library produced: the whole PLAIN/OAUTHBEARER initial response, the password or token inside it,
-          # and their base64 (standard and URL-safe) encodings. A broker that echoes one of them in its error text
-          # or OAuth challenge would otherwise expose it through AuthenticationError#message/#server_message and
-          # the re-authentication warning log. This only catches literal echoes of those exact forms; a broker
-          # that transforms the credential before echoing it is not covered.
+          # and their base64 encodings (standard and URL-safe, padded and unpadded). A broker that
+          # echoes one of them in its error text or OAuth challenge would otherwise expose it through
+          # AuthenticationError#message/#server_message and the re-authentication warning log. This only catches
+          # literal echoes of those exact forms; a broker that transforms the credential before echoing it is not
+          # covered.
           def echoable_secrets(mechanism, initial)
             secret =
               case mechanism
@@ -124,7 +125,7 @@ module Async
             [initial, secret].compact.flat_map do |text|
               plain = text.dup.force_encoding(Encoding::UTF_8)
               encoded = [text].pack("m0")
-              [plain, encoded, encoded.tr("+/", "-_"), encoded.delete("=")]
+              [plain, encoded, encoded.tr("+/", "-_"), encoded.delete("="), encoded.tr("+/", "-_").delete("=")]
             end.reject(&:empty?).uniq.sort_by {|text| -text.bytesize}
           end
 
