@@ -9,6 +9,9 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 
 - `Producer` and `Consumer` also take the `Cluster` options (connection, security and metadata
   settings) and pass them on; they are ignored when `cluster:` is given (that cluster keeps its own settings).
+- `Producer` and `Consumer` (and so `Processor`) take their bootstrap servers from `bootstrap_servers:`, or
+  from `cluster:`, or, when neither is given, from the environment variable `KAFKA_BOOTSTRAP_SERVERS`
+  (`"host:port"` entries, comma separated). `Cluster.new` does not read the environment.
 - `Processor` takes its own options below and passes everything else to the `Consumer` it builds
   (`enable_auto_commit` is owned by the processor and cannot be turned on).
 - There is no `Admin` class yet, so it has no section here.
