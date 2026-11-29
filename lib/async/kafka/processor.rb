@@ -756,9 +756,20 @@ module Async
     # and `processor.run {|message| ...}`. `consume` runs until the surrounding task is stopped (it then shuts down
     # gracefully and re-raises the cancellation) and raises when a handler failed (`on_error: :raise`) or the
     # consumer failed.
+    #
+    # Called outside a reactor, it runs one itself (`Sync`), so the smallest script needs nothing else; Ctrl-C then
+    # shuts the consumer down gracefully (handlers finish, offsets are committed, the group is left) and `consume`
+    # returns nil instead of raising Interrupt. Inside a reactor it runs in the caller's task and Interrupt (and any
+    # other exception) is the caller's to handle.
     def self.consume(topics, **options, &handler)
       raise ArgumentError, "consume needs a block taking the message" unless handler
-      Processor.new(topics, **options).run(&handler)
+      return Processor.new(topics, **options).run(&handler) if Async::Task.current?
+
+      begin
+        Sync {Processor.new(topics, **options).run(&handler)}
+      rescue Interrupt
+        nil
+      end
     end
   end
 end
