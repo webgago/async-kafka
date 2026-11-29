@@ -68,18 +68,12 @@ namespace :test do
       run.call(*ruby, "examples/06_pipeline.rb", env: {"MAX_MESSAGES" => "20"})
       run.call(*ruby, "examples/07_benchmark.rb", env: {"COUNT" => "5000"})
       run.call(*ruby, "examples/08_codec_benchmark.rb")
-      # consume_standalone.rb stops when it handles a message with the value "stop"; put one on the topic (last,
-      # it is not JSON and the examples above parse every value).
-      run.call(*ruby, "-I", "lib", "-e", <<~RUBY)
-        require "async"
-        require "async/kafka"
-        Sync do
-          Async::Kafka::Producer.open(bootstrap_servers: ENV.fetch("KAFKA_BOOTSTRAP_SERVERS", "localhost:\#{ENV.fetch("KAFKA_PORT", "9092")}")) do |producer|
-            producer.produce_sync("orders", "stop", key: "stop")
-          end
-        end
-      RUBY
-      run.call(*ruby, "examples/consume_standalone.rb", env: {"KAFKA_BOOTSTRAP_SERVERS" => ENV.fetch("KAFKA_BOOTSTRAP_SERVERS", "localhost:#{ENV.fetch("KAFKA_PORT", "9092")}")})
+      # consume_standalone.rb turns SIGTERM into a graceful shutdown, so it is stopped like example 04. (A "stop"
+      # record on the shared orders topic would be left behind and break the next run: the examples parse every value
+      # as JSON.)
+      run.call(*ruby, "examples/consume_standalone.rb",
+        env: {"KAFKA_BOOTSTRAP_SERVERS" => ENV.fetch("KAFKA_BOOTSTRAP_SERVERS", "localhost:#{ENV.fetch("KAFKA_PORT", "9092")}")},
+        stop_after: 20)
       if ENV["EXAMPLES_RUNNER"] == "1"
         run.call("bundle", "exec", "async-runner", "run", "--count", "1", "-f", "examples/consume.rb",
           env: {"KAFKA_BOOTSTRAP_SERVERS" => ENV.fetch("KAFKA_BOOTSTRAP_SERVERS", "localhost:#{ENV.fetch("KAFKA_PORT", "9092")}")},
