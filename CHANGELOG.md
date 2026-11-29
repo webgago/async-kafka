@@ -6,6 +6,13 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- **A request sent after a connection's SASL re-authentication deadline is parked, even if the timer fiber is
+  late.** It used to go out on the old session when the timer woke late (GC pause, busy reactor) and the broker
+  could already have expired the session; now the request itself closes the gate, and the timer fiber finds it
+  already closed.
+
 ### Documentation
 
 - Documentation: README shortened; guides moved to docs/
