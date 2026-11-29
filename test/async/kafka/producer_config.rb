@@ -17,7 +17,7 @@ describe "Async::Kafka::Producer::Config" do
      max_message_bytes: nil, max_buffered_records: 50_000, max_buffered_bytes: 64 * 1024 * 1024,
      max_request_bytes: 8_000_000, retries: K::Producer::INT32_MAX, delivery_timeout: 120, request_timeout: 30,
      compression: :none, partitioner: nil, max_in_flight: 5, retry_backoff: 0.1, retry_backoff_max: 1.0,
-     retry_ambiguous: true, max_block: nil, metadata_wait: 60, clock: K::Producer::MONOTONIC_CLOCK,
+     retry_ambiguous: true, max_block: nil, metadata_wait: 60, clock: K::Runtime::CLOCK,
      random: Random, owner_check_interval: 1.0, value_serializer: nil, key_serializer: nil,
      logger: CONFIG_LOG.new}.merge(overrides)
   end
