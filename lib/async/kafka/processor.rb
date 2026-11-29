@@ -728,11 +728,27 @@ module Async
     # A block with two parameters (`|message, processor|`) also gets the Processor, e.g. to `processor.stop`.
     # Returns the processor's stats after a stop (or raises the cancellation when the surrounding task is stopped,
     # after the graceful shutdown), raises when a handler failed (`on_error: :raise`) or the consumer failed.
+    #
+    # Called outside a reactor, it runs one itself (`Sync`), so the smallest script needs nothing else; Ctrl-C then
+    # shuts the consumer down gracefully (handlers finish, offsets are committed, the group is left) and `consume`
+    # returns nil instead of raising Interrupt. Inside a reactor it runs in the caller's task and Interrupt (and any
+    # other exception) is the caller's to handle.
     def self.consume(topics, **options, &handler)
       raise ArgumentError, "consume needs a block taking the message" unless handler
+      return consume_in_reactor(topics, options, handler) if Async::Task.current?
+
+      begin
+        Sync {consume_in_reactor(topics, options, handler)}
+      rescue Interrupt
+        nil
+      end
+    end
+
+    def self.consume_in_reactor(topics, options, handler)
       processor = Processor.new(topics, **options)
       processor.run(&(takes_processor?(handler) ? ->(message) {handler.call(message, processor)} : handler))
     end
+    private_class_method :consume_in_reactor
 
     # Whether the handler declares a second positional parameter (required or optional) for the Processor. Decided
     # from the parameters, not the arity: `proc {|m, processor = nil|}` has arity 1 and `->(m, processor = nil)` -2.
