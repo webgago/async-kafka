@@ -1,6 +1,33 @@
 # Security
 
-Reference for the TLS and SASL options.
+Reference for the TLS and SASL options. Start with the quick example below, then read on for the details.
+
+## Quick example
+
+TLS only, with a broker certificate that chains to your own CA:
+
+```ruby
+Sync do
+  Async::Kafka::Producer.open(bootstrap_servers: "broker:9093",
+    security_protocol: :ssl, ssl: {ca_file: "/etc/kafka/ca.pem"}) do |producer|
+    producer.produce_sync("orders", "payload")
+  end
+end
+```
+
+SASL over TLS with SCRAM:
+
+```ruby
+Sync do
+  Async::Kafka::Producer.open(bootstrap_servers: "broker:9095",
+    security_protocol: :sasl_ssl, ssl: {ca_file: "/etc/kafka/ca.pem"},
+    sasl: {mechanism: :scram_sha_512, username: "billing", password: ENV.fetch("KAFKA_PASSWORD")}) do |producer|
+    producer.produce_sync("orders", "payload")
+  end
+end
+```
+
+## Protocols and mechanisms
 
 All four Kafka security protocols work for `Cluster`, `Producer`, `Consumer`, `Async::Kafka.consume`/`Processor` and the
 async-runner `consume`/`kafka_defaults` helpers: `:plaintext` (default), `:ssl`, `:sasl_plaintext` and `:sasl_ssl`,

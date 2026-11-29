@@ -1,8 +1,29 @@
 # Errors
 
-Everything the library raises on its own descends from `Async::Kafka::Error`, the codec's `Protocol::Error`
-tree included. Two questions cover most handlers: `transient?` (could waiting and trying again get past it?) and,
-for `ConnectionError`, `safe_to_resend?` (did nothing of the request reach the broker?).
+Everything the library raises on its own descends from `Async::Kafka::Error`, including the `Protocol::Error` tree of the
+codec. Read this guide when you decide what your code should rescue and what it should retry.
+
+## Rescuing
+
+```ruby
+begin
+  producer.produce_sync("orders", payload, timeout: 5)
+rescue Async::Kafka::TimeoutError, Async::Kafka::ClosedError
+  # give up or reconnect
+rescue Async::Kafka::Error => error
+  retry if error.transient?
+  raise
+rescue ArgumentError
+  # a malformed topic, header or offset passed to a call (ConfigError is not an ArgumentError)
+end
+```
+
+Two questions cover most handlers:
+
+- `transient?` asks whether waiting and trying again could get past the error.
+- `safe_to_resend?`, on `ConnectionError`, asks whether nothing of the request reached the broker.
+
+## The class tree
 
 ```text
 Async::Kafka::Error
@@ -21,23 +42,21 @@ Async::Kafka::Error
  `- Protocol::Error                DecodeError, EncodeError, UnsupportedVersionError, ...
 ```
 
-`Async::Kafka::TimeoutError` is a module included by `WaitTimeoutError`, `DeliveryTimeoutError` and
-`RequestTimeoutError` (a module, because `RequestTimeoutError` has to stay a `ConnectionError`), so
-`rescue Async::Kafka::TimeoutError` catches all three. Broker error codes also have names:
+## Timeouts
+
+`Async::Kafka::TimeoutError` is a module. `WaitTimeoutError`, `DeliveryTimeoutError` and `RequestTimeoutError` include it,
+so `rescue Async::Kafka::TimeoutError` catches all three. It is a module because `RequestTimeoutError` has to stay a
+`ConnectionError`.
+
+## Broker error codes
+
+Every broker error code has an `Errors::*` class, and the codes have names too:
 `Async::Kafka::Errors::Code::NOT_COORDINATOR` is 16.
 
-```ruby
-begin
-  producer.produce_sync("orders", payload, timeout: 5)
-rescue Async::Kafka::TimeoutError, Async::Kafka::ClosedError
-  # give up or reconnect
-rescue Async::Kafka::Error => error
-  retry if error.transient?
-  raise
-rescue ArgumentError
-  # a malformed topic, header or offset passed to a call (ConfigError is not an ArgumentError)
-end
-```
+## Where errors surface
 
-A protocol error (a record that cannot be encoded, a garbled response) fails only the batch or the partition it
-belongs to; the producer and consumer keep running.
+A protocol error, such as a record that cannot be encoded or a garbled response, fails only the batch or the partition it
+belongs to. The producer and the consumer keep running.
+
+See the [Producer](producer.md#things-to-know), [Consumer](consumer.md#errors-from-poll) and
+[Security](SECURITY.md) guides for the errors each of them raises.
