@@ -3,10 +3,10 @@
 require "openssl"
 require "ipaddr"
 require "socket"
-require "console"
 
 require_relative "../errors"
 require_relative "secret"
+require_relative "../runtime"
 
 module Async
   module Kafka
@@ -43,7 +43,7 @@ module Async
         class Config
           attr_reader :context, :hostname_verification
 
-          def initialize(logger: Console, **options)
+          def initialize(logger: nil, **options)
             unknown = options.keys - KEYS
             raise ConfigError, "unknown ssl: option(s) #{unknown.map(&:inspect).join(", ")}" unless unknown.empty?
             @hostname_verification = options.fetch(:hostname_verification, true)
@@ -57,7 +57,7 @@ module Async
             end
             @context = options[:ssl_context] || build_context(options)
             @summary = summarize(options)
-            warn_insecure(logger)
+            warn_insecure(logger || Runtime::LOGGER)
             freeze
           end
 

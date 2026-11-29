@@ -4,6 +4,9 @@ require "async"
 require "async/condition"
 
 require_relative "errors"
+require_relative "options"
+require_relative "runtime"
+require_relative "validate"
 require_relative "metadata"
 require_relative "connection"
 require_relative "connection_pool"
@@ -21,29 +24,65 @@ module Async
     # retriable error); `metadata_max_age` makes `metadata` refresh on its own.
     class Cluster
       DEFAULT_PORT = 9092
-      MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
       # First Metadata version with allow_auto_topic_creation; older ones cannot ask the broker not to create topics.
       MIN_METADATA_VERSION = 4
 
-      attr_reader :bootstrap_servers, :client_id, :metadata_min_age, :metadata_max_age, :security
+      attr_reader :bootstrap_servers, :client_id, :metadata_min_age, :metadata_max_age, :security, :runtime
+
+      # The options of a Cluster, which the clients pass on (`Producer.new(connect_timeout: 5, ...)`). A Cluster
+      # created by hand takes the same keywords; an unknown one raises ConfigError.
+      OPTIONS = Options::Schema.new("Cluster").tap do |schema|
+        schema.option :client_id, default: "async-kafka", unit: "string", java: "client.id",
+          doc: "sent to the brokers in every request (the Producer and Consumer default it to their own name)"
+        schema.option :connect_timeout, default: 10, check: Validate::POSITIVE, unit: "seconds",
+          java: "socket.connection.setup.timeout.ms", doc: "dialing a broker, including TLS and SASL"
+        schema.option :request_timeout_overhead, default: 10, check: Validate::NON_NEGATIVE, unit: "seconds",
+          doc: "added to a request's own timeout before the connection gives up waiting for the answer"
+        schema.option :max_in_flight, default: 5, check: Validate::POSITIVE_INTEGER, unit: "requests per connection",
+          java: "max.in.flight.requests.per.connection", doc: "requests outstanding on one connection"
+        schema.option :max_frame_size, default: Connection::MAX_FRAME_SIZE, check: Validate::POSITIVE_INTEGER,
+          unit: "bytes", doc: "largest response frame accepted from a broker"
+        schema.option :metadata_min_age, default: 5, check: Validate::NON_NEGATIVE, unit: "seconds",
+          doc: "floor between two metadata refreshes (bypassed after a retriable error)"
+        schema.option :metadata_max_age, default: 300, check: Validate::POSITIVE, unit: "seconds",
+          java: "metadata.max.age.ms", doc: "metadata is refreshed on its own once older than this"
+        schema.option :socket_factory, default: nil, nullable: true, check: Validate::CALLABLE,
+          doc: "callable (host, port, connect_timeout:) returning a connected socket; replaces the one the security protocol builds"
+        schema.option :security, default: nil, doc: "a ready Async::Kafka::Security"
+        schema.option :security_protocol, default: nil, java: "security.protocol",
+          doc: ":plaintext, :ssl, :sasl_plaintext or :sasl_ssl (see Security)"
+        schema.option :ssl, default: nil, doc: "Hash of TLS options (see Security)"
+        schema.option :sasl, default: nil, doc: "Hash of SASL options (see Security)"
+        schema.option :parent, default: nil, api_private: true, default_label: "the creating task",
+          doc: "the task that owns the connection reader fibers"
+        schema.import Options::COMMON, :clock, :random, :logger
+      end
 
       # `parent` is the task that owns connection reader fibers (default: the task constructing the cluster).
       #
       # Connection security (the same for every connection, including those to brokers found through metadata):
       # `security:` a ready Async::Kafka::Security, or `security_protocol:` (:plaintext, :ssl, :sasl_plaintext,
       # :sasl_ssl) with `ssl:` and `sasl:` option Hashes; see Security. An explicit `socket_factory:` replaces
-      # the socket the security protocol would build.
-      def initialize(bootstrap_servers:, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
-        request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: Connection::MAX_FRAME_SIZE,
-        metadata_min_age: 5, metadata_max_age: 300, clock: MONOTONIC_CLOCK, parent: Async::Task.current?,
-        security: nil, security_protocol: nil, ssl: nil, sasl: nil)
+      # the socket the security protocol would build. All options are checked (ConfigError), see OPTIONS.
+      def initialize(bootstrap_servers:, **options)
+        unknown = options.keys - OPTIONS.names
+        Options.reject_unknown!(unknown, OPTIONS.names, "Cluster") unless unknown.empty?
+        settings = OPTIONS.resolve(options)
+        parent = options.key?(:parent) ? options[:parent] : Async::Task.current?
+        client_id = settings[:client_id]
+        socket_factory = settings[:socket_factory]
+        connect_timeout = settings[:connect_timeout]
+        request_timeout_overhead = settings[:request_timeout_overhead]
+        max_in_flight = settings[:max_in_flight]
+        max_frame_size = settings[:max_frame_size]
         @bootstrap_servers = self.class.parse_servers(bootstrap_servers).freeze
-        @security = Security.resolve(security: security, security_protocol: security_protocol, ssl: ssl, sasl: sasl)
-        Connection.validate_max_in_flight!(max_in_flight)
+        @runtime = Runtime.from(settings)
+        @security = Security.resolve(security: settings[:security], security_protocol: settings[:security_protocol],
+          ssl: settings[:ssl], sasl: settings[:sasl], logger: @runtime.logger)
         @client_id = client_id
-        @metadata_min_age = metadata_min_age
-        @metadata_max_age = metadata_max_age
-        @clock = clock
+        @metadata_min_age = settings[:metadata_min_age]
+        @metadata_max_age = settings[:metadata_max_age]
+        @clock = @runtime.clock
         @metadata = nil
         @full = false
         @full_fetched_at = nil
@@ -54,7 +93,8 @@ module Async
         @pool = ConnectionPool.new do |host, port, node_id|
           Connection.new(host, port, node_id: node_id, client_id: client_id, socket_factory: socket_factory,
             connect_timeout: connect_timeout, request_timeout_overhead: request_timeout_overhead,
-            max_in_flight: max_in_flight, max_frame_size: max_frame_size, parent: parent, security: @security)
+            max_in_flight: max_in_flight, max_frame_size: max_frame_size, parent: parent, security: @security,
+            runtime: @runtime)
         end
       end
 
@@ -86,13 +126,18 @@ module Async
       def metadata_tracker
         @metadata_tracker ||= MetadataTracker.new(
           fetch: ->(topics) {refresh_metadata!(topics: topics, force: true)},
-          max_age: @metadata_max_age, clock: @clock, seed: ->(topic) {@metadata&.topic_fetched_at&.[](topic)},
+          max_age: @metadata_max_age, runtime: @runtime, seed: ->(topic) {@metadata&.topic_fetched_at&.[](topic)},
           parent: -> {@parent&.alive? ? @parent : Async::Task.current})
       end
 
       # Closes and forgets the connections that were opened with `owner: owner`.
       def close_owner_connections(owner)
         @pool.close_where {|key| key.size == 3 && key[2].equal?(owner)}
+      end
+
+      # Closes the one connection `owner` holds to `node_id` for `purpose` (see #connection).
+      def close_owner_connection(node_id, purpose, owner)
+        @pool.close_where {|key| key.size == 3 && key[0] == node_id && key[1] == purpose && key[2].equal?(owner)}
       end
 
       def request(node_id, message, purpose: :normal, version: nil, timeout: nil, owner: nil)

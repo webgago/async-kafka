@@ -54,6 +54,7 @@ module Async
             @cluster = cluster
             @group_id = group_id
             @settings = settings
+            @logger = settings.logger
             @node_id = nil
             @connection = nil
             @flight = nil
@@ -99,11 +100,11 @@ module Async
           def request(message, timeout: nil, version: nil, budget: nil)
             node = @node_id or raise Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE,
               "the coordinator of group #{@group_id.inspect} is not known (it moved while the request was prepared)")
-            limit = budget && Deadline::CLOCK.call + budget
+            limit = budget && Deadline.now + budget
             conn = Deadline.within(budget, "connecting to the coordinator of group #{@group_id.inspect} exceeded #{budget}s") do
               connection(node)
             end
-            conn.request(message, version: version, timeout: timeout, budget: limit && limit - Deadline::CLOCK.call)
+            conn.request(message, version: version, timeout: timeout, budget: limit && limit - Deadline.now)
           # Not `rescue Error` + transient?: the COORDINATOR_NOT_AVAILABLE raised above (a retriable KafkaError) is not a
           # transport failure and must not invalidate the coordinator again.
           rescue ConnectionError, NoBrokerAvailableError
@@ -139,7 +140,7 @@ module Async
           def lookup(attempts, deadline)
             flight = @flight = SingleFlight.new
             done = false
-            limit = deadline && Deadline::CLOCK.call + deadline
+            limit = deadline && Deadline.now + deadline
             begin
               node = Retry.run(retries: attempts ? attempts - 1 : Float::INFINITY, deadline: deadline,
                 initial_backoff: @settings.retry_backoff, max_backoff: @settings.retry_backoff_max, jitter: 0.2,
@@ -162,7 +163,7 @@ module Async
 
           # The refresh between two attempts counts against the lookup's deadline (`limit`) like the attempts do.
           def lookup_retry(error, _attempt, _delay, limit = nil)
-            Console.debug(self, "coordinator lookup for group #{@group_id.inspect} failed: #{error.class}: #{error.message}")
+            @logger.debug(self, "coordinator lookup for group #{@group_id.inspect} failed: #{error.class}: #{error.message}")
             return unless error.is_a?(NoBrokerAvailableError)
             begin
               Deadline.within(left(limit), "refreshing the metadata for the coordinator lookup of group #{@group_id.inspect}") do
@@ -174,7 +175,7 @@ module Async
             end
           end
 
-          # `limit` (a Deadline::CLOCK reading, or nil) is the end of the caller's deadline: the checkout and the
+          # `limit` (a Deadline.now reading, or nil) is the end of the caller's deadline: the checkout and the
           # request of every broker tried stay inside it.
           def find_once(limit = nil)
             brokers = Deadline.within(left(limit), "looking up the coordinator of group #{@group_id.inspect}: metadata") do
@@ -202,7 +203,7 @@ module Async
             raise NoBrokerAvailableError.new(failures)
           end
 
-          def left(limit) = limit && limit - Deadline::CLOCK.call
+          def left(limit) = limit && limit - Deadline.now
 
           def coordinator_from(response, version)
             entry = version >= 4 ? response.coordinators.find {|c| c.key == @group_id} : response

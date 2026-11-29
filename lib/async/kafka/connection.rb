@@ -4,15 +4,16 @@ require "socket"
 require "openssl"
 require "async"
 require "async/semaphore"
-require "async/condition"
-require "console"
 
 require_relative "version"
 require_relative "errors"
+require_relative "validate"
 require_relative "protocol"
 require_relative "versions"
 require_relative "security"
+require_relative "runtime"
 require_relative "deadline"
+require_relative "connection/reauth_gate"
 
 module Async
   module Kafka
@@ -50,11 +51,6 @@ module Async
       Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot, :write_started, :on_write)
       private_constant :Pending
 
-      # A request parked during re-authentication: `go` releases it (:go or :closed), `written` tells the replay
-      # that its frame is on the wire (or that it gave up), which keeps the replay in arrival order.
-      Ticket = Struct.new(:go, :written)
-      private_constant :Ticket
-
       # Re-authenticate after this fraction of the session lifetime (a random point in the range, as franz-go does).
       REAUTH_FRACTION = (0.85..0.95)
 
@@ -65,14 +61,11 @@ module Async
       attr_reader :host, :port, :node_id, :client_id, :versions, :session_lifetime_ms, :reauthentications
 
       # A non-positive window would make every request wait forever for a semaphore slot.
-      def self.validate_max_in_flight!(value)
-        return value if value.is_a?(Integer) && value >= 1
-        raise ArgumentError, "max_in_flight must be an Integer >= 1, got #{value.inspect}"
-      end
+      def self.validate_max_in_flight!(value) = Validate.positive_integer!(:max_in_flight, value)
 
       def initialize(host, port, node_id: nil, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
         request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: MAX_FRAME_SIZE, parent: nil, security: nil,
-        random: Random)
+        runtime: Runtime.default)
         @host = host
         @port = port
         @node_id = node_id
@@ -80,8 +73,8 @@ module Async
         @security = security
         @socket_factory = socket_factory || security&.socket_factory || DEFAULT_SOCKET_FACTORY
         @authenticator = security&.sasl? ? Security::Sasl::Authenticator.new(security.sasl, host: host, port: port) : nil
-        @logger = security&.logger || Console
-        @random = random
+        @logger = security&.logger || runtime.logger
+        @random = runtime.random
         @connect_timeout = connect_timeout
         @request_timeout_overhead = request_timeout_overhead
         @max_frame_size = max_frame_size
@@ -99,13 +92,9 @@ module Async
         @frames_read = 0
         @session_lifetime_ms = 0
         @reauthentications = 0
-        @reauthenticating = false
         @authenticated_at = nil
         @reauth_deadline = nil
-        @admitted = 0
-        @parked = []
-        @drained = Async::Condition.new
-        @slot_freed = Async::Condition.new
+        @gate = ReauthGate.new(semaphore: @semaphore, closed: -> {@closed}, raise_closed: -> {raise_closed!})
       end
 
       def address = "#{@host}:#{@port}"
@@ -113,7 +102,7 @@ module Async
       def connected? = @ready && !@closed
       def in_flight = @in_flight.size
       def authenticated? = !@authenticator.nil? && connected?
-      def reauthenticating? = @reauthenticating
+      def reauthenticating? = @gate.active?
 
       # Dials the broker and negotiates API versions. Idempotent; concurrent callers share one attempt.
       # If it fails the connection is closed for good.
@@ -164,9 +153,9 @@ module Async
       # to the socket: callers that abandon the request from the outside (a delivery budget) use it to tell
       # whether the broker may have seen it.
       def request(message, version: nil, timeout: nil, response: true, budget: nil, on_write: nil)
-        limit = budget && Deadline::CLOCK.call + budget
-        what = "#{ClientVersions.api_name(message.class::API_KEY)} request to #{address}"
-        Deadline.within(left(limit), "#{what} exceeded its #{budget}s budget while connecting") {connect}
+        limit = budget && Deadline.now + budget
+        connecting = ->(_) {"#{ClientVersions.api_name(message.class::API_KEY)} request to #{address} exceeded its #{budget}s budget while connecting"}
+        Deadline.within(left(limit), connecting) {connect}
         version ||= version_for(message.class)
         return perform(message, version, timeout, limit, budget, on_write) if response
         send_without_response(message, version, timeout, limit, budget, on_write)
@@ -258,32 +247,33 @@ module Async
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
-        what = "#{ClientVersions.api_name(api_key)} v#{version} request to #{address}"
-        admitted(gated, limit, "#{what} exceeded its #{budget}s budget parked behind a re-authentication") do |ticket|
-          Deadline.within(left(limit), "#{what} exceeded its #{budget}s budget waiting for an in-flight slot") do
-            @semaphore.acquire
-          end
+        # The diagnostics are built only when a budget is missed, not for every request that succeeds.
+        exceeded = ->(where) {"#{ClientVersions.api_name(api_key)} v#{version} request to #{address} exceeded its #{budget}s budget #{where}"}
+        run = lambda do |ticket|
+          Deadline.within(left(limit), exceeded, "waiting for an in-flight slot") {@semaphore.acquire}
           begin
             raise_closed! if @closed
             pending = Pending.new(nil, api_key, version, Protocol::Messages::REGISTRY.fetch(api_key)[:response],
               Protocol::ResponseHeader.version_for(api_key, version), Thread::Queue.new, false, on_write)
-            deadline = deadline_for(message, timeout, limit, "#{what} exceeded its #{budget}s budget before it was sent")
+            deadline = deadline_for(message, timeout, limit, exceeded, "before it was sent")
             exchange(pending, api_key, version, body, deadline, ticket)
           ensure
             @semaphore.release
           end
         end
+        return run.call(nil) unless gated
+        @gate.admit(limit, exceeded, "parked behind a re-authentication", &run)
       end
 
       def send_without_response(message, version, timeout, limit, budget = nil, on_write = nil)
         raise_closed! if @closed
         api_key = message.class::API_KEY
         body = message.encode(version)
-        what = "write of #{ClientVersions.api_name(api_key)} to #{address}"
+        exceeded = ->(where) {"write of #{ClientVersions.api_name(api_key)} to #{address} exceeded its #{budget}s budget #{where}"}
         pending = Pending.new(nil, api_key, version, nil, nil, nil, false, on_write)
         deadline = nil
-        admitted(true, limit, "#{what} exceeded its #{budget}s budget parked behind a re-authentication") do |ticket|
-          deadline = deadline_for(message, timeout, limit, "#{what} exceeded its #{budget}s budget before it was sent")
+        @gate.admit(limit, exceeded, "parked behind a re-authentication") do |ticket|
+          deadline = deadline_for(message, timeout, limit, exceeded, "before it was sent")
           Async::Task.current.with_timeout(deadline, DeadlineExceeded) do
             write_request(pending, body, track: false, ticket: ticket)
           end
@@ -329,15 +319,15 @@ module Async
       end
 
       # Seconds the request may spend on the wire from now: its own deadline, capped by what is left of the budget.
-      def deadline_for(message, timeout, limit, message_if_spent)
+      def deadline_for(message, timeout, limit, exceeded, detail)
         deadline = base_timeout(message, timeout) + @request_timeout_overhead
         return deadline unless limit
         remaining = left(limit)
-        raise Deadline::Exceeded.new(message_if_spent, host: @host, port: @port) if remaining <= 0
+        raise Deadline::Exceeded.new(exceeded.call(detail), host: @host, port: @port) if remaining <= 0
         [deadline, remaining].min
       end
 
-      def left(limit) = limit && limit - Deadline::CLOCK.call
+      def left(limit) = limit && limit - Deadline.now
 
       def base_timeout(message, timeout)
         return timeout if timeout
@@ -356,12 +346,14 @@ module Async
           header = Protocol::RequestHeader.new(api_key: pending.api_key, api_version: pending.version,
             correlation_id: id, client_id: @client_id)
           header_version = Protocol::RequestHeader.version_for(pending.api_key, pending.version)
-          frame = Protocol::Framing.frame(header.encode(header_version) + body)
+          head = header.encode(header_version)
+          prefix = Protocol::Framing.prefix(head.bytesize + body.bytesize)
           @in_flight[id] = pending if track
           begin
             pending.write_started = true
             pending.on_write&.call
-            @io.write(frame)
+            # Three buffers in one call: no concatenated copy of the (possibly megabytes) request body.
+            @io.write(prefix, head, body)
           rescue IOError, SystemCallError, OpenSSL::SSL::SSLError => e
             # An SSLError on an established TLS connection (a record-layer failure, a fatal alert) is a transport
             # failure like a reset: it fails the connection, not the caller's request for good.
@@ -376,47 +368,6 @@ module Async
         end
       ensure
         ticket&.written&.push(true)
-      end
-
-      # Counts the request as in flight for the drain before a re-authentication; while one is under way the
-      # request waits in line first (ticket) and is released in arrival order.
-      def admitted(gated, limit, parked_message)
-        return yield(nil) unless gated
-        ticket = nil
-        counted = false
-        begin
-          ticket = park(limit, parked_message) if @reauthenticating
-          @admitted += 1
-          counted = true
-          yield ticket
-        ensure
-          ticket&.written&.push(true)
-          if counted
-            @admitted -= 1
-            @slot_freed.signal
-            @drained.signal if @admitted.zero?
-          end
-        end
-      end
-
-      # Waits for the replay to release the request, at most until `limit`: a request that runs out of budget parked
-      # leaves the line and fails with RequestTimeoutError (nothing was sent, the connection is left alone).
-      def park(limit, message)
-        ticket = Ticket.new(Thread::Queue.new, Thread::Queue.new)
-        @parked << ticket
-        begin
-          verdict = Deadline.within(left(limit), message) {ticket.go.pop}
-        rescue Exception # rubocop:disable Lint/RescueException
-          # Cancelled (or out of budget) while parked: leave the line. When the replay already released this ticket
-          # (it is no longer in the line) it is waiting for the frame to be written, so tell it nothing will come.
-          ticket.written << true unless @parked.delete(ticket)
-          raise
-        end
-        if verdict == :closed || @closed
-          ticket.written << true
-          raise_closed!
-        end
-        ticket
       end
 
       def next_correlation_id
@@ -525,8 +476,7 @@ module Async
           copy = error.is_a?(ConnectionError) ? error.with_request_sent(pending.write_started) : error.dup
           pending.slot << [:error, copy]
         end
-        parked, @parked = @parked, []
-        parked.each {|ticket| ticket.go << :closed}
+        @gate.release_all
         current = Async::Task.current?
         begin
           [@reader, @reauth_task].each {|task| task.stop if task && !task.equal?(current)}
@@ -563,7 +513,7 @@ module Async
         @reauth_deadline = @authenticated_at + reauth_delay
       end
 
-      def monotonic_now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      def monotonic_now = Deadline.now
 
       def reauth_delay
         low = REAUTH_FRACTION.begin
@@ -574,19 +524,18 @@ module Async
       # requests that arrived meanwhile through, in arrival order. Any failure closes the connection (the parked
       # requests fail with ConnectionClosedError and their callers reconnect, which authenticates from scratch).
       def reauthenticate
-        @reauthenticating = true
+        @gate.begin_reauth
         loop do
-          @drained.wait until @admitted.zero? || @closed
-          return if @closed
+          return unless @gate.drain
           @session_lifetime_ms = @authenticator.authenticate(@versions) do |message, version|
             perform(message, version, nil, nil, gated: false)
           end
           schedule_reauthentication # before the replay: a slow replay must not push the next one past the session
           @reauthentications += 1
           @logger.debug("kafka #{address}") {"re-authenticated with SASL #{@authenticator.mechanism_name}"}
-          break if replay_parked
+          break if @gate.replay {reauth_due?}
         end
-        @reauthenticating = false
+        @gate.end_reauth
       rescue AuthenticationError => e
         @logger.warn("kafka #{address}") {"re-authentication failed, closing the connection: #{e.message}"}
         terminate(e)
@@ -594,25 +543,8 @@ module Async
         nil # perform already closed the connection
       end
 
-      # Entries are released one at a time, each only after its frame is on the wire, so requests that arrive
-      # during the replay queue up behind the ones still waiting. A long replay (a big backlog of slow requests) must
-      # not outlast the new session: once the next re-authentication is due the replay stops, and returns false so
-      # that the caller drains what was released, authenticates again and continues with the rest. At least one
-      # entry is released per round, so the replay always makes progress. An entry is only released when a request
-      # slot is free, so that it goes out at once and the deadline is checked against the moment it is sent.
-      def replay_parked
-        released = 0
-        until @parked.empty?
-          @slot_freed.wait while @semaphore.blocking? && !@closed
-          # (a session without expiry has no deadline to respect: one re-authentication, then the whole backlog)
-          return false if released.positive? && @session_lifetime_ms.positive? && monotonic_now >= @reauth_deadline
-          ticket = @parked.shift or break # (a parked caller may have given up while we waited for a slot)
-          ticket.go << :go
-          ticket.written.pop
-          released += 1
-        end
-        true
-      end
+      # (a session without expiry has no deadline to respect: one re-authentication, then the whole backlog)
+      def reauth_due? = @session_lifetime_ms.positive? && monotonic_now >= @reauth_deadline
 
       def close_quietly(io)
         io&.close

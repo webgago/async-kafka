@@ -159,6 +159,8 @@ describe "Async::Kafka::Consumer error handling" do
         error, = ce_poll_until_error(consumer)
         expect(error).to be_a(CK::Errors::UnknownTopicOrPartition)
         expect(error.message).to be(:include?, "later-0")
+        expect(error.message).to be(:include?, "create it first")
+        expect(error.message).to be(:include?, "Admin#create_topic")
         broker.directory.topics["later"] = [broker.node_id]
         broker.directory.log("later", 0).append(%w[hello])
         got = []

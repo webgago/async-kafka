@@ -5,6 +5,7 @@ require "async/condition"
 
 require_relative "../waiting"
 require_relative "batch"
+require_relative "timer_heap"
 require_relative "../errors"
 
 module Async
@@ -20,7 +21,9 @@ module Async
         # State of one topic-partition.
         class Queue
           attr_reader :topic, :partition, :ready, :inflight
-          attr_accessor :open, :leader, :next_sequence, :acked_sequence, :last_serial
+          attr_accessor :open, :leader, :next_sequence, :acked_sequence, :last_serial, :last_active
+          # The keys this queue has in the Accumulator's heaps (see Accumulator#rekey); nil: no entry.
+          attr_accessor :expiry_key, :timer_key
 
           def initialize(topic, partition)
             @topic = topic
@@ -33,6 +36,9 @@ module Async
             # The sequence after the last acknowledged batch: what the broker expects next if nothing is lost.
             @acked_sequence = 0
             @last_serial = 0
+            @last_active = 0
+            @expiry_key = nil
+            @timer_key = nil
           end
 
           def idle? = @open.nil? && @ready.empty? && @inflight.empty?
@@ -40,10 +46,10 @@ module Async
 
         attr_reader :buffered_records, :buffered_bytes, :inflight_batches
 
-        # `partitioner`, `leader_lookup` (->(topic, partition) { node_id or nil }) and `on_callback`
-        # (->(entry) {}) are collaborators from the producer; `wake` is called when a sender should look again.
+        # `leader_lookup` (->(topic, partition) { node_id or nil }) and `on_settled` (->(entry) {}) are
+        # collaborators from the producer; `wake` is called when a sender should look again.
         def initialize(max_batch_bytes:, linger:, max_records:, max_bytes:, delivery_timeout:, compression:,
-          clock:, wake:, leader_lookup:, on_batch_sealed: nil, on_settled: nil, logger: Console)
+          clock:, wake:, leader_lookup:, on_settled: nil)
           @max_batch_bytes = max_batch_bytes
           @linger = linger
           @max_records = max_records
@@ -53,11 +59,22 @@ module Async
           @clock = clock
           @wake = wake
           @leader_lookup = leader_lookup
-          @on_batch_sealed = on_batch_sealed
           @on_settled = on_settled
-          @logger = logger
-          @now = 0
           @queues = {}
+          # Queues without a leader (an ordered set), so a wakeup does not look at all the others.
+          @unled = {}
+          # When a queue has to be looked at again: `@expiry` has the delivery_timeout of its oldest unsent batch,
+          # `@timers` the linger of its open batch or the retry backoff of its head. Entries whose time is not the
+          # queue's current key any more are stale and dropped when they reach the top.
+          @expiry = TimerHeap.new
+          @timers = TimerHeap.new
+          # [next_sequence, acked_sequence] of evicted queues: the broker still expects the next sequence after
+          # them. Forgotten when the producer id changes.
+          @retained_sequences = {}
+          @topic_queues = Hash.new(0) # topic => number of queues
+          # topic => Sticky: the partition keyless records of the topic currently stick to (see #sticky). Dropped
+          # with the topic's last queue, so it is bounded like the queues.
+          @sticky = {}
           @by_leader = Hash.new {|hash, node| hash[node] = []}
           @buffered_records = 0
           @buffered_bytes = 0
@@ -84,8 +101,8 @@ module Async
 
         # ---- backpressure ----
 
-        # Claims room for one record, waiting (this fiber only) while the buffer is full. `closed_check` is
-        # called before every wait and must raise when the producer is no longer accepting records.
+        # Claims room for one record, waiting (this fiber only) while the buffer is full. The block is called
+        # before every wait and must raise when the producer is no longer accepting records.
         def reserve(size, max_block: nil)
           deadline = max_block && @clock.call + max_block
           if over_limit?(size)
@@ -112,7 +129,25 @@ module Async
         end
 
         def pending? = !@unsettled.empty?
-        def unsettled_count = @unsettled.size
+
+        # ---- sticky partition ----
+
+        # The sticky partition of a topic: the partition keyless records go to until its batch is sealed.
+        # `open` is false once that batch was sealed (the partition then is only where the rotation goes on from).
+        Sticky = Struct.new(:partition, :open)
+
+        # The Sticky of `topic`, or nil when none is known (a new topic, or one whose queues were all evicted).
+        def sticky(topic) = @sticky[topic]
+
+        # Records that keyless records of `topic` now go to `partition` (an open sticky batch).
+        def stick(topic, partition)
+          current = @sticky[topic]
+          if current && current.partition == partition
+            current.open = true
+          else
+            @sticky[topic] = Sticky.new(partition, true)
+          end
+        end
 
         # ---- appending ----
 
@@ -128,6 +163,8 @@ module Async
           if fresh
             queue.last_serial += Batch::SERIAL_STEP
             batch = queue.open = Batch.new(entry.topic, entry.partition, queue.last_serial, @clock.call)
+            queue.last_active = batch.created_at
+            rekey(queue)
           end
           entry.serial = (@entry_serial += 1)
           @unsettled[entry.serial] = entry
@@ -156,7 +193,7 @@ module Async
         def leaders = @by_leader.keys
 
         # Topics of the partitions that have records waiting but no known leader.
-        def leaderless_topics = @queues.each_value.select {|q| q.leader.nil? && !q.idle?}.map(&:topic).uniq
+        def leaderless_topics = @unled.each_key.reject(&:idle?).map(&:topic).uniq
 
         # ---- draining ----
 
@@ -183,6 +220,7 @@ module Async
               next
             end
             queue.ready.shift
+            rekey(queue)
             queue.inflight << batch
             @inflight_batches += 1
             batch.sent_at = now
@@ -208,11 +246,13 @@ module Async
           inflight_done(batch)
           index = queue.ready.index {|other| other.serial > batch.serial} || queue.ready.size
           queue.ready.insert(index, batch)
+          rekey(queue)
         end
 
         # Forgets the sequence numbers after a new producer id was installed: every queued batch is encoded
         # again from sequence 0 in its existing order. Only valid when nothing is in flight.
         def reset_sequences
+          @retained_sequences.clear
           @queues.each_value do |queue|
             queue.next_sequence = 0
             queue.acked_sequence = 0
@@ -221,50 +261,88 @@ module Async
         end
 
         # Fails batches that waited longer than delivery_timeout without being sent (in-flight batches are
-        # resolved by their request). Yields each expired batch, already removed from its queue.
+        # resolved by their request). Yields each expired batch, already removed from its queue. Only looks at
+        # the queues whose oldest unsent batch is due.
         def expire(now)
-          @queues.each_value do |queue|
+          while (top = valid_top(@expiry, :expiry_key)) && top[0] <= now
+            queue = top[1]
+            @expiry.pop
+            queue.expiry_key = nil
             if (batch = queue.open) && expired?(batch, now)
               queue.open = nil
+              rekey(queue)
               yield batch
             end
             while (batch = queue.ready.first) && expired?(batch, now)
               queue.ready.shift
+              rekey(queue)
               yield batch
             end
+            rekey(queue)
           end
         end
 
         # Like `expire` for the batches of `topics` that have no leader (and so were never sent): used when the
         # metadata of those topics cannot be fetched for a reason retrying will not fix.
         def expire_leaderless(topics)
-          @queues.each_value do |queue|
-            next unless queue.leader.nil? && topics.include?(queue.topic)
+          @unled.keys.each do |queue|
+            next unless topics.include?(queue.topic)
             if (batch = queue.open)
               queue.open = nil
+              rekey(queue)
               yield batch
             end
-            yield queue.ready.shift until queue.ready.empty?
+            until queue.ready.empty?
+              batch = queue.ready.shift
+              rekey(queue)
+              yield batch
+            end
           end
         end
 
-        # The next moment something time-driven happens (a linger, a retry backoff, an expiry), or nil.
+        # The next moment something time-driven happens (a linger, a retry backoff, an expiry), or nil. Only
+        # moments in the future count for lingers and backoffs: what is already due is handled by the senders
+        # right now. The dispatcher calls `expire(now)` first; an expiry that is due and not yet taken by `expire`
+        # is reported as it is (in the past), so the dispatcher looks again at once.
         def next_deadline(now)
-          @now = now
-          best = nil
-          @queues.each_value do |queue|
-            head = queue.ready.first
-            if head
-              best = earliest(best, head.retry_at)
-              best = earliest(best, head.created_at + @delivery_timeout)
-            end
-            if (open = queue.open)
-              best = earliest(best, open.created_at + @linger) if head.nil?
-              best = earliest(best, open.created_at + @delivery_timeout)
-            end
+          while (top = valid_top(@timers, :timer_key)) && top[0] <= now
+            @timers.pop
+            top[1].timer_key = nil
           end
-          best
+          timer = top && top[0]
+          expiry = (top = valid_top(@expiry, :expiry_key)) && top[0]
+          timer && expiry ? [timer, expiry].min : timer || expiry
         end
+
+        # Drops the queues that have been idle (nothing open, queued or in flight) since `ttl` seconds before `now`,
+        # so a producer that wrote to many partitions once does not keep their state forever; a partition written
+        # again gets a fresh queue. The sequence numbers of an idempotent producer are kept (two integers per
+        # partition): the broker still expects the next one. Walks all queues: the caller paces it.
+        # Returns the evicted [topic, partition] keys.
+        def evict_idle(now, ttl)
+          evicted = []
+          @queues.delete_if do |key, queue|
+            next false unless queue.idle? && now - queue.last_active >= ttl
+            if queue.next_sequence.positive? || queue.acked_sequence.positive?
+              @retained_sequences[key] = [queue.next_sequence, queue.acked_sequence]
+            end
+            move_to_leader(queue, nil)
+            @unled.delete(queue)
+            queue.expiry_key = queue.timer_key = nil
+            if (@topic_queues[key[0]] -= 1) <= 0
+              @topic_queues.delete(key[0])
+              @sticky.delete(key[0])
+            end
+            evicted << key
+            true
+          end
+          compact_heaps unless evicted.empty?
+          evicted
+        end
+
+        def queue_count = @queues.size
+        # Does `topic` have a queue (whatever is in it)?
+        def topic_queued?(topic) = @topic_queues.key?(topic)
 
         # ---- settling ----
 
@@ -275,14 +353,23 @@ module Async
             report = error ? nil : yield(entry, index)
             settled = entry.handle.settle(report: report, error: error && copy_of(error))
             next unless settled
-            @unsettled.delete(entry.serial)
-            @buffered_records -= 1
-            @buffered_bytes -= entry.size
-            @on_settled&.call(entry)
+            entry_settled(entry)
           end
           @space.signal
           @settled.signal
         end
+
+        # Forgets a settled record. Its buffer room is freed here, unless `on_settled` returns true: the owner
+        # then keeps the room reserved and gives it back with `release` (the producer does this for a record
+        # with a delivery callback until the callback is taken off its queue: a slow callback must exert
+        # backpressure on `reserve`, not let that queue grow without bound).
+        def entry_settled(entry)
+          @unsettled.delete(entry.serial)
+          return if @on_settled&.call(entry)
+          @buffered_records -= 1
+          @buffered_bytes -= entry.size
+        end
+        private :entry_settled
 
         # Settles everything still buffered with `error` (close, fatal error).
         def fail_all(error)
@@ -291,15 +378,15 @@ module Async
             queue.open = nil
             queue.ready.clear
             queue.inflight.clear
+            queue.expiry_key = queue.timer_key = nil
           end
+          @expiry = TimerHeap.new
+          @timers = TimerHeap.new
           @inflight_batches = 0
           # Records appended but whose batch was already detached (e.g. a request being stopped).
           @unsettled.values.each do |entry|
             next unless entry.handle.settle(error: copy_of(error))
-            @unsettled.delete(entry.serial)
-            @buffered_records -= 1
-            @buffered_bytes -= entry.size
-            @on_settled&.call(entry)
+            entry_settled(entry)
           end
           wake_waiters
         end
@@ -328,38 +415,87 @@ module Async
 
         def copy_of(error) = error.dup
 
-        # Only moments in the future count: whatever is already due is handled by the senders right now.
-        def earliest(best, time) = time <= @now || (best && best <= time) ? best : time
-
         def expired?(batch, now) = now - batch.created_at >= @delivery_timeout
 
         def queue_for(topic, partition)
           @queues[[topic, partition]] ||= Queue.new(topic, partition).tap do |queue|
+            queue.last_active = @clock.call
+            @topic_queues[topic] += 1
+            if (sequences = @retained_sequences.delete([topic, partition]))
+              queue.next_sequence, queue.acked_sequence = sequences
+            end
             move_to_leader(queue, @leader_lookup.call(topic, partition))
           end
         end
 
         def move_to_leader(queue, leader)
-          return if queue.leader == leader
+          if queue.leader == leader
+            @unled[queue] = true if leader.nil? # a new queue
+            return
+          end
           @by_leader[queue.leader].delete(queue) if queue.leader
           queue.leader = leader
-          @by_leader[leader] << queue if leader
+          if leader
+            @by_leader[leader] << queue
+            @unled.delete(queue)
+          else
+            @unled[queue] = true
+          end
         end
 
-        # Moves the open batch to `ready`. `on_batch_sealed` (internal: the producer wires it only for the
-        # built-in sticky partitioner) is called inline: it is library code that updates a hash, so it cannot
-        # suspend, and nothing is added to the buffer after this point that its failure could corrupt.
+        # Brings the queue's entries in the heaps up to date after its open batch or its head changed.
+        def rekey(queue)
+          expiry = expiry_time(queue)
+          if expiry != queue.expiry_key
+            queue.expiry_key = expiry
+            @expiry.push(expiry, queue) if expiry
+          end
+          timer = timer_time(queue)
+          if timer != queue.timer_key
+            queue.timer_key = timer
+            @timers.push(timer, queue) if timer
+          end
+          compact_heaps if @expiry.size > 2 * @queues.size + 256 || @timers.size > 2 * @queues.size + 256
+        end
+
+        # Delivery timeout of the oldest batch that was not sent yet (the head of `ready` is older than `open`).
+        def expiry_time(queue)
+          batch = queue.ready.first || queue.open
+          batch && batch.created_at + @delivery_timeout
+        end
+
+        # The retry backoff of the head, or the linger of the open batch when nothing is ready before it.
+        def timer_time(queue)
+          if (head = queue.ready.first)
+            head.retry_at.positive? ? head.retry_at : nil
+          elsif (open = queue.open)
+            open.created_at + @linger
+          end
+        end
+
+        # The earliest entry of `heap` that still is its queue's current key (stale ones are dropped on the way).
+        def valid_top(heap, key)
+          while (top = heap.peek)
+            return top if top[1].public_send(key) == top[0]
+            heap.pop
+          end
+          nil
+        end
+
+        # Stale entries pile up when the keys change faster than the times pass: rebuild from the queues.
+        def compact_heaps
+          @expiry.rebuild(@queues.each_value.filter_map {|queue| [queue.expiry_key, queue] if queue.expiry_key})
+          @timers.rebuild(@queues.each_value.filter_map {|queue| [queue.timer_key, queue] if queue.timer_key})
+        end
+
+        # Moves the open batch to `ready`. A sealed batch ends the topic's sticky run on its partition.
         def seal(queue)
           batch = queue.open or return
           queue.open = nil
           queue.ready << batch
-          notify_sealed(batch.topic, batch.partition)
-        end
-
-        def notify_sealed(topic, partition)
-          @on_batch_sealed&.call(topic, partition)
-        rescue StandardError => e
-          @logger.warn(self, "on_batch_sealed callback raised (ignored)", e)
+          rekey(queue)
+          sticky = @sticky[batch.topic]
+          sticky.open = false if sticky && sticky.partition == batch.partition
         end
 
         # The batch to send next for `queue`, or nil: the head of `ready` once its retry backoff has passed,

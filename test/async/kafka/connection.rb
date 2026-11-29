@@ -279,7 +279,7 @@ describe "Async::Kafka::Connection" do
 
   it "rejects a non-positive or non-Integer max_in_flight instead of hanging on connect" do
     [0, -1, 2.5, nil].each do |bad|
-      expect {AKC::Connection.new("127.0.0.1", 1, max_in_flight: bad)}.to raise_exception(ArgumentError)
+      expect {AKC::Connection.new("127.0.0.1", 1, max_in_flight: bad)}.to raise_exception(Async::Kafka::ConfigError)
     end
   end
 

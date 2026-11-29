@@ -367,7 +367,7 @@ describe "Async::Kafka re-authentication (KIP-368)" do
       gate
     end
 
-    def parked_tickets(conn) = conn.instance_variable_get(:@parked)
+    def parked_tickets(conn) = conn.instance_variable_get(:@gate).instance_variable_get(:@parked)
 
     it "does not hang the replay when a parked caller is cancelled right after it was released" do
       slow_broker(lifetime_ms: 100_000) do |broker|

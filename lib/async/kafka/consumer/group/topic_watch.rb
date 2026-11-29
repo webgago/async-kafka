@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "async"
-require "console"
 
 require_relative "../../errors"
 
@@ -21,8 +20,9 @@ module Async
 
           attr_reader :topics
 
-          def initialize(cluster:, fetcher:, group:)
+          def initialize(cluster:, fetcher:, group:, logger:)
             @cluster = cluster
+            @logger = logger
             @fetcher = fetcher
             @group = group
             clear
@@ -50,7 +50,7 @@ module Async
               @cluster.metadata_tracker.ensure_fresh(topics, max_age: @cluster.metadata_min_age, until_failure: true)
             # Not `rescue Error` + transient?: any broker or transport failure, retriable or not, is only logged.
             rescue ConnectionError, NoBrokerAvailableError, KafkaError, ClosedError => e
-              Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
+              @logger.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
             end
             report_errors(topics)
             @counts = counts(topics)
@@ -65,7 +65,7 @@ module Async
               return false unless tracker.wait(tracker.stale!(@topics), until_failure: true)
             # Not `rescue Error` + transient?: any broker or transport failure, retriable or not, only skips this check.
             rescue ConnectionError, NoBrokerAvailableError, KafkaError, ClosedError => e
-              Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
+              @logger.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
               return false
             end
             report_errors(@topics)

@@ -404,3 +404,72 @@ describe "Async::Kafka::Consumer::FetchParser" do
     end
   end
 end
+
+describe "Async::Kafka::Consumer buffered-partition tracking" do
+  def flips_of
+    flips = []
+    [CBUF::PartitionBuffer.new(on_empty_change: ->(buffered) {flips << buffered}), flips]
+  end
+
+  it "reports the transitions between empty and holding data, a gap included, once each" do
+    buffer, flips = flips_of
+    buffer.push(cb_chunk([0, 1, 2]))
+    buffer.push(cb_chunk([3, 4]))
+    expect(flips).to be == [true]
+    buffer.take(4)
+    expect(flips).to be == [true]
+    buffer.take(10)
+    expect(flips).to be == [true, false]
+    buffer.take(10) # already empty: nothing to report
+    buffer.clear
+    expect(flips).to be == [true, false]
+    buffer.push(CBUF::PartitionBuffer::Chunk.new([], 7, 0)) # a gap is not empty: take must still move the position
+    expect(flips).to be == [true, false, true]
+    buffer.push(CBUF::PartitionBuffer::Chunk.new([], 9, 0))
+    expect(buffer.take(1)).to be == [[], 9]
+    expect(flips).to be == [true, false, true, false]
+    buffer.push(cb_chunk([9]))
+    buffer.clear
+    expect(flips.last(2)).to be == [true, false]
+  end
+
+  it "keeps Positions#buffered_states equal to the partitions that have data, through take, clear, pause and revoke" do
+    positions = CBUF::Positions.new(fetch_size: 1000, default_reset: :earliest)
+    tps = [TP["t", 0], TP["t", 1], TP["t", 2]]
+    positions.assign(tps)
+    expect(positions.buffered_states).to be == []
+    expect(positions.buffered_besides?(tps[0])).to be == false
+    positions[tps[0]].buffer.push(cb_chunk([0, 1]))
+    expect(positions.buffered_besides?(tps[0])).to be == false # only itself
+    expect(positions.buffered_besides?(tps[1])).to be == true
+    positions[tps[2]].buffer.push(cb_chunk([0], partition: 2))
+    expect(positions.buffered_states.map(&:tp)).to be == [tps[0], tps[2]]
+    expect(positions.buffered_besides?(tps[0])).to be == true
+    records, = positions.take(10)
+    expect(records.size).to be == 3
+    expect(positions.buffered_states).to be == []
+    positions[tps[1]].buffer.push(cb_chunk([5], partition: 1))
+    positions[tps[1]].discard_buffer
+    expect(positions.buffered_states).to be == []
+    positions[tps[2]].buffer.push(cb_chunk([0], partition: 2))
+    positions[tps[0]].buffer.push(cb_chunk([0]))
+    positions.revoke([tps[2]])
+    expect(positions.buffered_states.map(&:tp)).to be == [tps[0]]
+    positions.assign([tps[0]]) # tps[1] is dropped as well
+    expect(positions.buffered_states.map(&:tp)).to be == [tps[0]]
+    expect(positions.buffered_besides?(tps[0])).to be == false
+  end
+
+  it "gives the Consumer the same answers through buffered_partitions and buffered_besides?" do
+    ct_run(topics: {"t" => 3}) do |consumer, broker|
+      3.times {|p| ct_log(broker, "t", p).append(%w[a b])}
+      tps = [TP["t", 0], TP["t", 1], TP["t", 2]]
+      consumer.assign(tps)
+      expect(ct_until {consumer.buffered_partitions.size == 3}).to be == true
+      expect(consumer.buffered_besides?(tps[0])).to be == true
+      expect(ct_collect(consumer, 6).size).to be == 6
+      expect(consumer.buffered_partitions).to be == []
+      expect(consumer.buffered_besides?(tps[0])).to be == false
+    end
+  end
+end

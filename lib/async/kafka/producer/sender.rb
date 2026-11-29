@@ -5,7 +5,7 @@ require "async"
 require_relative "../errors"
 require_relative "../retry"
 require_relative "delivery"
-require_relative "wakeup"
+require_relative "../wakeup"
 
 module Async
   module Kafka
@@ -31,10 +31,26 @@ module Async
         UNKNOWN_SERVER_ERROR = Code::UNKNOWN_SERVER_ERROR
         PRODUCE = Protocol::Messages::ProduceRequest
 
+        # What a Sender may use of its producer, and nothing else.
+        #
+        # config::        Producer::Config
+        # accumulator::   the buffer it drains and settles
+        # idempotence::   Idempotence (producer id, sequence resets)
+        # cluster::       connections, used as `owner` (the producer's own connections)
+        # on_refresh::    ->(topics, sent_at: nil) the metadata of these topics is stale
+        # on_fatal::      ->(error) the producer cannot go on
+        # wake::          -> the dispatcher should look again
+        # timeout_error:: ->(batch) the DeliveryTimeoutError for a batch that used up its delivery_timeout
+        Context = Data.define(:config, :accumulator, :idempotence, :cluster, :owner, :on_refresh, :on_fatal,
+          :wake, :timeout_error)
+
         attr_reader :node_id
 
-        def initialize(producer, node_id)
-          @producer = producer
+        def initialize(context, node_id)
+          @context = context
+          @config = context.config
+          @accumulator = context.accumulator
+          @idempotence = context.idempotence
           @node_id = node_id
           @wakeup = Wakeup.new
           @requests = 0
@@ -70,22 +86,22 @@ module Async
             ensure
               @requests -= 1
               @wakeup.set
-              @producer.wake
+              @context.wake.call
             end
           end
         rescue StandardError => e
-          @producer.fatal!(e)
+          @context.on_fatal.call(e)
         end
 
         def next_batches
-          return [] if @requests >= @producer.max_in_flight
-          return [] if @producer.idempotence.enabled? && !@producer.idempotence.ready?
-          @producer.accumulator.drain(@node_id, now: clock, max_bytes: @producer.max_request_bytes,
-            partition_limit: @producer.partition_limit, identity: identity)
+          return [] if @requests >= @config.max_in_flight
+          return [] if @idempotence.enabled? && !@idempotence.ready?
+          @accumulator.drain(@node_id, now: clock, max_bytes: @config.max_request_bytes,
+            partition_limit: @config.partition_limit, identity: identity)
         end
 
-        def identity = @producer.idempotence.enabled? ? @producer.idempotence : nil
-        def clock = @producer.clock.call
+        def identity = @idempotence.enabled? ? @idempotence : nil
+        def clock = @config.clock.call
 
         def deliver(batches)
           connection, version = connect_for(batches)
@@ -93,7 +109,7 @@ module Async
           request = build_request(batches)
           written = false # set once the connection starts writing the frame: from then on the broker may have it
           on_write = -> {written = true; batches.each {|batch| batch.written = true}}
-          if @producer.acks.zero?
+          if @config.acks.zero?
             within_delivery_budget(batches) do
               connection.request(request, version: version, response: false, on_write: on_write)
             end
@@ -116,7 +132,7 @@ module Async
             batches.each {|batch| fail_batch(batch, e, applied: not_stored_unless_written(batch))}
           end
         rescue StandardError => e
-          @producer.fatal!(e)
+          @context.on_fatal.call(e)
         end
 
         # The leader connection (dial, API versions, SASL), within the delivery budget of the batches. Nothing
@@ -124,7 +140,7 @@ module Async
         # outcome: the batches are retried (or failed) as not sent. Returns nil after handling a failure.
         def connect_for(batches)
           within_delivery_budget(batches) do
-            connection = @producer.cluster.connection(@node_id, purpose: :produce, owner: @producer)
+            connection = @context.cluster.connection(@node_id, purpose: :produce, owner: @context.owner)
             [connection, connection.version_for(PRODUCE)]
           end
         rescue DeliveryBudgetExceeded
@@ -141,7 +157,7 @@ module Async
         # delivery_timeout also covers the time in flight: a request is abandoned (which closes the connection,
         # exactly like a request timeout) once the batch that is closest to its deadline has used up its budget.
         def within_delivery_budget(batches)
-          budget = batches.map {|batch| batch.created_at + @producer.delivery_timeout}.min - clock
+          budget = batches.map {|batch| batch.created_at + @config.delivery_timeout}.min - clock
           raise DeliveryBudgetExceeded if budget <= 0
           Async::Task.current.with_timeout(budget, DeliveryBudgetExceeded) {yield}
         end
@@ -154,8 +170,8 @@ module Async
         # so expired batches fail as plain delivery timeouts (not ambiguous) and the others are simply retried.
         def budget_exhausted(batches, sent: true)
           now = clock
-          expired, alive = batches.partition {|batch| now - batch.created_at >= @producer.delivery_timeout}
-          expired.each {|batch| fail_batch(batch, @producer.delivery_timeout_error(batch),
+          expired, alive = batches.partition {|batch| now - batch.created_at >= @config.delivery_timeout}
+          expired.each {|batch| fail_batch(batch, @context.timeout_error.call(batch),
             applied: sent ? :unknown : not_stored_unless_written(batch))}
           return if alive.empty?
           connection_failed(alive, ConnectionClosedError.new("a Produce request to broker #{@node_id} was abandoned " \
@@ -174,15 +190,15 @@ module Async
             end
             PRODUCE::TopicProduceData.new(name: name, partition_data: data)
           end
-          PRODUCE.new(transactional_id: nil, acks: @producer.acks, timeout_ms: (@producer.request_timeout * 1000).to_i,
+          PRODUCE.new(transactional_id: nil, acks: @config.acks, timeout_ms: (@config.request_timeout * 1000).to_i,
             topic_data: topics)
         end
 
         # acks=0: the broker sends no response, so a completed write is all the confirmation there is.
         def acknowledge_unconfirmed(batches)
           batches.each do |batch|
-            @producer.accumulator.inflight_done(batch)
-            @producer.accumulator.settle_batch(batch) do |entry, _|
+            @accumulator.inflight_done(batch)
+            @accumulator.settle_batch(batch) do |entry, _|
               DeliveryReport.new(topic: batch.topic, partition: batch.partition, offset: -1,
                 timestamp: entry.record.timestamp)
             end
@@ -217,7 +233,7 @@ module Async
           return delivered(batch, result.base_offset, -1) if code == DUPLICATE_SEQUENCE_NUMBER && idempotent?
 
           error = broker_error(batch, result)
-          queue = @producer.accumulator.queue_of(batch)
+          queue = @accumulator.queue_of(batch)
           if RESET_CODES.include?(code) && idempotent?
             reset_and_retry(batch, error)
           elsif code == OUT_OF_ORDER_SEQUENCE_NUMBER && idempotent?
@@ -228,7 +244,7 @@ module Async
             else
               retry_or_fail(batch, error)
             end
-          elsif AMBIGUOUS_CODES.include?(code) && !idempotent? && !@producer.retry_ambiguous
+          elsif AMBIGUOUS_CODES.include?(code) && !idempotent? && !@config.retry_ambiguous
             fail_batch(batch, error, applied: :unknown) # at most once: do not resend what may be stored
           elsif Errors.for_code(code).retriable?
             retry_or_fail(batch, error, refresh: STALE_METADATA_CODES.include?(code))
@@ -237,7 +253,7 @@ module Async
           end
         end
 
-        def idempotent? = @producer.idempotence.enabled?
+        def idempotent? = @idempotence.enabled?
 
         def broker_error(batch, result)
           detail = "#{batch} (#{batch.size} records)"
@@ -249,15 +265,14 @@ module Async
 
         # `base_offset` < 0 means the broker did not tell us (duplicate): offsets are reported as -1.
         def delivered(batch, base_offset, log_append_time)
-          accumulator = @producer.accumulator
-          accumulator.inflight_done(batch)
+          @accumulator.inflight_done(batch)
           if batch.sequenced?
-            queue = accumulator.queue_of(batch)
+            queue = @accumulator.queue_of(batch)
             # Only forward: a duplicate answer for an older retried batch must not lower it.
             queue.acked_sequence = batch.end_sequence if Sequence.later?(batch.end_sequence, queue.acked_sequence)
           end
-          @producer.idempotence.progress!
-          accumulator.settle_batch(batch) do |entry, index|
+          @idempotence.progress!
+          @accumulator.settle_batch(batch) do |entry, index|
             DeliveryReport.new(topic: batch.topic, partition: batch.partition,
               offset: base_offset.negative? ? -1 : base_offset + index,
               timestamp: log_append_time.negative? ? entry.record.timestamp : log_append_time)
@@ -267,52 +282,46 @@ module Async
         # `applied: false` means the broker definitely did not store the batch, so its sequence numbers were
         # not consumed; any other failure leaves it unknown whether they were.
         def fail_batch(batch, error, applied:)
-          accumulator = @producer.accumulator
-          accumulator.inflight_done(batch)
+          @accumulator.inflight_done(batch)
           release_sequence(batch, applied, error)
-          accumulator.settle_batch(batch, error: error)
-          @producer.wake
+          @accumulator.settle_batch(batch, error: error)
+          @context.wake.call
         end
 
         def release_sequence(batch, applied, error)
           return unless batch.sequenced?
-          queue = @producer.accumulator.queue_of(batch)
+          queue = @accumulator.queue_of(batch)
           if applied == false && queue.next_sequence == batch.end_sequence
             queue.next_sequence = batch.base_sequence # nothing was sequenced after it: just take it back
           else
-            reset_producer_id(error)
+            @idempotence.reset!(error)
           end
         end
 
         def retry_or_fail(batch, error, refresh: false)
-          accumulator = @producer.accumulator
           batch.attempts += 1
           batch.last_error = error
-          if batch.attempts > @producer.retries
+          if batch.attempts > @config.retries
             fail_batch(batch, error, applied: :unknown)
             return
           end
-          batch.retry_at = clock + @producer.backoff.delay(batch.attempts)
-          accumulator.requeue(batch)
-          @producer.stale_metadata([batch.topic], sent_at: batch.sent_at) if refresh
-          @producer.wake
+          batch.retry_at = clock + @config.backoff.delay(batch.attempts)
+          @accumulator.requeue(batch)
+          @context.on_refresh.call([batch.topic], sent_at: batch.sent_at) if refresh
+          @context.wake.call
         end
 
         def reset_and_retry(batch, error)
-          reset_producer_id(error)
+          @idempotence.reset!(error)
           retry_or_fail(batch, error)
-        end
-
-        def reset_producer_id(error)
-          @producer.reset_producer_id(error)
         end
 
         # `sent: false` means the failure happened before any Produce byte was written (connection setup), so
         # it is safe to retry whatever the delivery settings say.
         def connection_failed(batches, error, sent: true)
-          @producer.stale_metadata(batches.map(&:topic).uniq, sent_at: batches.map(&:sent_at).min)
+          @context.on_refresh.call(batches.map(&:topic).uniq, sent_at: batches.map(&:sent_at).min)
           batches.each do |batch|
-            if !sent || !error.request_sent? || idempotent? || @producer.retry_ambiguous
+            if !sent || !error.request_sent? || idempotent? || @config.retry_ambiguous
               retry_or_fail(batch, error)
             else
               fail_batch(batch, error, applied: :unknown)
