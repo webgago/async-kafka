@@ -63,7 +63,6 @@ module Async
           @inflight_batches = 0
           @entry_serial = 0
           @unsettled = {}
-          @sealed_notices = []
           @space = Async::Condition.new
           @settled = Async::Condition.new
         end
@@ -122,11 +121,6 @@ module Async
         # ---- appending ----
 
         # Adds a record (whose room was reserved) to its partition's open batch.
-        #
-        # Sealing only queues a `batch_sealed` notification; `deliver_sealed` sends it, and the caller does that
-        # outside any critical section: a partitioner hook may suspend the fiber (the producer can be closed
-        # meanwhile, the task cancelled), and nothing may suspend between the caller's closed check and the
-        # registration of the record.
         def append(entry)
           queue = queue_for(entry.topic, entry.partition)
           batch = queue.open
@@ -149,17 +143,6 @@ module Async
             @wake.call # arms the linger timer
           end
           queue
-        end
-
-        # Sends the queued `batch_sealed` notifications to the partitioner, one at a time. Call it only where a
-        # suspension (or cancellation) of the fiber is harmless: not inside an iteration over the queues, not while
-        # batches are taken but not yet handed over, not between registering a record and returning its handle. A
-        # notification that was not sent because the fiber was cancelled stays queued for the next call.
-        def deliver_sealed
-          return unless @on_batch_sealed
-          while (topic, partition = @sealed_notices.shift)
-            notify_sealed(topic, partition)
-          end
         end
 
         # Seals every open batch so the next drain sends it (flush and close).
@@ -387,21 +370,20 @@ module Async
           @by_leader[leader] << queue if leader
         end
 
-        # Moves the open batch to `ready` and queues the partitioner's `batch_sealed` notification (see
-        # `deliver_sealed`); it never calls the hook itself.
+        # Moves the open batch to `ready`. `on_batch_sealed` (internal: the producer wires it only for the
+        # built-in sticky partitioner) is called inline: it is library code that updates a hash, so it cannot
+        # suspend, and nothing is added to the buffer after this point that its failure could corrupt.
         def seal(queue)
           batch = queue.open or return
           queue.open = nil
           queue.ready << batch
-          @sealed_notices << [batch.topic, batch.partition] if @on_batch_sealed
+          notify_sealed(batch.topic, batch.partition)
         end
 
-        # Calls the partitioner's `batch_sealed` hook. The batch is already sealed (and its records queued), so a
-        # failing hook must not fail the caller: its error is logged and ignored.
         def notify_sealed(topic, partition)
           @on_batch_sealed&.call(topic, partition)
         rescue StandardError => e
-          @logger.warn(self, "partitioner batch_sealed hook raised (ignored)", e)
+          @logger.warn(self, "on_batch_sealed callback raised (ignored)", e)
         end
 
         # The batch to send next for `queue`, or nil: the head of `ready` once its retry backoff has passed,
