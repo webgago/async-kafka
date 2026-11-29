@@ -43,7 +43,7 @@ class FakeSasl
 
     def first(message)
       match = message.match(/\An,(?:a=[^,]*)?,n=([^,]*),r=([^,]*)(?:,.*)?\z/) or return [:error, "invalid client-first message"]
-      @user = match[1].gsub("=2C", ",").gsub("=3D", "=")
+      @user = match[1].gsub("=2C", ",").gsub("=3D", "=").force_encoding(Encoding::UTF_8) # (the wire bytes are UTF-8)
       @client_nonce = match[2]
       @client_first_bare = message.sub(/\An,(?:a=[^,]*)?,/, "")
       @gs2 = message[/\An,(?:a=[^,]*)?,/]

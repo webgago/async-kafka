@@ -28,6 +28,11 @@ module Async
         def to_s = MASK
         def pretty_print(pp) = pp.text(inspect)
         def marshal_dump = raise(TypeError, "a secret cannot be marshalled")
+
+        # The other generic serialisers walk instance variables: YAML.dump / Psych (`encode_with`) and ActiveSupport's
+        # Object#as_json would otherwise print the value of every configuration object that holds a Secret.
+        def encode_with(coder) = coder.represent_scalar(nil, MASK)
+        def as_json(*) = MASK
       end
     end
   end

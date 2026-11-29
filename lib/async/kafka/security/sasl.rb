@@ -39,6 +39,7 @@ module Async
           def inspect = "#<#{self.class.name} value=#{Secret::MASK} extensions=#{extensions.keys.inspect}>"
           def to_s = inspect
           def pretty_print(pp) = pp.text(inspect) # Data#pretty_print would print the value
+          def marshal_dump = raise(TypeError, "a token cannot be marshalled")
         end
 
         # mechanism::   :plain, :scram_sha_256, :scram_sha_512 or :oauthbearer

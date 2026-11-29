@@ -454,4 +454,58 @@ it "does not expose an echoed unpadded Base64url form of the password" do
       expect(proof.call("p\xE9".dup.force_encoding(Encoding::ISO_8859_1))).to be == proof.call("p\u00E9")
     end
   end
+
+  describe "non-ASCII user names" do
+    NAMES = ["j\u00FCrgen", "\u7528\u6237", "ju\u0308rgen", "caf\u00E9=a,b"].freeze
+
+    def user_connect(mechanism, username)
+      FakeBroker.run(topics: {"a" => 1}, sasl: FakeSasl.new(users: {"j\u00FCrgen" => "pw", "\u7528\u6237" => "pw",
+        "ju\u0308rgen" => "pw", "caf\u00E9=a,b" => "pw"})) do |broker|
+        security = AKS::Security.new(protocol: :sasl_plaintext, sasl: {mechanism: mechanism, username: username, password: "pw"})
+        outcome = sec_outcome {sec_connection(broker, security: security).connect}
+        [outcome, broker.sasl.authentications.map(&:user)]
+      end
+    end
+
+    %i[plain scram_sha_256 scram_sha_512].each do |mechanism|
+      NAMES.each do |name|
+        it "authenticates #{name.inspect} with #{mechanism}" do
+          outcome, users = user_connect(mechanism, name)
+          expect(outcome).not.to be_a(Exception)
+          expect(users).to be == [name]
+        end
+      end
+
+      it "treats a binary user name holding UTF-8 bytes as that name with #{mechanism}" do
+        outcome, users = user_connect(mechanism, "j\u00FCrgen".b)
+        expect(outcome).not.to be_a(Exception)
+        expect(users).to be == ["j\u00FCrgen"]
+      end
+    end
+
+    it "keeps NFC and NFD names distinct (no normalisation, as in Kafka)" do
+      expect(user_connect(:scram_sha_256, "ju\u0308rgen").last).to be == ["ju\u0308rgen"]
+    end
+
+    it "escapes = and , in the SCRAM-sent user name, non-ASCII or not" do
+      config = AKS::Security::Sasl::Config.new(mechanism: :scram_sha_256, username: "caf\u00E9=a,b", password: "pw",
+        authzid: "\u00FC=x,y")
+      first = AKS::Security::Sasl::Scram.new(config, nonce: -> {"abc"}).initial_response
+      expect(first.b).to be == "n,a=\u00FC=3Dx=2Cy,n=caf\u00E9=3Da=2Cb,r=abc".b
+    end
+
+    it "refuses a user name with invalid UTF-8 bytes with a clear ConfigError" do
+      [-> {"j\xFCrgen".b.then {|b| b.force_encoding("UTF-8")}}, -> {"j\xFCrgen"}, -> {"j\xFCrgen".b}].each do |make|
+        error = begin
+          AKS::Security::Sasl::Config.new(mechanism: :scram_sha_256, username: make.call, password: "pw")
+          nil
+        rescue => e
+          e
+        end
+        expect(error).to be_a(AKS::ConfigError)
+        expect(error.message).to be(:include?, "username")
+        expect(error.message).to be(:include?, "UTF-8")
+      end
+    end
+  end
 end
