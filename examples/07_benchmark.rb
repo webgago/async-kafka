@@ -42,14 +42,19 @@ Sync do
   Async::Kafka::Consumer.open(cluster: cluster, auto_offset_reset: :earliest) do |consumer|
     consumer.assign(Examples.partitions_of(cluster, topic))
     read = 0
+    idle_timeout = false
     seconds = measure do
-      consumer.each_batch(timeout: 5.0, max_records: 5000) do |records|
-        break if records.empty? # nothing for 5 s: something is wrong, stop instead of hanging
+      while read < count
+        records = consumer.poll(timeout: 5.0, max_records: 5000)
+        if records.empty?
+          idle_timeout = true
+          break
+        end
         read += records.size
-        break if read >= count
       end
     end
     report("consume", read, size, seconds)
+    warn "consume incomplete: received #{read} of #{count} records before a 5-second idle timeout" if idle_timeout
   end
 ensure
   cluster&.close
