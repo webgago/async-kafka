@@ -1,0 +1,614 @@
+# Backlog
+
+One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`). It records facts, not priorities:
+the order is by area, the ids are stable (`B-01`, ...), and nothing here says what to do first. Flaky tests are not
+listed: the test suite is treated as stable.
+
+Status values: **NOT BUILT** (a feature that does not exist), **PARTIAL** (exists, with a stated gap), **KNOWN LIMIT**
+(behaviour that is accepted or deliberate, may be revisited), **UNVERIFIED** (a claim or behaviour nobody has checked).
+"Evidence" is `file:line` on this tree, relative to the repository root. Where an item rests on a report of an earlier
+read-only audit that was not re-checked, it says so. Detailed findings with reproductions are in
+[`INVESTIGATIONS.md`](INVESTIGATIONS.md); the current state is in [`STATUS.md`](STATUS.md).
+
+## Index
+
+| Id | Title | Status | Area |
+|---|---|---|---|
+| B-01 | Fetch sessions | NOT BUILT | Protocol/Fetch |
+| B-02 | KIP-320 truncation detection | NOT BUILT | Protocol/Fetch |
+| B-03 | Follower fetching, rack-aware fetch | NOT BUILT | Protocol/Fetch |
+| B-04 | Fetch v13+ and Produce v12+ (topic ids) | NOT BUILT | Protocol/Fetch |
+| B-05 | A long poll is not interrupted when the assignment changes | PARTIAL | Protocol/Fetch |
+| B-06 | No lag metrics | NOT BUILT | Protocol/Fetch |
+| B-07 | Snappy, LZ4 and ZSTD codecs | NOT BUILT | Protocol/Fetch |
+| B-08 | The consumer always decodes with the default compression registry | PARTIAL | Protocol/Fetch |
+| B-09 | `Cluster#metadata` can still force a full refresh | KNOWN LIMIT | Protocol/Fetch |
+| B-10 | OUT_OF_ORDER_SEQUENCE_NUMBER retry loop | PARTIAL | Producer |
+| B-11 | acks=0 records are lost when the broker rejects the request | KNOWN LIMIT | Producer |
+| B-12 | Producer transactions | NOT BUILT | Producer |
+| B-13 | Broker-side MESSAGE_TOO_LARGE batch splitting | NOT BUILT | Producer |
+| B-14 | Produce response leader hints and adaptive partitioning | NOT BUILT | Producer |
+| B-15 | Retired senders are never removed | PARTIAL | Producer |
+| B-16 | `Partitioner::RoundRobin` cursor never shrinks and is not wired in | KNOWN LIMIT | Producer |
+| B-17 | Stale-leader handling was never audited | UNVERIFIED | Producer |
+| B-18 | KIP-848 (new group protocol) | NOT BUILT | Consumer/Groups |
+| B-19 | Sticky and cooperative-sticky assignors | NOT BUILT | Consumer/Groups |
+| B-20 | Rack-aware assignment | NOT BUILT | Consumer/Groups |
+| B-21 | Pattern subscriptions | NOT BUILT | Consumer/Groups |
+| B-22 | Only `Async::Kafka.consume` starts its own reactor | KNOWN LIMIT | Consumer/Groups |
+| B-23 | Cluster options passed together with `cluster:` are ignored | KNOWN LIMIT | Consumer/Groups |
+| B-24 | No shipped testing module; `Processor` needs a real consumer | PARTIAL | Consumer/Groups |
+| B-25 | `ConfigError` is not an `ArgumentError` | KNOWN LIMIT | Consumer/Groups |
+| B-26 | The coordinator lookup is the one retry loop not on `until_deadline` | PARTIAL | Consumer/Groups |
+| B-27 | Explicit rescue lists left on purpose | KNOWN LIMIT | Consumer/Groups |
+| B-28 | Several shutdown entry points and two wait sentinels remain | KNOWN LIMIT | Consumer/Groups |
+| B-29 | LeaveGroup reasons are fixed text | NOT BUILT | Consumer/Groups |
+| B-30 | Accepted behaviour limits carried over from the 2026-11 handoff | KNOWN LIMIT / UNVERIFIED | Consumer/Groups |
+| B-31 | GSSAPI/Kerberos | NOT BUILT | Security |
+| B-32 | SASLprep for SCRAM | NOT BUILT | Security |
+| B-33 | OAUTHBEARER: token acquisition (OIDC) and `authzid` | NOT BUILT | Security |
+| B-34 | TLS context reload, session resumption tuning, per-broker overrides, delegation tokens | NOT BUILT | Security |
+| B-35 | The re-authentication late-timer fix was tested with a CPU spin only | UNVERIFIED | Security |
+| B-36 | Admin: `describe_group` and `delete_group` | NOT BUILT | Admin |
+| B-37 | Admin: everything beyond create/list/delete topic | NOT BUILT | Admin |
+| B-38 | Admin is outside `ClientLifecycle`, `Options` and `KAFKA_BOOTSTRAP_SERVERS` | PARTIAL | Admin |
+| B-39 | Java option-name accuracy notes in the option schemas | PARTIAL | Docs |
+| B-40 | Examples, security suite and restart suite are not run by CI | KNOWN LIMIT | Tooling/Environment |
+| B-41 | async-runner 0.2.0 is GitHub-only; no `--commit` CLI flag | KNOWN LIMIT | Tooling/Environment |
+| B-42 | The examples broker is unsuitable for the group integration tests | KNOWN LIMIT | Tooling/Environment |
+| B-43 | Kafka 3.x was never exercised | UNVERIFIED | Compatibility |
+| B-44 | Snappy Xerial framing and the lz4 gem choice | UNVERIFIED | Compatibility |
+| B-45 | Default `group.version` for KIP-848 on 4.0 brokers | UNVERIFIED | Compatibility |
+| B-46 | Research sources not read in full | UNVERIFIED | Compatibility |
+
+## Protocol/Fetch
+
+### B-01. Fetch sessions
+
+- **Status:** NOT BUILT
+- **What:** Every Fetch request lists all of its partitions in full (`session_id` 0, `session_epoch` -1,
+  `forgotten_topics_data` empty), so no incremental fetch sessions (KIP-227) are used.
+- **Evidence:** `lib/async/kafka/consumer/broker_fetcher.rb:93,105-106`.
+- **Origin:** PLAN milestone 6a notes ("Not done").
+- **Known / not known:** Known: it is the documented current design. Not known: what it costs on a consumer with many
+  partitions per broker (never measured).
+- **Repro:** n/a.
+
+### B-02. KIP-320 truncation detection
+
+- **Status:** NOT BUILT
+- **What:** The partition's leader epoch is sent as `current_leader_epoch` but `last_fetched_epoch` is always -1, so
+  the broker is never asked to detect log truncation after a leader change.
+- **Evidence:** `consumer/broker_fetcher.rb:99-100`; `metadata.rb:13` stores `leader_epoch`.
+- **Origin:** PLAN 6a notes; PLAN section 3 item 3 ("leader-epoch tracking", which today means stored and sent only).
+- **Known / not known:** Not known how the consumer behaves on a truncated log (not tested; the only epoch-related
+  handling found is `OFFSET_OUT_OF_RANGE` at `consumer/fetcher.rb:336`).
+- **Repro:** n/a.
+
+### B-03. Follower fetching, rack-aware fetch
+
+- **Status:** NOT BUILT
+- **What:** `rack_id` is sent as `""` and `preferred_read_replica` of the response is not used, so a consumer always
+  reads from the partition leader (KIP-392).
+- **Evidence:** `consumer/broker_fetcher.rb:106`.
+- **Origin:** PLAN 6a and 6b notes.
+- **Known / not known:** Known: no code path uses a replica. Not known: nothing else.
+- **Repro:** n/a.
+
+### B-04. Fetch v13+ and Produce v12+ (topic ids)
+
+- **Status:** NOT BUILT
+- **What:** The preferred maximum versions are Fetch 12 and Produce 11, below the versions that identify topics by id.
+  Kafka 4.0 brokers offer Produce up to 12 (PLAN, from an earlier read of the schema; not re-checked here).
+- **Evidence:** `versions.rb:11-16`; `protocol/codegen/apis.rb:9-28` generates from the 4.0.0 schemas.
+- **Origin:** PLAN section 3 (API versions) and 6a notes.
+- **Known / not known:** Known: negotiation takes `min(preferred max, broker max)`. Not known: which broker versions
+  would need a higher version to keep working (Kafka 4.1+ and newer were not exercised).
+- **Repro:** n/a.
+
+### B-05. A long poll is not interrupted when the assignment changes
+
+- **Status:** PARTIAL
+- **What:** `Fetcher#assignment_changed` ends the *client-side* polls that were waiting, but according to the PLAN a
+  partition added to a broker that already has a Fetch outstanding waits for that Fetch to finish, at most
+  `fetch_max_wait`. That broker-side wait is not interrupted.
+- **Evidence:** `consumer/fetcher.rb:83,104,133`. The behaviour of the outstanding broker request is from the PLAN notes
+  and an earlier audit that found no interrupting code by search; not re-verified by running.
+- **Origin:** PLAN 6a notes.
+- **Known / not known:** Not known how large the delay is in practice (bounded by `fetch_max_wait`, default 0.5 s).
+- **Repro:** n/a.
+
+### B-06. No lag metrics
+
+- **Status:** NOT BUILT
+- **What:** No API reports consumer lag (end offset minus position), per partition or in total, and there are no
+  client metrics in general.
+- **Evidence:** a search of `lib/` for lag finds nothing beyond `end_offsets`/`positions` building blocks
+  (`consumer.rb`); `Processor` stats (`processor.rb:31-32`) have no lag field.
+- **Origin:** PLAN 6a notes.
+- **Known / not known:** Known: `Consumer#end_offsets` and `#positions` exist, so lag can be computed by the caller.
+- **Repro:** n/a.
+
+### B-07. Snappy, LZ4 and ZSTD codecs
+
+- **Status:** NOT BUILT
+- **What:** Only `none` and `gzip` are registered. A user can register other codecs (`Compression.register`) with a gem
+  of their choice; the library ships none and reading a batch with an unregistered codec fails.
+- **Evidence:** `record_batch/compression.rb:100-101` (registry), `:13-25` (registration example), `:34` (`KNOWN_IDS`).
+- **Origin:** PLAN milestone 8 ("Compression codecs ... remain"), HANDOFF 5.6.
+- **Known / not known:** See B-44 for the unverified framing and gem questions.
+- **Repro:** n/a.
+
+### B-08. The consumer always decodes with the default compression registry
+
+- **Status:** PARTIAL
+- **What:** `Producer` takes a `compression:` setting but a consumer cannot be given its own codec registry: fetch
+  parsing uses `Compression.default`, so codecs must be registered globally.
+- **Evidence:** `consumer/fetch_parser.rb:37`, `consumer/fetcher.rb:348`.
+- **Origin:** PLAN 6a and 6b notes ("a per-consumer compression registry").
+- **Known / not known:** Known: `RecordBatch` itself accepts a `registry:` argument (`fetch_parser.rb:37` passes the
+  default one).
+- **Repro:** n/a.
+
+### B-09. `Cluster#metadata` can still force a full refresh
+
+- **Status:** KNOWN LIMIT
+- **What:** `Cluster#metadata` runs a forced refresh of *all* topics when the last full snapshot is older than
+  `metadata_max_age` (default 300 s). The 300 s stall of I-H1 is gone because `connection`/`broker` no longer call it;
+  it is reached only through `Cluster#topics`, `#topic` and the first load. `Admin` calls
+  `refresh_metadata!(force: true)` directly.
+- **Evidence:** `cluster.rb:151-154,180-181`; `admin.rb:87,154`.
+- **Origin:** RECOMMENDATIONS I-H1 (audit remainder).
+- **Known / not known:** Not known whether any caller of `topics`/`topic` runs often enough on a big cluster for this
+  to matter.
+- **Repro:** n/a.
+
+## Producer
+
+### B-10. OUT_OF_ORDER_SEQUENCE_NUMBER retry loop
+
+- **Status:** PARTIAL
+- **What:** An idempotent batch answered with error 45 whose `base_sequence` differs from `queue.acked_sequence` goes to
+  `retry_or_fail` unchanged: same bytes, same producer id, same sequence, until `delivery_timeout`. Only the equal case
+  resets the producer id. Later batches of the partition queue behind it. Whether a real broker sends 45 in the
+  "behind" case was not shown.
+- **Evidence:** `producer/sender.rb:230-258` (`handle_partition`, the branch at 239-246), `:302-313` (`retry_or_fail`),
+  `:315-318` (`reset_and_retry`), `producer/dispatcher.rb:134-139` (expiry resets the id), `producer/batch.rb:18`
+  (`Sequence.later?`, used only at `sender.rb:273`).
+- **Origin:** investigation of 2026-11 (INVESTIGATIONS section 1).
+- **Known / not known:** Known: measured behaviour in the fake broker (40 or 41 retries, `DeliveryTimeoutError` at
+  2.0 s). Not known: a real broker producing that state; what the Java client does exactly (labelled recollection).
+- **Repro:** `docs/dev/repro/oosn_repro.rb`.
+
+### B-11. acks=0 records are lost when the broker rejects the request
+
+- **Status:** KNOWN LIMIT
+- **What:** With `acks: 0` the producer treats a completed socket write as delivery. When the broker cannot serve the
+  request (observed: a partition whose log does not exist yet, right after topic creation) it drops that partition's
+  records and closes the connection; the producer has already settled the handles with offset -1, and `flush`/`close`
+  return normally. The integration test that creates a topic and produces with acks 0 immediately has the same shape.
+- **Evidence:** `producer/sender.rb:112-116` (acks 0 branch), `:198-206` (`acknowledge_unconfirmed`),
+  `connection.rb:269-285,344-358` (`send_without_response`, `write_request`), `connection.rb:41` (plain TCP socket),
+  `test/integration/producer.rb:154-163,173` (the acks=0 scenario and its read-back comment).
+- **Origin:** investigation of 2026-11 (INVESTIGATIONS section 2).
+- **Known / not known:** Known: mechanism, rate on one machine (2 to 3 of 60 iterations), controls. Not known: the exact
+  moment the broker closes the connection; the integration test itself was not run under instrumentation.
+- **Repro:** `docs/dev/repro/acks0_fake_repro.rb` (deterministic), `acks0.rb`, `acks0_trace.rb`, `acks0_trace2.rb`
+  (real broker).
+
+### B-12. Producer transactions
+
+- **Status:** NOT BUILT
+- **What:** `transactional_id` is always `nil`; `InitProducerId` (v4) is used for idempotence only, and there are no
+  `AddPartitionsToTxn`, `EndTxn` or `AddOffsetsToTxn` messages in the generated API list. Reading transactional data
+  (`isolation_level: :read_committed`) works.
+- **Evidence:** `producer/idempotence.rb:160`, `producer/sender.rb:193`, `protocol/codegen/apis.rb:9-28`,
+  `consumer/config.rb:26`.
+- **Origin:** PLAN milestone 10 (10a).
+- **Known / not known:** Not known: nothing beyond that the transaction code of other clients was not read in full
+  (B-46).
+- **Repro:** n/a.
+
+### B-13. Broker-side MESSAGE_TOO_LARGE batch splitting
+
+- **Status:** NOT BUILT
+- **What:** When the broker answers `MESSAGE_TOO_LARGE` (non-retriable) the batch fails with it. The producer only splits
+  a batch on its own when its compressed encoding exceeds `max_batch_bytes` (client side), like Java does for its own
+  estimate, but does not split and resend after the broker's rejection.
+- **Evidence:** `producer/sender.rb:236-257` (no special case for code 10), `errors/codes.rb:27,162`,
+  `producer/accumulator.rb:525-548` (the client-side split).
+- **Origin:** PLAN milestone 5 notes ("Not done").
+- **Known / not known:** Not known: how often a real broker rejects a batch the client considered within limits.
+- **Repro:** n/a.
+
+### B-14. Produce response leader hints and adaptive partitioning
+
+- **Status:** NOT BUILT
+- **What:** `current_leader` and `node_endpoints` in Produce responses (v10+) are not used to skip a metadata round
+  trip after a leader change, and the sticky partitioner has no load statistics (Java's adaptive partitioning).
+- **Evidence:** no use of either field in `producer/*.rb` (search); `partitioner.rb:15-68` (sticky only).
+- **Origin:** PLAN milestone 5 notes.
+- **Known / not known:** Not known: nothing measured.
+- **Repro:** n/a.
+
+### B-15. Retired senders are never removed
+
+- **Status:** PARTIAL
+- **What:** `Dispatcher#ensure_senders` creates one sender (one fiber) per leader node id and only stops them when the
+  producer stops; a long-running producer on a cluster that keeps replacing broker ids slowly accumulates idle sender
+  fibers. The HANDOFF suggested removing empty leader buckets and stopping senders without partitions or in-flight
+  requests.
+- **Evidence:** `producer/dispatcher.rb:45,95,107,128-131` (`@senders` is only added to at 130).
+- **Origin:** HANDOFF 5.3 (a bot comment on PR #5 that was merged unfixed).
+- **Known / not known:** Known: no code removes an entry. Not known: the real-world growth rate.
+- **Repro:** n/a.
+
+### B-16. `Partitioner::RoundRobin` cursor never shrinks and is not wired in
+
+- **Status:** KNOWN LIMIT
+- **What:** `RoundRobin` keeps a cursor per topic ever seen and never drops it. It is a standalone partitioner (any
+  callable can be passed as `partitioner:`); the producer's own sticky logic does not use it.
+- **Evidence:** `partitioner.rb:76-86` (`@cursor = Hash.new(-1)` at 78).
+- **Origin:** RECOMMENDATIONS I-L1 (left as is).
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-17. Stale-leader handling was never audited
+
+- **Status:** UNVERIFIED
+- **What:** A bot review summary of PR #9 said "stale leader handling" without any detail; it was never investigated.
+  The producer classifies `NOT_LEADER_OR_FOLLOWER`, `LEADER_NOT_AVAILABLE`, `UNKNOWN_TOPIC_OR_PARTITION` and a few
+  more as "our leader is stale" and requests a metadata refresh with the retry; whether that covers every case (and the
+  consumer side) was not reviewed.
+- **Evidence:** `producer/sender.rb:23-28` (`STALE_METADATA_CODES`), `:250` (use in `handle_partition`).
+- **Origin:** HANDOFF 5.3.
+- **Known / not known:** Known: handling exists. Not known: whether it is complete; the lead is "probably look at how the
+  producer reacts to NOT_LEADER responses and metadata that names a stale leader" (the earlier handoff's words).
+- **Repro:** n/a.
+
+## Consumer/Groups
+
+### B-18. KIP-848 (new group protocol)
+
+- **Status:** NOT BUILT
+- **What:** Only the classic group protocol (JoinGroup/SyncGroup/Heartbeat) exists. No `ConsumerGroupHeartbeat` message
+  is generated.
+- **Evidence:** `protocol/codegen/apis.rb:9-28`; the only mention is an error text at `errors/codes.rb:130`.
+- **Origin:** PLAN milestone 9.
+- **Known / not known:** See B-45 for the unverified broker default.
+- **Repro:** n/a.
+
+### B-19. Sticky and cooperative-sticky assignors
+
+- **Status:** NOT BUILT
+- **What:** Only `Range` and `RoundRobin` exist, and rebalances are eager (all partitions are revoked). A custom assignor
+  is any object with `#name` and `#assign(members, partitions)`; `Member` already carries owned partitions and the
+  generation of v1+ subscriptions "for a later sticky assignor".
+- **Evidence:** `consumer/assignors.rb:43,66`, `:18-26` (the `Member` data), `consumer/group/member.rb:569`.
+- **Origin:** PLAN milestones 6b notes and 9; README status line.
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-20. Rack-aware assignment
+
+- **Status:** NOT BUILT
+- **What:** `rack_id` is read from subscriptions and carried in `Assignors::Member` but the assignors ignore it.
+- **Evidence:** `consumer/assignors.rb:9,22-24`, `consumer/group/member.rb:569`.
+- **Origin:** PLAN milestone 6b notes.
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-21. Pattern subscriptions
+
+- **Status:** NOT BUILT
+- **What:** `subscribe` takes explicit topic names, each validated as a topic name; there is no regular-expression
+  subscription and no mechanism to follow new matching topics.
+- **Evidence:** `consumer.rb:197-209`; `docs/consumer-groups.md:204`.
+- **Origin:** PLAN milestone 6b notes.
+- **Known / not known:** n/a (found by a search; a differently named implementation is unlikely).
+- **Repro:** n/a.
+
+### B-22. Only `Async::Kafka.consume` starts its own reactor
+
+- **Status:** KNOWN LIMIT
+- **What:** `Async::Kafka.consume` runs a `Sync` when called outside a reactor and returns `nil` on `Interrupt`. `Producer`,
+  `Consumer` and `Admin` (`new` and `open`) and the other entry points raise `ReactorRequiredError` outside one, so the
+  smallest producer script still needs `Sync { ... }`.
+- **Evidence:** `processor.rb:794-803`; `client_lifecycle.rb:80`, `admin.rb:46,117`, `producer.rb:133,156`,
+  `consumer.rb:363`, `processor.rb:259`.
+- **Origin:** RECOMMENDATIONS A-M5 (remainder).
+- **Known / not known:** Known: documented in `docs/getting-started.md`. It is a design choice, not a defect, unless
+  the owner decides otherwise.
+- **Repro:** n/a.
+
+### B-23. Cluster options passed together with `cluster:` are ignored
+
+- **Status:** KNOWN LIMIT
+- **What:** `Producer.new` and `Consumer.new` (and so `Processor`) accept Cluster options (`connect_timeout:`,
+  `metadata_min_age:`, `socket_factory:`, `security_protocol:`, ...). With `cluster:` they are accepted by name (an
+  unknown name still raises with a "did you mean" hint) but their values are dropped without a warning: the shared
+  cluster keeps its own settings. The code comments say so.
+- **Evidence:** `client_lifecycle.rb:75,89-94`, `producer.rb:66-67`, `consumer.rb:81-82`, `options.rb:78-91`.
+- **Origin:** RECOMMENDATIONS A-L4 follow-up (re-verified in this audit).
+- **Known / not known:** Not known: whether the values of such options are validated (`Cluster.new` is not called when
+  a cluster is given, so probably not; not tested).
+- **Repro:** n/a.
+
+### B-24. No shipped testing module; `Processor` needs a real consumer
+
+- **Status:** PARTIAL
+- **What:** `ConsumerRecord.build` and the documented stats list help to test handlers, but no `async/kafka/testing`
+  module ships (the in-process fake broker lives in `test/async/kafka/fake_broker.rb` only), and `Processor` takes a
+  `consumer:` but not a plain record source.
+- **Evidence:** `consumer/record.rb` (`build`), `processor.rb:214,341`; `docs/processing.md:167-170`.
+- **Origin:** RECOMMENDATIONS A-M6.
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-25. `ConfigError` is not an `ArgumentError`
+
+- **Status:** KNOWN LIMIT
+- **What:** The review proposed a marker module so that `rescue ArgumentError` keeps catching configuration errors. It
+  was not adopted: `ConfigError < Error`, and `errors.rb` explains why it cannot be mixed in.
+- **Evidence:** `errors.rb:141-146`; `docs/errors.md`.
+- **Origin:** RECOMMENDATIONS A-H4 / I-H2.
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-26. The coordinator lookup is the one retry loop not on `until_deadline`
+
+- **Status:** PARTIAL
+- **What:** `Retry.until_deadline` replaced the hand-written loops of I-M3; the coordinator lookup still uses
+  `Retry.run` (the original single use) with its own `rescue ConnectionError, NoBrokerAvailableError`.
+- **Evidence:** `consumer/group/coordinator.rb:145` (`Retry.run`), `:173`.
+- **Origin:** RECOMMENDATIONS I-M3 (remainder).
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-27. Explicit rescue lists left on purpose
+
+- **Status:** KNOWN LIMIT
+- **What:** The review proposed `rescue Error => e; raise unless e.transient?` everywhere. A few sites still list
+  `ConnectionError, NoBrokerAvailableError, ...` explicitly, each with a comment explaining why a retriable
+  `KafkaError` must (or must not) propagate there.
+- **Evidence:** `consumer/group/coordinator.rb:108-110,172-173`, `consumer/group/member.rb:703-704`,
+  `consumer/group/topic_watch.rb:51-52,66-67`, `consumer/offsets.rb:153,164-166`, `producer.rb:360`.
+- **Origin:** RECOMMENDATIONS I-H2 (remainder).
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-28. Several shutdown entry points and two wait sentinels remain
+
+- **Status:** KNOWN LIMIT
+- **What:** `Group::Member` has a state table and shared primitives (`give_up_assignment`, `stop_fibers`, `safe_commit`,
+  `invoke_callback`), but `unsubscribe`, `close`, `abandon!`, `orphaned!`, `leave_idle` and `fail!` still exist as
+  separate entry points that sequence their own steps. `Producer::MetadataWaitExceeded` and
+  `Sender::DeliveryBudgetExceeded` remain as private exception sentinels for `Retry.until_deadline` and `with_timeout`
+  (they are not condition waits).
+- **Evidence:** `consumer/group/member.rb:213,224,257,272,380,730` (entry points), `:56` (`TRANSITIONS`), `:410-422,
+  618,644,658` (primitives); `producer.rb:385`, `producer/sender.rb:154-155`.
+- **Origin:** RECOMMENDATIONS I-H3 and I-M4 (remainders).
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-29. LeaveGroup reasons are fixed text
+
+- **Status:** NOT BUILT
+- **What:** LeaveGroup carries a fixed reason string such as "the consumer unsubscribed"; there is no richer reason.
+- **Evidence:** `consumer/group/member.rb:236`.
+- **Origin:** PLAN milestone 6b notes.
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-30. Accepted behaviour limits carried over from the 2026-11 handoff
+
+- **Status:** KNOWN LIMIT (some UNVERIFIED)
+- **What:** The list is in `STATUS.md` section 7: the singleton oversized batch (re-verified), more than five batches in
+  flight after an unacknowledged one, trailing bytes after gzip data tolerated, replay after SASL re-authentication
+  longer than the session lifetime (the guide now describes chunked release), a commit already on the wire not
+  recalled, a failing lookup redialling after a consumer closed until `api_timeout`.
+- **Evidence:** `producer/accumulator.rb:532`, `connection.rb:538`, `docs/SECURITY.md:114-120`; the others were not
+  re-checked.
+- **Origin:** HANDOFF 5.4.
+- **Known / not known:** Not re-verified: the in-flight window, gzip trailing bytes, the commit and lookup limits.
+- **Repro:** n/a.
+
+## Security
+
+### B-31. GSSAPI/Kerberos
+
+- **Status:** NOT BUILT
+- **What:** Configuring it raises a `ConfigError` naming the supported mechanisms.
+- **Evidence:** `security/sasl.rb:13,109`.
+- **Origin:** PLAN milestone 8; README status line.
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-32. SASLprep for SCRAM
+
+- **Status:** NOT BUILT
+- **What:** Passwords are used as UTF-8 bytes without SASLprep normalisation, so a non-ASCII password that the broker
+  stored in normalised form may not match.
+- **Evidence:** `security/sasl/scram.rb:16` (comment) and the SASL docs.
+- **Origin:** PLAN milestone 8 notes.
+- **Known / not known:** Not known: whether any real broker stores non-ASCII credentials in a way that needs it.
+- **Repro:** n/a.
+
+### B-33. OAUTHBEARER: token acquisition (OIDC) and `authzid`
+
+- **Status:** NOT BUILT
+- **What:** The token is a user-supplied callable (`token:`), called on every (re-)authentication and never cached; the
+  library fetches no tokens itself. `authzid` is rejected for OAUTHBEARER.
+- **Evidence:** `security/sasl.rb:49,79-80,131`.
+- **Origin:** PLAN milestone 8 notes.
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-34. TLS context reload, session resumption tuning, per-broker overrides, delegation tokens
+
+- **Status:** NOT BUILT
+- **What:** A running client cannot reload certificates (build a new `Security`/client); there are no per-broker TLS or
+  SASL overrides and no delegation-token mechanism.
+- **Evidence:** `docs/SECURITY.md` ("Not supported" paragraph after the re-authentication section); a search of
+  `security/` finds none of them.
+- **Origin:** PLAN milestone 8 notes.
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-35. The re-authentication late-timer fix was tested with a CPU spin only
+
+- **Status:** UNVERIFIED
+- **What:** `Connection#begin_reauth_if_due` closes the gate from the request path when the deadline has passed and the
+  timer fiber is late. The tests make the timer fiber late by blocking the reactor in a CPU spin; a real GC pause or
+  a busy reactor was not exercised.
+- **Evidence:** `connection.rb:265,276,551-556`; `test/async/kafka/security_reauth.rb:475-512`.
+- **Origin:** PR #31 / INVESTIGATIONS section 5.
+- **Known / not known:** See the investigation.
+- **Repro:** `test/async/kafka/security_reauth.rb` (part of the unit suite).
+
+## Admin
+
+### B-36. Admin: `describe_group` and `delete_group`
+
+- **Status:** NOT BUILT
+- **What:** The RECOMMENDATIONS proposal listed both calls. The `DescribeGroups` and `DeleteGroups` messages are not
+  generated because they are not in the codegen API list.
+- **Evidence:** `protocol/codegen/apis.rb:9-28` (18 APIs, no group administration), `admin.rb:62,85,94` (the only
+  public calls), `lib/async/kafka/protocol/messages/` (no matching file).
+- **Origin:** RECOMMENDATIONS A-H2; PLAN milestone 10b.
+- **Known / not known:** Adding them means adding the names to `APIS`, fetching and generating the schemas
+  (`rake kafka:schemas:fetch kafka:schemas:generate`), and the preferred versions in `versions.rb`.
+- **Repro:** n/a.
+
+### B-37. Admin: everything beyond create/list/delete topic
+
+- **Status:** NOT BUILT
+- **What:** No describe/alter configs (the `DescribeConfigs` message is generated and unused), partition changes, ACLs,
+  offsets or consumer-group listing.
+- **Evidence:** `admin.rb` public methods; `protocol/codegen/apis.rb:26` (`DescribeConfigs` listed).
+- **Origin:** PLAN milestone 10b.
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-38. Admin is outside `ClientLifecycle`, `Options` and `KAFKA_BOOTSTRAP_SERVERS`
+
+- **Status:** PARTIAL
+- **What:** `Producer` and `Consumer` use `ClientLifecycle#setup_cluster!` (reactor check, `bootstrap_servers:`/`cluster:`
+  rules, option schemas with "did you mean", `ENV["KAFKA_BOOTSTRAP_SERVERS"]` default). `Admin` hand-writes its
+  constructor checks, passes `**cluster_options` straight to `Cluster.new` and requires an explicit
+  `bootstrap_servers:` or `cluster:` (the environment variable is not read). Its options are not in the generated
+  `docs/OPTIONS.md` (`docs/admin.md` lists them).
+- **Evidence:** `admin.rb:44-57`, `client_lifecycle.rb:78-95`, `docs/OPTIONS.md:17`.
+- **Origin:** RECOMMENDATIONS audit (observed, undocumented).
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+## Docs
+
+### B-39. Java option-name accuracy notes in the option schemas
+
+- **Status:** PARTIAL
+- **What:** All 41 Java option names claimed in `docs/OPTIONS.md` exist; none is wrong. Seven optional accuracy fixes
+  were found. Edit the schema source and regenerate with `bundle exec rake docs:options` (the checked-in file is
+  generated and checked by a test). Line numbers re-checked on this tree; Java defaults are from the Kafka 4.0
+  producer and consumer configuration pages as summarised second-hand (see INVESTIGATIONS section 4).
+
+| # | File:line | Old | New or change |
+|---|---|---|---|
+| 1 | `lib/async/kafka/consumer/config.rb:69-70` (`api_timeout`) | `doc: "how long beginning_offsets & co. keep retrying retriable errors"` | append "(Java's default is 60 s)"; ours is 30 s |
+| 2 | `lib/async/kafka/consumer/config.rb:66-67` (`connections_max_idle`) | `java: "connections.max.idle.ms (here only for brokers that lead none of the assigned partitions)"` | add "; Java's default is 540 s" (ours 600 s) |
+| 3 | `lib/async/kafka/consumer/config.rb:106-107` (`leave_on_close`) | `java: "internal.leave.group.on.close"` | `java: "internal.leave.group.on.close (internal, undocumented in Java)"` |
+| 4 | `lib/async/kafka/cluster.rb:41-42` (`max_in_flight`) | `java: "max.in.flight.requests.per.connection"` | `java: "max.in.flight.requests.per.connection (producer only; the Java consumer has no such key)"` |
+| 5 | `lib/async/kafka/producer/config.rb:58-59` (`partitioner`) | `java: "partitioner.class"` | `java: "partitioner.class (Java takes a class name, here a callable)"` |
+| 6 | `lib/async/kafka/producer/config.rb:45-46` (`max_request_bytes`) | `java: "max.request.size"` | `java: "max.request.size (Java uses it for records too; see max_message_bytes)"` |
+| 7 | `lib/async/kafka/producer/config.rb:35` (`linger`) | `java: "linger.ms"` (ours 0.01 s) | only if parity is intended: Java 4.0 defaults `linger.ms` to 5 ms |
+
+- **Evidence:** the rows above.
+- **Origin:** verification of 2026-11 (INVESTIGATIONS section 4).
+- **Known / not known:** Not checked: the Java security configs page (`ssl.*`, `sasl.*`), the Java Admin client configs,
+  and the Processor and Admin options.
+- **Repro:** n/a.
+
+## Tooling/Environment
+
+### B-40. Examples, security suite and restart suite are not run by CI
+
+- **Status:** KNOWN LIMIT
+- **What:** CI runs `bundle exec sus` for every push and pull request, and `rake test:integration` on pushes to `main`
+  (Ruby 3.3 and 3.4). It does not run `rake test:integration:security`, `rake test:integration:restart` or any script in
+  `examples/` (eight numbered scripts, `consume.rb`, `consume_standalone.rb`); the examples were never run against a
+  broker as part of an automated check.
+- **Evidence:** `.github/workflows/test.yaml:10-21,23-61`; `Rakefile:13,30,39`; `examples/README.md:23-34`.
+- **Origin:** HANDOFF 5.2 and 5.6.
+- **Known / not known:** Not known: whether all examples still run against 4.0.0 after PRs #20 to #34 (they use `Admin`,
+  `TopicPartition`, the one-argument handler contract).
+- **Repro:** n/a.
+
+### B-41. async-runner 0.2.0 is GitHub-only; no `--commit` CLI flag
+
+- **Status:** KNOWN LIMIT
+- **What:** `gems.rb` takes `async-runner` from GitHub (or `ASYNC_RUNNER_PATH`) because 0.2.0 (with `job_id`) is not on
+  RubyGems (0.1.x is). A `--commit` flag or a generic key/value passthrough would need a change in async-runner; the
+  `ASYNC_KAFKA_COMMIT` variable covers it meanwhile.
+- **Evidence:** `gems.rb:10-16`, `runner.rb:5,21-22` (LoadError text and version check), `runner.rb:56`.
+- **Origin:** PLAN milestone 6c notes.
+- **Known / not known:** Known as of the 2026-11 handoff; whether a newer async-runner has been published since was not
+  checked.
+- **Repro:** n/a.
+
+### B-42. The examples broker is unsuitable for the group integration tests
+
+- **Status:** KNOWN LIMIT
+- **What:** A broker started from `examples/docker-compose.yml` lacks `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000`, so
+  the dead-member test in `consumer_groups.rb` and the two crash tests in `processing.rb` (session timeouts of 3 to
+  4 s) fail with `INVALID_SESSION_TIMEOUT`. The root `docker-compose.yml` is the one the tests need.
+- **Evidence:** `docker-compose.yml:21-22`, `examples/docker-compose.yml` (no such setting), `test/integration/consumer_groups.rb:385`,
+  `docs/TESTING.md:34-36`.
+- **Origin:** investigation of 2026-11 (INVESTIGATIONS section 3).
+- **Known / not known:** Known and verified with a temporary broker. Not known: the full pass totals on the misconfigured
+  broker (output was truncated).
+- **Repro:** see INVESTIGATIONS section 3.
+
+## Compatibility
+
+### B-43. Kafka 3.x was never exercised
+
+- **Status:** UNVERIFIED
+- **What:** The design targets Kafka 3.x and 4.x with per-broker version negotiation, but everything was exercised against
+  4.0.0 only: the CI broker, the integration suites and the schema codegen (`KAFKA_TAG` default).
+- **Evidence:** `docker-compose.yml:6`, `protocol/codegen/apis.rb:34`, `tasks/kafka_schemas.rake:7`, `versions.rb:11-16`.
+- **Origin:** PLAN section 1 (decisions); HANDOFF audit.
+- **Known / not known:** Known: `BrokerVersions` and the unit tests cover negotiation against older version ranges in the
+  fake broker. Not known: behaviour against a real 3.x broker.
+- **Repro:** n/a.
+
+### B-44. Snappy Xerial framing and the lz4 gem choice
+
+- **Status:** UNVERIFIED
+- **What:** Kafka's Java client writes snappy with the Xerial `SnappyOutputStream` framing; a snappy codec must add and
+  strip it. It was never checked against a real Xerial payload. Which lz4 gem to use was not decided.
+- **Evidence:** `record_batch/compression.rb:18-21`.
+- **Origin:** PLAN section 7.
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-45. Default `group.version` for KIP-848 on 4.0 brokers
+
+- **Status:** UNVERIFIED
+- **What:** Not looked up; moot until B-18 is picked up. The broker settings observed on the examples broker include
+  `group.coordinator.rebalance.protocols=classic,consumer` (INVESTIGATIONS section 3).
+- **Evidence:** none in the tree.
+- **Origin:** PLAN section 7.
+- **Known / not known:** n/a.
+- **Repro:** n/a.
+
+### B-46. Research sources not read in full
+
+- **Status:** UNVERIFIED
+- **What:** The design notes in `PLAN.md` draw on franz-go, kafkajs and platformatic/kafka. The kafkajs consumer and the
+  transaction code of those clients were not read in full; the research findings are from public source and docs, not
+  checkable from this repository.
+- **Evidence:** `docs/dev/PLAN.md` section "Unverified".
+- **Origin:** PLAN section 7.
+- **Known / not known:** n/a.
+- **Repro:** n/a.
