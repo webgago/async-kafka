@@ -4,6 +4,19 @@ A Kafka client for Ruby built on fibers (the [async](https://github.com/socketry
 
 > Work in progress. See `docs/PLAN.md`.
 
+## Try it
+
+```sh
+bundle install
+docker compose -f examples/docker-compose.yml up -d --wait     # a local Kafka on localhost:9092
+bundle exec ruby examples/01_setup_topics.rb                   # topics are not auto-created
+bundle exec ruby examples/02_producer.rb
+MAX_MESSAGES=20 bundle exec ruby examples/05_processor.rb
+```
+
+[`examples/README.md`](examples/README.md) walks through all of them: producer, manual and group consumers, the
+processor, a consume-transform-produce pipeline and a small benchmark.
+
 ## Protocol codecs
 
 The wire primitives live in `lib/async/kafka/protocol/{encoder,decoder}.rb`. Message codecs under
