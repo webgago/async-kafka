@@ -27,15 +27,21 @@ module Async
 
       # Runs the block, abandoning it with Exceeded once `remaining` seconds have passed. nil means no limit.
       # An enclosing `within` that expires first is not intercepted; it keeps unwinding to its own boundary.
-      def self.within(remaining, message = "deadline exceeded")
+      #
+      # `message` is a String, or a callable that is called with `detail` only when the deadline is missed: a
+      # caller on a hot path then builds no diagnostic text for the calls that succeed.
+      def self.within(remaining, message = "deadline exceeded", detail = nil)
         return yield if remaining.nil?
-        raise Exceeded, message if remaining <= 0
+        raise Exceeded, text_of(message, detail) if remaining <= 0
         limit = CLOCK.call + remaining
-        Async::Task.current.with_timeout(remaining, Expired, message) {yield}
+        Async::Task.current.with_timeout(remaining, Expired) {yield}
       rescue Expired
         raise if limit.nil? || CLOCK.call < limit
-        raise Exceeded, message
+        raise Exceeded, text_of(message, detail)
       end
+
+      def self.text_of(message, detail) = message.respond_to?(:call) ? message.call(detail) : message
+      private_class_method :text_of
     end
   end
 end
