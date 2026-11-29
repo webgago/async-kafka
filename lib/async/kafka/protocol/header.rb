@@ -113,8 +113,13 @@ module Async
       module Framing
         MAX_FRAME_SIZE = 0x7fff_ffff
 
+        # The 4-byte length prefix for a payload of `size` bytes, for writing prefix and payload separately.
+        def self.prefix(size) = [size].pack("l>")
+
         def self.frame(payload)
-          [payload.bytesize].pack("l>") << payload.b
+          # Encoder output is already binary; only other encodings need the (copying) conversion.
+          payload = payload.b unless payload.encoding == Encoding::BINARY
+          prefix(payload.bytesize) << payload
         end
 
         # Splits one complete frame off the front of `buffer`. Returns [payload, rest], or nil if

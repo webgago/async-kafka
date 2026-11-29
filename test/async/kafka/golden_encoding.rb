@@ -15,4 +15,19 @@ describe "wire bytes pinned against the implementation before the I-M7 rewrite" 
   it "has a fixture entry for every case and no stale ones" do
     expect(expected.keys.sort).to be == GoldenEncodingCases::CASES.keys.sort
   end
+
+  it "builds the same frame from prefix and parts as from the concatenation" do
+    head = "head\xff".b
+    body = "bödy".b
+    frame = Async::Kafka::Protocol::Framing.frame(head + body)
+    expect(Async::Kafka::Protocol::Framing.prefix(head.bytesize + body.bytesize) + head + body).to be == frame
+    expect(frame.encoding).to be == Encoding::BINARY
+  end
+
+  it "does not modify or alias a binary payload when framing" do
+    payload = "abc".b
+    frame = Async::Kafka::Protocol::Framing.frame(payload)
+    expect(payload).to be == "abc".b
+    expect(frame.equal?(payload)).to be == false
+  end
 end
