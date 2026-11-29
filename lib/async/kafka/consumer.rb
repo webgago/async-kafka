@@ -309,6 +309,24 @@ module Async
         @committer.fetch(normalize_all(partitions))
       end
 
+      # Tells the group member that the application is alive without fetching anything: what a processing layer
+      # that stops polling while all its handlers are busy calls instead of `poll` (it resets the clock of
+      # max_poll_interval, like a poll would). A no-op without a group.
+      def keepalive!
+        check_open!
+        @member&.polled!
+        self
+      end
+
+      # Whether automatic offset commits are on (nil without a group_id).
+      def auto_commit? = @group&.enable_auto_commit
+
+      # Seconds the group allows a rebalance callback and the rejoin (nil without a group_id).
+      def rebalance_timeout = @group&.rebalance_timeout
+
+      # Seconds without a `poll` (or `keepalive!`) after which the member leaves the group (nil: never, or no group).
+      def max_poll_interval = @group&.max_poll_interval
+
       # The group generation the member belongs to (-1 when it is not in one).
       def generation = @member ? @member.generation : -1
 
@@ -364,6 +382,9 @@ module Async
       end
 
       def paused = @fetcher.paused
+
+      # The partitions that have fetched records waiting for `poll` (no I/O).
+      def buffered_partitions = @fetcher.positions.states.reject {|state| state.buffer.empty?}.map(&:tp)
 
       # Up to `max_records` records, partitions interleaved fairly and each partition in offset order. Waits at
       # most `timeout` seconds for the first record (0 does not wait); returns [] on timeout. Raises the error of

@@ -14,6 +14,7 @@ require_relative "kafka/connection_pool"
 require_relative "kafka/cluster"
 require_relative "kafka/producer"
 require_relative "kafka/consumer"
+require_relative "kafka/processor"
 
 module Async
   module Kafka

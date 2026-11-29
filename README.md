@@ -295,8 +295,118 @@ end
 * Protocol versions: FindCoordinator v4, JoinGroup v7, SyncGroup v5, Heartbeat v4, LeaveGroup v4, OffsetCommit v8,
   OffsetFetch v8 (with `require_stable`), each negotiated down for older brokers. Subscriptions are written as
   consumer protocol v0; assignments of any version up to 3 are read.
-* Not yet: cooperative and sticky assignors, rack awareness, the `commit:` modes and `ordering:` (milestone 6c), the
-  new group protocol (KIP-848), pattern subscriptions.
+* Not yet: cooperative and sticky assignors, rack awareness, the new group protocol (KIP-848), pattern subscriptions.
+  The `commit:` modes and `ordering:` are the processing layer below.
+
+## Processing
+
+`Async::Kafka::Processor` (and `Async::Kafka.consume`, the same in one call) is the layer most applications want: it
+joins the group, runs your block for every message under an ordering rule and a concurrency limit, tracks which
+offsets are finished and commits them. It owns the consumer's commits (`enable_auto_commit: false`).
+
+```ruby
+Sync do
+  Async::Kafka.consume(["orders"], bootstrap_servers: "localhost:9092", group_id: "billing",
+    commit: :batch,          # or :message
+    ordering: :partition,    # or :key, :none
+    concurrency: 100) do |message|
+    handle(message)          # a ConsumerRecord; add a second block parameter to also get the Processor (#stop, #stats)
+  end
+end
+```
+
+**Commit mode: one option, `commit:`.** The committed offset is always last finished message + 1.
+
+| | `commit: :batch` (default) | `commit: :message` |
+|---|---|---|
+| When | every `commit_interval` (5 s) or `commit_threshold` (1000) finished messages, whichever is first; always on revoke, on shutdown and after a handler error | as soon as a message finished; one request in flight, messages that finish meanwhile are covered by the next one (latest watermark wins), never delayed by a timer |
+| A crash repeats | what finished since the last commit, plus what was running | what was running (and at most one commit round trip of finished messages) |
+| Cost | few requests, fast | a request per message under light load, coalesced under load |
+
+With `ordering: :key` or `:none` a crash repeats more than the table says: the committed watermark stops at the
+oldest unfinished message of a partition, so everything that finished after it is replayed too (at most
+`max_outstanding_records` per partition).
+
+**Ordering: `ordering:`.** `:partition` (default) runs one message at a time per partition, in order, partitions in
+parallel. `:key` keeps messages with the same key (within a partition) in order and runs different keys in parallel;
+messages without a key form one serial lane per partition. `:none` runs every message as its own task (unsafe for
+order-sensitive work). Offsets are committed only up to the contiguous finished prefix of each partition, so a
+message that is still running or failed is never skipped by a commit, and holes in the log (compaction, transaction
+markers) never hold it back.
+
+**Concurrency and backpressure.** At most `concurrency` handlers run (default 100); the dispatcher polls only while
+fewer than `max_queued_records` (2 x concurrency) messages are queued or running, a partition whose queue reached
+`max_lane_records` is paused until it drains (only while another partition has fetched records waiting for room: pausing drops the fetch buffer), and the consumer's fetch buffer is capped (`max_buffered_records`, 4 x
+`max_queued_records`). With `ordering: :key` or `:none` a message that stays blocked holds its partition's watermark
+while later ones finish, and the processor remembers each finished offset behind it; a partition with
+`max_outstanding_records` such offsets (default 10 000, never below 2 x `max_queued_records`) is paused until the
+watermark has caught up to half of that, so one stuck handler cannot grow memory without bound (the default
+`:partition` ordering never gets near it). While nothing is polled the processor calls `Consumer#keepalive!`, so a busy handler never
+exceeds `max_poll_interval` (the heartbeat is independent anyway). `spawn: ->(&block) {...}` replaces the internal
+semaphore: run the block as a concurrent task and block the caller while your own limit is reached.
+
+**Errors (`on_error:`).** `:raise` (default): the processor stops dispatching, finishes the running handlers
+(`shutdown_timeout`, default 30 s, then cancels them), commits what finished below the failed message, leaves the
+group, closes, and `consume` raises the original error (extended with `kafka_topic`/`kafka_partition`/`kafka_offset`).
+`:skip` logs at error level and counts the message as finished. A callable `->(error, message) {}` handles the error
+when it returns and fails the processor when it raises. Cancellation (stopping the task, Interrupt, Terminate) is not
+an error: it triggers the same graceful shutdown (drain, commit, LeaveGroup, close), then continues.
+
+**Rebalances.** On revoke the queued messages of the revoked partitions are dropped, their running handlers awaited
+(`revoke_timeout`, 80% of `rebalance_timeout`, then cancelled) and their watermarks committed synchronously before the
+callback returns, so the rejoin waits for it: no loss, and nothing below the committed watermark is repeated. With
+`ordering: :key` the queued messages of other lanes are dropped as well, so a message that already finished beyond a
+dropped queued offset is delivered again to the next owner (at-least-once). On lost membership
+nothing is committed and the handlers are cancelled (their results are discarded). `on_assigned:`, `on_revoked:`
+and `on_lost:` of yours run after the processor's own work. `stats` (delivered, processed, failed, skipped, in_flight,
+queued, commits, committed_offsets, watermarks, paused) is for tests and operators.
+
+### With async-runner (optional)
+
+`require "async/kafka/runner"` (the core gem does not depend on async-runner; it needs async-runner 0.2.0 or newer, which is not on RubyGems yet, so add it from GitHub, see below) adds
+`consume` and `kafka_defaults` to the script DSL of [async-runner](https://github.com/webgago/async-runner).
+The newest async-runner on RubyGems (0.1.2) does not have the `job_id` support that `consume` needs and fails when it
+starts, so until 0.2.0 is released add the GitHub version to your `Gemfile`:
+
+```ruby
+gem "async-kafka"
+gem "async-runner", github: "webgago/async-runner" # >= 0.2.0; the 0.1.x gems on RubyGems are too old
+```
+
+A script then looks like this:
+
+```ruby
+#!/usr/bin/env -S bundle exec async-runner run -f
+require "async/kafka/runner"
+
+kafka_defaults bootstrap_servers: ENV.fetch("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+rescue_from(JSON::ParserError) {|error| logger.warn(error.message)}
+
+run do
+  consume "orders", group: "billing", static: true, commit: :batch, ordering: :partition do |message|
+    process(message)
+  end
+end
+```
+
+Each instance builds its consumer inside `run`; `job_id` makes the client id `<group>-<job_id>` (and with `static:
+true` the static instance id, so a restart keeps its partitions). `-j/--jobs` bounds the concurrent handlers per
+instance (the dispatcher blocks while all slots are taken). A handler exception goes to the job's `rescue_from`:
+when one matches the message counts as handled and its offset advances; otherwise the instance stops after
+the graceful drain, `consume` raises, the runner exits with 1 and the message is redelivered by the next run.
+SIGINT/SIGTERM cancel the `run` block; `consume` drains, commits and leaves the group in its `ensure`, and only then
+do `rescue_from Interrupt` handlers see the signal. Works with `--forked`, `--threaded`, `--hybrid` and `--restart`.
+
+Switching the commit mode: the `commit:` option, or `ASYNC_KAFKA_COMMIT=batch|message` in the environment, which is
+honoured only when the script passes no `commit:` itself (`kafka_defaults commit:` counts as a default, the variable
+wins over it). A `--commit` flag on the runner command line would need a change in async-runner. Bootstrap servers:
+`bootstrap_servers:`, `kafka_defaults`, or `KAFKA_BOOTSTRAP_SERVERS`. Run it with `bundle exec async-runner run --count 2 --jobs 10 -f examples/consume.rb` (or `./examples/consume.rb`, whose shebang
+(`env -S`: required on Linux, which passes the whole line as one argument without it) does the same, but `--count` then defaults to the number of CPUs: one instance per core, so pass the flags when
+you want fewer). With `static: true` an instance that stops does not leave the group: its partitions wait for its
+return, or for `session_timeout` (45 s by default), so changing `--count` between runs shows up as idle partitions for
+that long. See `examples/consume.rb` (runner) and `examples/consume_standalone.rb` (core API; it turns SIGTERM
+into the Interrupt that triggers the graceful shutdown). The runner gem is an optional bundler group for the tests:
+`bundle config set --local with runner && bundle install` (`ASYNC_RUNNER_PATH=/path` uses a local checkout).
 
 ## Tests
 
@@ -331,6 +441,10 @@ same `KAFKA_CONTAINER`; start the broker with a faster transaction and log clean
 (`KAFKA_TRANSACTION_ABORT_TIMED_OUT_TRANSACTION_CLEANUP_INTERVAL_MS=1000`, `KAFKA_LOG_CLEANER_BACKOFF_MS=200`;
 otherwise those two tests just wait longer, up to 40 s and 45 s, and report if compaction did not finish).
 `KAFKA_RESTART_TEST=1` also restarts the broker in the middle of consuming.
+
+The processing tests (`test/integration/processing.rb`, same `KAFKA_CONTAINER` needs, plus the runner group for the
+last part) compare committed offsets with `kafka-consumer-groups.sh`, kill a consuming Ruby process with SIGKILL and
+run the real `async-runner` executable (`--forked` and `--threaded`, SIGTERM, exit codes); they take a few minutes.
 
 The producer integration tests (`test/integration/producer.rb`) read records back with the broker's own
 `kafka-console-consumer.sh` and `kafka-dump-log.sh`, which run inside its Docker container. Name the container
