@@ -113,7 +113,8 @@ module Async
             # the configuration keeps its own frozen copies: neither the caller's strings nor the reader can change it
             extensions.to_h do |key, value|
               key = key.to_s
-              unless key.match?(/\A[A-Za-z]+\z/) && !%w[auth].include?(key) && value.to_s.match?(/\A[\x21-\x7E \t\r\n]*\z/)
+              # (Kafka's value pattern is 1+ characters: an empty or nil value makes the broker reject the whole message)
+              unless key.match?(/\A[A-Za-z]+\z/) && !%w[auth].include?(key) && value.to_s.match?(/\A[\x21-\x7E \t\r\n]+\z/)
                 raise ConfigError, "sasl: invalid OAUTHBEARER extension #{key.inspect}"
               end
               [key.dup.freeze, value.to_s.dup.freeze]

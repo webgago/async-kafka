@@ -352,6 +352,15 @@ describe "Async::Kafka SASL" do
       expect(token_frame(token)).to be == "n,,\x01auth=Bearer tok\x01k=v\x01\x01".b
     end
 
+    it "rejects an empty or nil extension value, which Kafka 4.0.0 refuses (its value pattern needs 1+ characters)" do
+      expect(sec_outcome {oauth_config(token: "t", extensions: {"k" => ""})}).to be_a(AKS::ConfigError)
+      expect(sec_outcome {oauth_config(token: "t", extensions: {"k" => nil})}).to be_a(AKS::ConfigError)
+      token = AKS::Security::Sasl::Token.new(value: "tok", extensions: {"k" => ""})
+      expect(sec_outcome {token_frame(token)}).to be_a(AKS::ConfigError)
+      expect(oauth_config(token: "t", extensions: {}).extensions).to be == {}
+      expect(oauth_config(token: "t", extensions: {"k" => " "}).extensions).to be == {"k" => " "}
+    end
+
     it "rejects a token value with control characters" do
       expect(sec_outcome {token_frame("tok\x01injected=1")}).to be_a(AKS::ConfigError)
       expect(sec_outcome {token_frame("tok\r\nx")}).to be_a(AKS::ConfigError)
