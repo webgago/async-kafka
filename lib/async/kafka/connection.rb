@@ -262,6 +262,7 @@ module Async
           end
         end
         return run.call(nil) unless gated
+        begin_reauth_if_due
         @gate.admit(limit, exceeded, "parked behind a re-authentication", &run)
       end
 
@@ -272,6 +273,7 @@ module Async
         exceeded = ->(where) {"write of #{ClientVersions.api_name(api_key)} to #{address} exceeded its #{budget}s budget #{where}"}
         pending = Pending.new(nil, api_key, version, nil, nil, nil, false, on_write)
         deadline = nil
+        begin_reauth_if_due
         @gate.admit(limit, exceeded, "parked behind a re-authentication") do |ticket|
           deadline = deadline_for(message, timeout, limit, exceeded, "before it was sent")
           Async::Task.current.with_timeout(deadline, DeadlineExceeded) do
@@ -541,6 +543,13 @@ module Async
         terminate(e)
       rescue ConnectionError
         nil # perform already closed the connection
+      end
+
+      # The timer fiber may wake late (a GC pause, a busy reactor). Once the deadline has passed a request must not go
+      # out on the old session, so it closes the gate itself, with no yield before `admit` checks it; the timer
+      # fiber then finds the gate already active (`begin_reauth` is idempotent) and does the re-authentication.
+      def begin_reauth_if_due
+        @gate.begin_reauth if !@closed && !@gate.active? && reauth_due?
       end
 
       # (a session without expiry has no deadline to respect: one re-authentication, then the whole backlog)
