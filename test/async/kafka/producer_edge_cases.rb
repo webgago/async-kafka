@@ -190,9 +190,72 @@ describe "Async::Kafka::Producer delivery callbacks" do
       second = producer.produce("t", "second" + ("x" * 100), &callback)
       second.wait(timeout: 3)
       queued = producer.instance_variable_get(:@callbacks).dequeue
-      expect(queued).to be == [callback, second]
+      expect(queued.first(2)).to be == [callback, second]
       blocked = false
       gate.signal
+    end
+  end
+
+  it "applies backpressure while delivery callbacks are not taken: settled records keep their buffer room" do
+    gate = Async::Condition.new
+    blocked = true
+    pt_run(topics: {"t" => 1}, idempotent: false, max_buffered_records: 5, max_block: 0.1) do |producer|
+      callback = proc {gate.wait while blocked}
+      accepted = 0
+      refused = nil
+      20.times do
+        begin
+          producer.produce("t", "v", &callback)
+          accepted += 1
+          sleep 0.02 # let it settle: its callback then waits behind the stuck one
+        rescue PK::BufferFullError => e
+          refused = e
+          break
+        end
+      end
+      expect(refused).to be_a(PK::BufferFullError)
+      expect(accepted).to be <= 6 # 5 buffered + the one the callback fiber is running
+      expect(producer.instance_variable_get(:@callbacks).size).to be <= 5
+      blocked = false
+      gate.signal
+      expect(pt_until {producer.buffered_records.zero?}).to be == true
+    end
+  end
+
+  it "delivers records without callbacks while the callback fiber is stuck and the callback backlog is full" do
+    gate = Async::Condition.new
+    blocked = true
+    pt_run(topics: {"t" => 1}, idempotent: false, max_buffered_records: 5, max_block: 0.1) do |producer|
+      callback = proc {gate.wait while blocked}
+      6.times do
+        producer.produce("t", "v", &callback)
+        sleep 0.02
+      rescue PK::BufferFullError
+        break
+      end
+      expect(pt_outcome {producer.produce("t", "w", &callback)}).to be_a(PK::BufferFullError)
+      blocked = false
+      gate.signal
+      expect(pt_until {producer.buffered_records.zero?}).to be == true
+      expect(producer.produce_sync("t", "after", timeout: 3)).to be_a(PK::DeliveryReport)
+    end
+  end
+
+  it "wakes a produce that waits for callback room when the producer closes, even with a stuck callback" do
+    pt_run(topics: {"t" => 1}, idempotent: false, max_buffered_records: 2) do |producer, _broker, task|
+      stuck = proc {sleep}
+      3.times do
+        producer.produce("t", "v", &stuck)
+        sleep 0.02
+      end
+      waiter = task.async {pt_outcome {producer.produce("t", "w", &stuck)}}
+      sleep 0.1
+      expect(waiter.alive?).to be == true
+      closer = task.async {producer.close(wait_callbacks: false)}
+      expect(pt_until(3) {!waiter.alive?}).to be == true
+      expect(waiter.wait).to be_a(PK::ProducerClosedError)
+      closer.wait
+      expect(producer.closed?).to be == true
     end
   end
 
@@ -204,7 +267,7 @@ describe "Async::Kafka::Producer delivery callbacks" do
       sleep 0.1
       closer.stop # e.g. an outer timeout cancels the closer
       producer.close # later close calls return at once because the shutdown is marked done
-      expect(producer.cluster.closed?).to be == true
+      expect(pt_cluster(producer).closed?).to be == true
     end
   end
 end
@@ -237,16 +300,16 @@ describe "Async::Kafka::Producer background metadata refresh" do
   it "keeps refreshing after an attempt that fails before its first suspension" do
     pt_run(topics: {"t" => 1}, idempotent: false) do |producer|
       producer.produce_sync("t", "warm", timeout: 3)
-      cluster = producer.instance_variable_get(:@cluster)
+      cluster = pt_cluster(producer)
       calls = 0
       # Raises at once: the child task ends (and runs its ensure) before Task#async returns to start_refresh.
       cluster.define_singleton_method(:refresh_metadata!) do |**|
         calls += 1
         raise PK::ConnectionError, "immediate failure"
       end
-      producer.stale_metadata(["t"])
+      pt_dispatcher(producer).stale_metadata(["t"])
       expect(pt_until {calls >= 1}).to be == true
-      producer.stale_metadata(["t"])
+      pt_dispatcher(producer).stale_metadata(["t"])
       expect(pt_until {calls >= 2}).to be == true # a finished task must not suppress the next refresh
     end
   end

@@ -57,7 +57,7 @@ describe "Async::Kafka clients over TLS and SASL" do
       producer = AKS::Producer.new(bootstrap_servers: broker.address, request_timeout_overhead: 2, linger: 0.01,
         **secured_options)
       expect(producer.produce("t", "warm").wait(timeout: 5)).to be_a(AKS::DeliveryReport)
-      producer.cluster.connections.select(&:connected?).each do |conn|
+      producer.instance_variable_get(:@cluster).connections.select(&:connected?).each do |conn|
         conn.instance_variable_get(:@io).define_singleton_method(:write) {|*| raise OpenSSL::SSL::SSLError, "SSL_write"}
       end
       report = begin

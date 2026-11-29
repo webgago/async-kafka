@@ -118,7 +118,12 @@ Then one `give_up_assignment(callback: :on_revoked | :on_lost | nil, commit:)`, 
 `stop_fibers(drop_connection:)`, one `safe_commit(context)` and one `invoke_callback(name, partitions)`. Keep
 `OwnerWatch` as the only orphan detector.
 
-#### I-H4. `Producer` is a god object, and `Sender` reaches into it
+#### I-H4. `Producer` is a god object, and `Sender` reaches into it (done)
+
+**Done:** `Producer::Config`, `RecordInput`, `Lifecycle` (`:open`/`:closing`/`:closed`/`:failed`), `Dispatcher` and
+`Sender::Context` now exist, and producer id management lives in `Idempotence`; `producer.rb` is 847 -> 466 lines.
+Corrections to the text below: the readers were 13 `attr_reader`s plus 5 `@api private` methods (`random` and
+`retry_backoff` were never readers).
 
 - `producer.rb` (814 lines) holds: option checking (98-170), input normalization (394-465), waiting for topic
   metadata (478-547), the dispatcher (573-622), refresh bookkeeping (626-716), `InitProducerId` (730-785), the
@@ -197,7 +202,9 @@ their real logic.
 **Refactor:** one `Waiting.wait(condition, timeout) { done? } -> true/false` and one `SingleFlight`. Less code,
 and fewer places for cancellation bugs to hide.
 
-#### I-M5. The producer callback queue is unbounded and bypasses backpressure (verified)
+#### I-M5. The producer callback queue is unbounded and bypasses backpressure (verified, done)
+
+**Done:** a settled record with a callback keeps its buffer room until the callback fiber takes it off the queue.
 
 `@callbacks = Async::Queue.new` (`producer.rb:191`) is filled in `entry_settled` (557), but the buffer space is
 released before that, in `settle_batch` (`accumulator.rb:283-285`). With a slow callback, `produce` never

@@ -750,10 +750,10 @@ describe "Async::Kafka::Producer refresh requests" do
       sent_at = clock.now
       clock.now = 101.0
       before = broker.requests_for(3).size # produce fetched the metadata of a and b itself
-      producer.stale_metadata(["a"])
+      pt_dispatcher(producer).stale_metadata(["a"])
       expect(pt_until {broker.requests_for(3).size == before + 1}).to be == true
       expect(metadata_topics(broker).last).to be == ["a"]
-      producer.stale_metadata(["b"], sent_at: sent_at) # b's request was sent before a's refresh began
+      pt_dispatcher(producer).stale_metadata(["b"], sent_at: sent_at) # b's request was sent before a's refresh began
       expect(pt_until {broker.requests_for(3).size == before + 2}).to be == true
       expect(metadata_topics(broker).last).to be == ["b"]
     end
@@ -766,9 +766,9 @@ describe "Async::Kafka::Producer refresh requests" do
       sent_at = clock.now
       clock.now = 101.0
       before = broker.requests_for(3).size
-      producer.stale_metadata(["a"])
+      pt_dispatcher(producer).stale_metadata(["a"])
       expect(pt_until {broker.requests_for(3).size == before + 1}).to be == true
-      producer.stale_metadata(["a"], sent_at: sent_at)
+      pt_dispatcher(producer).stale_metadata(["a"], sent_at: sent_at)
       sleep 0.1
       expect(broker.requests_for(3).size).to be == before + 1
     end
@@ -777,7 +777,7 @@ describe "Async::Kafka::Producer refresh requests" do
   # Makes the producer's forced metadata refreshes fail (after `gate`, when given) and counts them.
   def failing_refreshes(producer, gate: nil)
     state = {calls: 0, failing: true}
-    cluster = producer.instance_variable_get(:@cluster)
+    cluster = pt_cluster(producer)
     cluster.singleton_class.prepend(Module.new do
       define_method(:refresh_metadata!) do |*args, **kwargs|
         next super(*args, **kwargs) unless state[:failing]
@@ -797,12 +797,12 @@ describe "Async::Kafka::Producer refresh requests" do
       sent_at = clock.now
       clock.now = 101.0
       state = failing_refreshes(producer)
-      producer.stale_metadata(["a"])
-      expect(pt_until {state[:calls] == 1 && !producer.cluster.metadata_tracker.refreshing?}).to be == true
+      pt_dispatcher(producer).stale_metadata(["a"])
+      expect(pt_until {state[:calls] == 1 && !pt_cluster(producer).metadata_tracker.refreshing?}).to be == true
       state[:failing] = false
       clock.now = 102.0 # the tracker's retry backoff is measured on the (frozen) clock
       before = broker.requests_for(3).size
-      producer.stale_metadata(["a"], sent_at: sent_at) # sent before the failed refresh began: no metadata came of it
+      pt_dispatcher(producer).stale_metadata(["a"], sent_at: sent_at) # sent before the failed refresh began: no metadata came of it
       expect(pt_until {broker.requests_for(3).size == before + 1}).to be == true
     end
   end
@@ -815,13 +815,13 @@ describe "Async::Kafka::Producer refresh requests" do
       clock.now = 101.0
       gate = Async::Condition.new
       state = failing_refreshes(producer, gate: gate)
-      producer.stale_metadata(["a"])
+      pt_dispatcher(producer).stale_metadata(["a"])
       expect(pt_until {state[:calls] == 1}).to be == true
-      producer.stale_metadata(["a"], sent_at: sent_at) # covered by the refresh in flight, as far as anyone knows
+      pt_dispatcher(producer).stale_metadata(["a"], sent_at: sent_at) # covered by the refresh in flight, as far as anyone knows
       state[:failing] = false
       before = broker.requests_for(3).size
       gate.signal # the refresh fails; its backoff is measured on the (frozen) producer clock
-      expect(pt_until {!producer.cluster.metadata_tracker.refreshing?}).to be == true
+      expect(pt_until {!pt_cluster(producer).metadata_tracker.refreshing?}).to be == true
       sleep 0.1
       expect(broker.requests_for(3).size).to be == before # gated by the retry backoff
       clock.now = 102.0
@@ -949,7 +949,7 @@ describe "Async::Kafka::Producer metadata refresh failures" do
     pt_run(topics: {"t" => 1}, idempotent: false) do |producer|
       decode = PK::Protocol::DecodeError.new("bad metadata")
       expect(decode.retriable?).to be == false
-      expect(producer.send(:transient?, decode)).to be == false
+      expect(pt_dispatcher(producer).send(:transient?, decode)).to be == false
     end
   end
 
@@ -984,8 +984,8 @@ describe "Async::Kafka::Producer metadata refresh with a failing socket_factory"
 
   it "classifies an error that does not answer retriable? as not transient" do
     pt_run(topics: {"t" => 1}, idempotent: false) do |producer|
-      expect(producer.send(:transient?, RuntimeError.new("x"))).to be == false
-      expect(producer.send(:transient?, PK::ConnectFailedError.new("x"))).to be == true
+      expect(pt_dispatcher(producer).send(:transient?, RuntimeError.new("x"))).to be == false
+      expect(pt_dispatcher(producer).send(:transient?, PK::ConnectFailedError.new("x"))).to be == true
     end
   end
 end
@@ -1006,7 +1006,7 @@ describe "Async::Kafka::Producer with old metadata" do
   it "watches the topics it uses and stops when it is closed" do
     FakeBroker.run(topics: {"t" => 1}) do |broker|
       producer = PK::Producer.new(bootstrap_servers: broker.address, **pt_options(idempotent: false))
-      tracker = producer.cluster.metadata_tracker
+      tracker = pt_cluster(producer).metadata_tracker
       producer.produce("t", "v").wait(timeout: 3)
       expect(tracker.watched).to be == ["t"]
       producer.close(flush: false)
@@ -1019,7 +1019,7 @@ describe "Async::Kafka::Producer background metadata renewal" do
   def partitions_of_a_after(partial_refreshes:)
     result = nil
     pt_run(topics: {"A" => 1, "B" => 1}, idempotent: false, metadata_max_age: 0.3, metadata_min_age: 0) do |producer, broker|
-      cluster = producer.instance_variable_get(:@cluster)
+      cluster = pt_cluster(producer)
       producer.produce("A", "a").wait(timeout: 3)
       producer.produce("B", "b").wait(timeout: 3)
       broker.directory.topics["A"] << broker.node_id # A gains a partition
