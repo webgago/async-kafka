@@ -50,7 +50,7 @@ describe "Async::Kafka::Cluster" do
 
   it "rejects a non-positive or non-Integer max_in_flight at construction" do
     [0, -1, 1.5, nil, "5"].each do |bad|
-      expect {AKCL::Cluster.new(bootstrap_servers: "h:1", max_in_flight: bad)}.to raise_exception(ArgumentError)
+      expect {AKCL::Cluster.new(bootstrap_servers: "h:1", max_in_flight: bad)}.to raise_exception(Async::Kafka::ConfigError)
     end
   end
 

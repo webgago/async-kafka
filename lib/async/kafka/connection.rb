@@ -9,6 +9,7 @@ require "console"
 
 require_relative "version"
 require_relative "errors"
+require_relative "validate"
 require_relative "protocol"
 require_relative "versions"
 require_relative "security"
@@ -65,10 +66,7 @@ module Async
       attr_reader :host, :port, :node_id, :client_id, :versions, :session_lifetime_ms, :reauthentications
 
       # A non-positive window would make every request wait forever for a semaphore slot.
-      def self.validate_max_in_flight!(value)
-        return value if value.is_a?(Integer) && value >= 1
-        raise ArgumentError, "max_in_flight must be an Integer >= 1, got #{value.inspect}"
-      end
+      def self.validate_max_in_flight!(value) = Validate.positive_integer!(:max_in_flight, value)
 
       def initialize(host, port, node_id: nil, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
         request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: MAX_FRAME_SIZE, parent: nil, security: nil,
