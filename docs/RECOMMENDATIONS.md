@@ -346,6 +346,23 @@ constants (for example `Errors::Code::NOT_COORDINATOR`) from `TABLE` in `errors/
 
 **Fix:** one runtime context (logger, clock, random) passed down the object graph.
 
+**Done:** `Async::Kafka::Runtime = Data.define(:logger, :clock, :random)` (`lib/async/kafka/runtime.rb`; defaults
+`Runtime::LOGGER`, `Runtime::CLOCK`, `Runtime::RANDOM`). `logger`, `clock` and `random` are options of
+`Options::COMMON`, so `Producer`, `Consumer`, `Processor` and `Cluster` all take them; each builds its Runtime once
+(`Producer::Config#runtime`, `Consumer::Settings#runtime`, `Cluster#runtime`, the Processor's `@runtime`) and hands it
+down: the producer's `fatal!` and callback loop, the consumer's `Fetcher`, `Member`, `Heartbeat`, `Coordinator` (through
+the settings), the `Cluster`'s `Connection`s, `MetadataTracker` and `Security`, and `Consumer#close` and
+`Processor#drain`. No `Console` call remains outside `runtime.rb`, and there is one clock definition
+(`test/async/kafka/runtime.rb` greps `lib` for both). Clients now pass the whole runtime to the Cluster they build.
+A shared `cluster:` keeps its own runtime for what it creates (connections, tracker, metadata ages); the client's runtime
+serves the client's own components. Kept on purpose: `Deadline` and the heartbeat session clock use the real monotonic
+clock (they bound real `with_timeout` timers or the broker's real session), and the leaf helpers `Retry`, `Offsets`,
+`Accumulator` and `CommitPolicy` still take a plain `clock:` / `random:`.
+
+What the review text got wrong: `Member` had 22 `Console` calls (not 23), the metadata refresh code (tracker) already
+logged through an injected logger, the line numbers were stale, and it did not list the `Console` calls of `Fetcher`,
+`Coordinator`, `Heartbeat` and `Consumer#commit_async`. The producer's `@logger` was assigned but never used.
+
 #### I-L4. The processor uses `ArgumentError` for control flow
 
 `pause_if_full` and `resume_if_drained` rescue `ArgumentError` (`processor.rb:476`, `485`) to notice that a

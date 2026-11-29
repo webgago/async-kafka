@@ -18,6 +18,10 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 - Options marked "test hook" (`clock:`, `random:`, `owner_check_interval:`, `logger:`, `parent:`) are
   `@api private`: they exist for the test suite, are not listed in the tables and may change without notice.
   They are listed under each table.
+- A client builds one runtime (`logger:`, `clock:`, `random:`) and passes it to everything it creates, the `Cluster` it
+  builds included. With a shared `cluster:`, the client's own runtime serves the client's components (accumulator,
+  fetcher, group member, ...), while the connections, metadata tracker and metadata ages of that cluster keep the
+  runtime the cluster was created with.
 
 ## Producer
 
@@ -49,7 +53,7 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 | `retry_backoff_max` | 1.0 | seconds | retry.backoff.max.ms | largest delay between retries |
 | `metadata_wait` | 60 | seconds | max.block.ms (Java also uses it for the metadata wait) | how long `produce` waits for the metadata of a topic it has not seen yet (the first attempt always runs, so 0 means a single attempt) |
 
-Test hooks (`@api private`): `logger`, `owner_check_interval`, `clock`, `random`.
+Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`.
 
 ## Consumer
 
@@ -91,7 +95,7 @@ Test hooks (`@api private`): `logger`, `owner_check_interval`, `clock`, `random`
 | `leave_on_close` | true; false for a static member | true/false | internal.leave.group.on.close | send LeaveGroup on close |
 | `close_timeout` | 10 | seconds | close(Duration) | how long `close` may spend on callbacks, the final commit and LeaveGroup |
 
-Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`.
+Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`.
 
 ## Processor
 
@@ -119,7 +123,7 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`.
 | `key_deserializer` | nil | callable |  | applied to message keys (see Consumer) |
 | `value_deserializer` | nil | callable |  | applied to message values (see Consumer) |
 
-Test hooks (`@api private`): `logger`, `clock`.
+Test hooks (`@api private`): `logger`, `clock`, `random`.
 
 ## Cluster
 
@@ -140,5 +144,5 @@ Test hooks (`@api private`): `logger`, `clock`.
 | `ssl` | nil |  |  | Hash of TLS options (see Security) |
 | `sasl` | nil |  |  | Hash of SASL options (see Security) |
 
-Test hooks (`@api private`): `parent`, `clock`.
+Test hooks (`@api private`): `parent`, `clock`, `random`, `logger`.
 

@@ -6,6 +6,31 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+### Changed (one runtime for the logger, clock and random source; I-L3)
+
+- **New `Async::Kafka::Runtime`** (`logger`, `clock`, `random`; defaults Console, the monotonic clock, `Random`).
+  `Producer`, `Consumer`, `Processor` and `Cluster` build one from their `logger:`, `clock:` and `random:` options
+  and pass it to what they create; the library no longer calls `Console` or reads the system clock on its own. The
+  default clock is defined once (`Runtime::CLOCK`): the `MONOTONIC_CLOCK` constants of `Options`, `Producer`,
+  `Consumer`, `Cluster`, `Retry`, `Processing`, `Cluster::MetadataTracker` and `Deadline::CLOCK` are gone
+  (`Deadline.now` replaces the last one).
+- **`logger:` is now an option of `Consumer` and `Cluster`** (and `random:` of `Processor` and `Cluster`). Everything
+  that was logged to `Console` before (group member warnings, fetcher and coordinator debug lines, the producer's
+  fatal error and callback errors, the processor's lines) goes to the injected logger, with the same messages and
+  levels. A `Processor` hands the `logger:`, `clock:` and `random:` it was given to the `Consumer` it builds (a
+  `consumer:` you pass keeps its own).
+- **The clients now give their `Cluster` the whole runtime.** A `Consumer` used to give its cluster neither the
+  `clock:` nor a `random:`; a `Producer` gave only the clock. A shared `cluster:` keeps the runtime it was created
+  with for its connections, metadata tracker and metadata ages; the client's own runtime serves the client's
+  components.
+- Fixed: `Consumer#close` and `Processor#drain` measured their deadline with the system clock instead of the injected
+  one. `Security.new` without `logger:` has no logger of its own any more (a connection then logs to its client's
+  runtime); `Connection.new` takes `runtime:` instead of `random:`; `Cluster::MetadataTracker.new` takes `runtime:`
+  instead of `clock:` and `logger:`.
+- Deadlines that bound a real timer (`Deadline.within`, the budgets of connection requests, the heartbeat session
+  clock, `DeliveryHandle.wait_all`) still use the real monotonic clock: an injected clock must not make them expire
+  early or never.
+
 ### Changed (producer callbacks, partitioner, runner; I-M5, I-L1, I-L5, A-M7, A-L2)
 
 - **The producer's delivery-callback queue is bounded.** A record's buffer room stays reserved until its delivery
