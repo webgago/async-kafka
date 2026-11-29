@@ -273,7 +273,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
         deadline = is_now + 30
         got.concat(consumer.poll(timeout: 0.5)) while got.size < sent.size && is_now < deadline
         consumer.commit
-        [producer.cluster, consumer.instance_variable_get(:@cluster)].each do |cluster|
+        [producer.instance_variable_get(:@cluster), consumer.instance_variable_get(:@cluster)].each do |cluster|
           cluster.connections.each do |conn|
             reauths << conn.reauthentications
             lifetimes << conn.session_lifetime_ms
