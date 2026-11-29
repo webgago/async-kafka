@@ -178,11 +178,15 @@ module Async
         end
 
         if String.method_defined?(:append_as_bytes) # Ruby 3.4+: no encoding check, no copy
+          def self.append_raw(buffer, data) = buffer.append_as_bytes(data)
+
           def raw(data)
             @buf.append_as_bytes(data)
             self
           end
         else
+          def self.append_raw(buffer, data) = buffer << (data.encoding == BINARY || data.ascii_only? ? data : data.b)
+
           def raw(data)
             @buf << (data.encoding == BINARY || data.ascii_only? ? data : data.b)
             self
