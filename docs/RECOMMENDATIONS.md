@@ -359,9 +359,11 @@ first".
 
 #### A-H3. A topic-partition is a bare `["orders", 0]` Array, used inconsistently (breaking unless both forms stay)
 
+**Done** (consumer and processor): `Async::Kafka::TopicPartition`; the three-argument `seek`/`position` forms were removed, not deprecated.
+
 - `seek(topic, partition, offset)` (`consumer.rb:351`) and `position(topic, partition)` (363) take separate
   arguments. `pause(*partitions)`, `resume` and `seek_to_*` take Arrays, and a heuristic tells one pair from a
-  list of pairs (`normalize_args`, `consumer.rb:617`). `assign`, `beginning_offsets` and `commit` take Arrays,
+  list of pairs (a private helper, since removed). `assign`, `beginning_offsets` and `commit` take Arrays,
   or Hashes keyed by Arrays.
 - An invalid pair raises "expected [\"topic\", partition]" without saying anything about the topic-name rule
   enforced by `normalize_tp` (`consumer.rb:629`).
