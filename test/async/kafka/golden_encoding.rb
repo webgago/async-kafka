@@ -18,7 +18,7 @@ describe "wire bytes pinned against the implementation before the I-M7 rewrite" 
 
   it "builds the same frame from prefix and parts as from the concatenation" do
     head = "head\xff".b
-    body = "bödy".b
+    body = "b\xc3\xb6dy".b
     frame = Async::Kafka::Protocol::Framing.frame(head + body)
     expect(Async::Kafka::Protocol::Framing.prefix(head.bytesize + body.bytesize) + head + body).to be == frame
     expect(frame.encoding).to be == Encoding::BINARY
