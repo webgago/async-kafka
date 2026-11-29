@@ -105,7 +105,7 @@ module Async
           return unless connection
           request = build_request(batches)
           written = false # set once the connection starts writing the frame: from then on the broker may have it
-          on_write = -> {written = true}
+          on_write = -> {written = true; batches.each {|batch| batch.written = true}}
           if @producer.acks.zero?
             within_delivery_budget(batches) do
               connection.request(request, version: version, response: false, on_write: on_write)
@@ -121,12 +121,12 @@ module Async
         rescue ConnectionError => e
           connection_failed(batches, e)
         rescue UnsupportedVersionError => e
-          batches.each {|batch| fail_batch(batch, e, applied: false)}
+          batches.each {|batch| fail_batch(batch, e, applied: not_stored_unless_written(batch))}
         rescue Error => e
           if e.retriable? # e.g. the leader vanished from the metadata between draining and sending
             batches.each {|batch| retry_or_fail(batch, e, refresh: true)}
           else # e.g. AuthenticationError or TlsError from dialing the broker: retrying cannot help
-            batches.each {|batch| fail_batch(batch, e, applied: false)}
+            batches.each {|batch| fail_batch(batch, e, applied: not_stored_unless_written(batch))}
           end
         rescue StandardError => e
           @producer.fatal!(e)
@@ -168,11 +168,17 @@ module Async
         def budget_exhausted(batches, sent: true)
           now = clock
           expired, alive = batches.partition {|batch| now - batch.created_at >= @producer.delivery_timeout}
-          expired.each {|batch| fail_batch(batch, @producer.delivery_timeout_error(batch), applied: sent ? :unknown : false)}
+          expired.each {|batch| fail_batch(batch, @producer.delivery_timeout_error(batch),
+            applied: sent ? :unknown : not_stored_unless_written(batch))}
           return if alive.empty?
           connection_failed(alive, ConnectionClosedError.new("a Produce request to broker #{@node_id} was abandoned " \
             "because a batch in it ran out of delivery_timeout", request_sent: sent), sent: sent)
         end
+
+        # A failure that proves nothing was written *by this attempt* (connection setup) proves nothing about an
+        # earlier attempt whose response was lost: that one may have stored the batch, so its sequence number is
+        # consumed. Only a batch that never reached the wire may give its sequence back (`applied: false`).
+        def not_stored_unless_written(batch) = batch.written? ? :unknown : false
 
         def build_request(batches)
           topics = batches.group_by(&:topic).map do |name, group|

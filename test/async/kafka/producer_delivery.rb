@@ -212,6 +212,66 @@ describe "Async::Kafka::Producer delivery" do
       end
     end
 
+    # The response of the first Produce is lost after the broker stored it; then dialing the broker for the retry
+    # fails with `error`. That setup failure proves nothing about the first request, so its sequence number is
+    # consumed: a later record must not reuse it (the broker would answer DUPLICATE_SEQUENCE_NUMBER and the record
+    # would be reported delivered without being stored).
+    [
+      ["an authentication failure", -> {PK::AuthenticationError.new("scripted SASL failure")}],
+      ["a TLS failure", -> {PK::TlsError.new("scripted TLS failure")}]
+    ].each do |name, error|
+      it "does not reuse the sequence of a stored batch whose retry then fails with #{name} while dialing" do
+        pt_run(topics: {"t" => 1}) do |producer, broker|
+          armed = false
+          failed = false
+          broker.produce_hook = lambda do |_call|
+            next nil if armed
+            armed = true
+            FakeBroker::ApplyThenDisconnect.new
+          end
+          original = producer.cluster.method(:connection)
+          producer.cluster.define_singleton_method(:connection) do |node_id, **options|
+            if armed && !failed && options[:purpose] == :produce
+              failed = true
+              raise error.call
+            end
+            original.call(node_id, **options)
+          end
+          failure = pt_outcome {producer.produce_sync("t", "first", timeout: 3)}
+          expect(failure).to be_a(PK::Error)
+          expect(pt_log(broker, "t", 0).map(&:value)).to be == %w[first] # stored although the response was lost
+          later = pt_outcome {producer.produce_sync("t", "second", timeout: 3)}
+          expect(later).to be_a(PK::DeliveryReport)
+          expect(pt_log(broker, "t", 0).map(&:value)).to be == %w[first second] # and "second" really is stored
+        end
+      end
+    end
+
+    it "does not reuse the sequence of a stored batch whose retry runs out of delivery_timeout while dialing" do
+      pt_run(topics: {"t" => 1}, delivery_timeout: 0.5, request_timeout: 0.1) do |producer, broker|
+        armed = false
+        stalled = false
+        broker.produce_hook = lambda do |_call|
+          next nil if armed
+          armed = true
+          FakeBroker::ApplyThenDisconnect.new
+        end
+        original = producer.cluster.method(:connection)
+        producer.cluster.define_singleton_method(:connection) do |node_id, **options|
+          if armed && !stalled && options[:purpose] == :produce
+            stalled = true
+            sleep # the dial never completes: the delivery budget ends it
+          end
+          original.call(node_id, **options)
+        end
+        failure = pt_outcome {producer.produce_sync("t", "first", timeout: 3)}
+        expect(failure).to be_a(PK::DeliveryTimeoutError)
+        expect(pt_log(broker, "t", 0).map(&:value)).to be == %w[first]
+        expect(pt_outcome {producer.produce_sync("t", "second", timeout: 3)}).to be_a(PK::DeliveryReport)
+        expect(pt_log(broker, "t", 0).map(&:value)).to be == %w[first second]
+      end
+    end
+
     it "treats DUPLICATE_SEQUENCE_NUMBER as success with an unknown offset when the broker does not say where" do
       pt_run(topics: {"t" => 1}) do |producer, broker|
         pt_script(broker, pt_fail(46))
