@@ -19,7 +19,7 @@ module Async
       class PartitionState
         attr_reader :topic, :partition, :buffer, :tp
         attr_accessor :position, :fetch_offset, :reset_strategy, :token, :paused, :leader, :leader_epoch,
-          :backoff_until, :error_count, :error, :halted, :deferred, :await_seq, :fetch_size, :unavailable_since,
+          :backoff_until, :error_count, :error, :halted, :deferred, :await_epoch, :fetch_size, :unavailable_since,
           :reset_inflight, :revoked, :high_watermark, :held, :committable
 
         def initialize(topic, partition, fetch_size:, on_change: nil)
@@ -93,7 +93,7 @@ module Async
         # `committable`: the position was set by the application (seek) or moved by poll, so an automatic commit may
         # store it; a position that only came from the committed offset or auto_offset_reset is not stored back.
         def fetchable?(now) = !@revoked && !@held && !@paused && !@halted && @deferred.nil? && !@position.nil? && !@leader.nil? &&
-          @await_seq.nil? && @backoff_until <= now
+          @await_epoch.nil? && @backoff_until <= now
       end
 
       # The assigned partitions with their states, in assignment order, plus the totals the backpressure rules

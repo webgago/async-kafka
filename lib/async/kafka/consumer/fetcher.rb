@@ -56,14 +56,9 @@ module Async
           @assignment_version = 0
           @wakeup = Wakeup.new
           @brokers = {}
-          @refresh_topics = Set.new
-          @started_seq = 0
-          @completed_seq = 0
-          @last_refresh_started = nil
-          @last_refresh_topics = []
-          @refresh_task = nil
-          @refresh_failures = 0
-          @refresh_not_before = 0
+          @tracker = cluster.metadata_tracker
+          @watching = Set.new # the topics this fetcher holds a watch of in the tracker
+          @tracker_round = @tracker.subscribe {|topics, error| metadata_round(topics, error)}
           @unavailable_attempts = 0
           @unavailable_refresh_at = 0
           @closed = false
@@ -219,6 +214,9 @@ module Async
         def close
           return if @closed
           @closed = true
+          @tracker.unsubscribe(@tracker_round)
+          @tracker.unwatch(@watching.to_a) # one release per watch: other clients of the cluster keep theirs
+          @watching.clear
           @root.stop
           # Nothing can drain the buffers any more; do not keep the payloads alive with the closed consumer.
           @positions.states.each {|state| state.buffer.clear}
@@ -423,20 +421,49 @@ module Async
         end
 
         # The partition lost its leader: route it again once metadata at least as new as the failed request is
-        # in. A refresh that started after the request was sent (and covers the topic) already counts.
+        # in. The tracker knows whether a refresh that started after the request was sent (and covers the topic)
+        # already counts; otherwise the partition waits for the epoch of the round it asked for.
         def mark_stale(state, sent_at)
           state.leader = nil
           state.invalidate!
-          covered = sent_at && @last_refresh_started && sent_at < @last_refresh_started &&
-            @last_refresh_topics.include?(state.topic)
-          needed = covered ? @started_seq : @started_seq + 1
-          if needed > @completed_seq
-            state.await_seq = needed
-            @refresh_topics << state.topic if needed > @started_seq
-          else
-            state.await_seq = nil
+          begin
+            epoch = @tracker.stale!([state.topic], sent_at: sent_at)
+            state.await_epoch = @tracker.epoch_reached?(epoch) ? nil : epoch
+          rescue ClosedError
+            state.await_epoch = nil # the cluster is closed: nothing will refresh, and the next request fails anyway
           end
           @wakeup.set
+        end
+
+        # After every round of the cluster's tracker (it runs in the tracker's fiber): partitions waiting for a round
+        # that has succeeded are released to be routed again. A failure that is not transient (authentication, TLS,
+        # authorization) is handed to poll through the partitions of the topics of that round; the tracker retries
+        # it with backoff, and broker trouble quietly.
+        def metadata_round(topics, error)
+          return if @closed
+          if error.nil?
+            done = @tracker.completed_epoch
+            @positions.states.each do |state|
+              state.await_epoch = nil if state.await_epoch && state.await_epoch <= done
+            end
+          elsif !(error.is_a?(Error) && error.transient?)
+            @positions.states.each do |state|
+              state.error ||= error if topics.include?(state.topic)
+            end
+            @events.notify
+          end
+          @wakeup.set
+        end
+
+        # Keeps this fetcher's watches in the tracker equal to the topics of the assigned partitions.
+        def sync_watches
+          topics = @positions.states.map(&:topic).to_set
+          return if topics == @watching
+          added = (topics - @watching).to_a
+          removed = (@watching - topics).to_a
+          @tracker.watch(added) unless added.empty?
+          @tracker.unwatch(removed) unless removed.empty?
+          @watching = topics
         end
 
         # ---- the manager fiber ----
@@ -452,9 +479,8 @@ module Async
 
         def schedule
           now = clock
+          sync_watches
           deadlines = [route(now), start_resets(now)]
-          deadlines << refresh_schedule(now)
-          deadlines << start_refresh(now)
           ensure_brokers
           wake_brokers
           deadlines.compact.min
@@ -466,7 +492,7 @@ module Async
           snapshot = @cluster.cached_metadata
           missing = Set.new
           @positions.states.each do |state|
-            next if state.leader || state.await_seq || state.halted
+            next if state.leader || state.await_epoch || state.halted
             info = snapshot&.topics&.[](state.topic)
             part = info && info.error_code.zero? ? info.partition(state.partition) : nil
             if part&.leader? && snapshot.brokers.key?(part.leader)
@@ -484,7 +510,7 @@ module Async
             return nil
           end
           if now >= @unavailable_refresh_at
-            @refresh_topics.merge(missing)
+            ask_for_metadata(missing)
             @unavailable_attempts += 1
             @unavailable_refresh_at = now + @backoff.delay(@unavailable_attempts)
           end
@@ -504,62 +530,11 @@ module Async
           @events.notify
         end
 
-        # Renews old metadata for the assigned topics; returns when to look again.
-        def refresh_schedule(now)
-          age = @cluster.metadata_age
-          return nil if age.nil? || @positions.size.zero?
-          if age >= @cluster.metadata_max_age
-            @refresh_topics.merge(@positions.states.map(&:topic))
-            nil
-          else
-            now + (@cluster.metadata_max_age - age)
-          end
-        end
-
-        def start_refresh(now)
-          return nil if @refresh_task || @refresh_topics.empty?
-          return @refresh_not_before if now < @refresh_not_before
-          topics = @refresh_topics.to_a
-          @refresh_topics.clear
-          @started_seq += 1
-          seq = @started_seq
-          @last_refresh_started = now
-          @last_refresh_topics = topics
-          task = @root.async(annotation: "kafka consumer metadata refresh") do
-            @cluster.refresh_metadata!(topics: topics, force: true)
-            refresh_done(seq, topics)
-          rescue StandardError => e
-            Console.debug(self, "metadata refresh failed", e)
-            surface_refresh_failure(topics, e)
-            @refresh_failures += 1
-            @refresh_not_before = clock + @backoff.delay(@refresh_failures)
-            @refresh_topics.merge(topics)
-          ensure
-            @refresh_task = nil
-            @wakeup.set
-          end
-          # The task runs at once and may already be over (a factory that raises before any I/O): its ensure has
-          # cleared the field, so the finished task must not be stored again or no refresh would ever start.
-          @refresh_task = task if task.alive?
+        # Asks the tracker to fetch `topics` (paced by the callers: see `route`); it coalesces with everybody else.
+        def ask_for_metadata(topics)
+          @tracker.stale!(topics.to_a)
+        rescue ClosedError
           nil
-        end
-
-        # Broker trouble is retried quietly; anything else (authentication, TLS, authorization) is handed to
-        # poll through the partitions that were waiting for the metadata, and the refresh is retried with backoff.
-        def surface_refresh_failure(topics, error)
-          return if error.is_a?(Error) && error.transient?
-          @positions.states.each do |state|
-            state.error ||= error if topics.include?(state.topic)
-          end
-          @events.notify
-        end
-
-        def refresh_done(seq, _topics)
-          @completed_seq = seq
-          @refresh_failures = 0
-          @positions.states.each do |state|
-            state.await_seq = nil if state.await_seq && state.await_seq <= seq
-          end
         end
 
         def ensure_brokers
@@ -576,7 +551,7 @@ module Async
           soonest = nil
           @positions.states.each do |state|
             next unless state.position.nil? && %i[earliest latest].include?(state.reset_strategy)
-            next if state.halted || state.paused || state.held || state.reset_inflight || state.leader.nil? || state.await_seq
+            next if state.halted || state.paused || state.held || state.reset_inflight || state.leader.nil? || state.await_epoch
             if state.backoff_until > now
               soonest = state.backoff_until if soonest.nil? || state.backoff_until < soonest
               next
