@@ -46,8 +46,11 @@ module Async
 
         # Turns the cached JSON definitions into Ruby source files under `output_dir`.
         class Generator
-          def initialize(tag:, schema_dir:, output_dir:, apis: APIS, out: $stdout)
+          # `data:` are the API-less messages (see DATA_MESSAGES); they are generated with the default API list only.
+          def initialize(tag:, schema_dir:, output_dir:, apis: APIS, data: apis.equal?(APIS) ? DATA_MESSAGES : [],
+            out: $stdout)
             @tag = tag
+            @data = data
             @schema_dir = schema_dir
             @output_dir = output_dir
             @apis = apis
@@ -87,6 +90,15 @@ module Async
               end
             end
             files = parsed.to_h {|msg, file| ["#{Codegen.snake_case(msg.name)}.rb", render_message(msg, file)]}
+            @data.each do |name|
+              file = "#{name}.json"
+              path = File.join(@schema_dir, file)
+              raise SchemaError, "#{path} not found; run `rake kafka:schemas:fetch` first" unless File.file?(path)
+              msg = Schema.parse(File.read(path), source: file)
+              raise SchemaError, "#{file}: expected a data message named #{name}" unless
+                msg.kind == :data && msg.name == name
+              files["#{Codegen.snake_case(name)}.rb"] = render_message(msg, file)
+            end
             files["registry.rb"] = render_registry(parsed.map(&:first))
             files
           end
@@ -152,7 +164,7 @@ module Async
               e.line("include Message")
               e.line
               if top
-                e.line("API_KEY = #{@msg.api_key}")
+                e.line("API_KEY = #{@msg.api_key}") if @msg.api_key
                 e.line("VALID_VERSIONS = (#{@msg.valid_versions.begin}..#{@msg.valid_versions.end})")
                 e.line("FLEXIBLE_FROM = #{@msg.flexible_from.inspect}")
                 e.line("KIND = #{@msg.kind.inspect}")
@@ -172,7 +184,7 @@ module Async
               render_write(e, name, fields)
               e.line
               render_read(e, fields)
-              render_headers(e) if top
+              render_headers(e) if top && @msg.api_key
             end
           end
 
@@ -307,7 +319,7 @@ module Async
             return if absent == :never
             ref = "@#{f.ruby_name}"
             default = default_expr(f)
-            differs = if f.array && default == "[]" then "!#{ref}.to_a.empty?"
+            differs = if f.array && default == "[]" then "#{ref} != []"
             elsif default == "nil" then "!#{ref}.nil?"
             else "#{ref} != #{default}"
             end
@@ -334,25 +346,25 @@ module Async
             test = [(p unless p == :always), "#{ref} != #{default_expr(f)}"].compact.join(" && ")
             e.block("if #{test}") do
               e.line("sub = Encoder.new")
-              write_value(e, "sub", ref, f, :always, pred(f.nullable_versions))
+              write_value(e, "sub", ref, f, :always, pred(f.nullable_versions), tagged: true)
               e.line("(tagged ||= {})[#{f.tag}] = sub.to_s")
             end
           end
 
-          def write_value(e, enc, ref, f, flex, nul)
+          def write_value(e, enc, ref, f, flex, nul, tagged: false)
             if f.array
               e.line("list = #{ref}")
               e.block("if #{enc}.array_header(list, #{flex_ref(flex)}, #{cond(nul)})") do
                 e.block("list.each do |item|") {write_scalar(e, enc, "item", f, flex, :never)}
               end
             else
-              write_scalar(e, enc, ref, f, flex, nul)
+              write_scalar(e, enc, ref, f, flex, nul, tagged: tagged)
             end
           end
 
-          def write_scalar(e, enc, expr, f, flex, nul)
+          def write_scalar(e, enc, expr, f, flex, nul, tagged: false)
             if f.struct
-              write_struct(e, enc, expr, nul)
+              write_struct(e, enc, expr, nul, tagged: tagged)
             elsif %w[string bytes records].include?(f.type)
               e.line(call(enc, f.type, expr, flex, nul))
             else
@@ -360,15 +372,18 @@ module Async
             end
           end
 
-          # A nullable struct is an int8 marker (-1 null, 1 present) followed by the struct.
-          def write_struct(e, enc, expr, nul)
+          # A nullable struct is an int8 marker (-1 null, 1 present) followed by the struct; inside a tagged
+          # field Kafka writes the marker as an unsigned varint (0 null, 1 present), as read_scalar expects.
+          def write_struct(e, enc, expr, nul, tagged: false)
+            null_marker = tagged ? "#{enc}.uvarint(0)" : "#{enc}.int8(-1)"
+            present_marker = tagged ? "#{enc}.uvarint(1)" : "#{enc}.int8(1)"
             plain = -> {e.line("#{expr}.write(#{enc}, version)")}
             nullable = lambda do
               e.line("if #{expr}.nil?")
-              e.indent {e.line("#{enc}.int8(-1)")}
+              e.indent {e.line(null_marker)}
               e.line("else")
               e.indent do
-                e.line("#{enc}.int8(1)")
+                e.line(present_marker)
                 plain.call
               end
               e.line("end")

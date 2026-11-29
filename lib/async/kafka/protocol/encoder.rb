@@ -61,6 +61,7 @@ module Async
         end
 
         def bool(v)
+          raise EncodeError, "bool must be true or false, got #{v.inspect}" unless v == true || v == false
           @buf << (v ? "\x01" : "\x00")
           self
         end
@@ -162,7 +163,10 @@ module Async
             return self
           end
           all = known ? known.dup : {}
-          unknown&.each {|tag, data| all[tag] = data unless all.key?(tag)}
+          unknown&.each do |tag, data|
+            raise EncodeError, "tag #{tag} is present in both the known and the unknown tagged fields" if all.key?(tag)
+            all[tag] = data
+          end
           uvarint(all.size)
           all.keys.sort.each do |tag|
             data = all[tag]

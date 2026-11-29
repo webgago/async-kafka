@@ -1,0 +1,221 @@
+# frozen_string_literal: true
+
+require_relative "partition_buffer"
+
+module Async
+  module Kafka
+    class Consumer
+      # Everything the consumer knows about one assigned partition. Plain data; only the Fetcher and Positions
+      # change it, always from fibers of one reactor and never across a point where the fiber could yield, so no
+      # locking is needed.
+      #
+      # Two offsets: `position` is the next offset the application will receive (it moves only when poll hands
+      # records out), `fetch_offset` is the next offset to ask the broker for (it runs ahead of `position` by
+      # whatever sits in the buffer). They are equal when the buffer is empty.
+      #
+      # `token` identifies "this stretch of the partition's life": it changes whenever an answer to a request
+      # that is still in flight would no longer be valid (seek, pause, resume, revoke, the leader moved, ...), so
+      # a late response is recognised and dropped.
+      class PartitionState
+        attr_reader :topic, :partition, :buffer, :tp
+        attr_accessor :position, :fetch_offset, :reset_strategy, :token, :paused, :leader, :leader_epoch,
+          :backoff_until, :error_count, :error, :halted, :deferred, :await_seq, :fetch_size, :unavailable_since,
+          :reset_inflight, :revoked, :high_watermark, :held, :committable
+
+        def initialize(topic, partition, fetch_size:, on_change: nil)
+          @topic = topic
+          @partition = partition
+          @tp = [topic, partition].freeze
+          @buffer = PartitionBuffer.new(on_change: on_change)
+          @base_fetch_size = fetch_size
+          @fetch_size = fetch_size
+          @token = 0
+          @paused = false
+          @backoff_until = 0
+          @error_count = 0
+          @halted = false
+          @revoked = false
+          @held = false
+          @committable = false
+        end
+
+        def to_s = "#{topic}-#{partition}"
+
+        # Answers to requests made under `token` are still valid.
+        def current?(token) = !@revoked && @token == token
+
+        def invalidate! = (@token += 1)
+
+        def reset_fetch_size = (@fetch_size = @base_fetch_size)
+
+        # Moves both offsets to `offset` and forgets everything buffered or in flight.
+        def seek(offset)
+          @buffer.clear
+          @position = @fetch_offset = offset
+          @reset_strategy = nil
+          clear_stall
+          invalidate!
+        end
+
+        # The position is unknown: resolve it with ListOffsets (`strategy` :earliest or :latest) before fetching.
+        def reset_to(strategy)
+          @buffer.clear
+          @position = @fetch_offset = nil
+          @reset_strategy = strategy
+          clear_stall
+          invalidate!
+        end
+
+        # Drops buffered data and puts the fetch offset back to the position (the next fetch refetches it).
+        def discard_buffer
+          @buffer.clear
+          @fetch_offset = @position
+          @deferred = nil
+          invalidate!
+        end
+
+        # Stops fetching until the application seeks again.
+        def halt!(error)
+          @error = error
+          @halted = true
+        end
+
+        def clear_stall
+          @error = nil
+          @halted = false
+          @deferred = nil
+          @error_count = 0
+          @backoff_until = 0
+          reset_fetch_size
+        end
+
+        # `held`: assigned but not fetched yet (a group member's on_assigned callback runs first).
+        # `committable`: the position was set by the application (seek) or moved by poll, so an automatic commit may
+        # store it; a position that only came from the committed offset or auto_offset_reset is not stored back.
+        def fetchable?(now) = !@revoked && !@held && !@paused && !@halted && @deferred.nil? && !@position.nil? && !@leader.nil? &&
+          @await_seq.nil? && @backoff_until <= now
+      end
+
+      # The assigned partitions with their states, in assignment order, plus the totals the backpressure rules
+      # look at. No I/O and no clock: the Fetcher drives it.
+      class Positions
+        attr_reader :buffered_bytes, :buffered_records
+
+        # `fetch_size` is the initial per-partition fetch size; `default_reset` is auto_offset_reset.
+        def initialize(fetch_size:, default_reset:)
+          @fetch_size = fetch_size
+          @default_reset = default_reset
+          @states = {}
+          @order = []
+          @cursor = 0
+          @buffered_bytes = 0
+          @buffered_records = 0
+        end
+
+        def states = @order
+        def size = @order.size
+        def [](tp) = @states[tp]
+        def assigned?(tp) = @states.key?(tp)
+        def assignment = @order.map(&:tp)
+
+        # Replaces the assignment. Partitions that stay keep their state; `offsets` ({tp => offset}) seeks the
+        # listed ones. New partitions start without a position (so auto_offset_reset applies) unless listed.
+        # Returns [added states, removed states].
+        def assign(tps, offsets = {})
+          wanted = tps.uniq
+          removed = @states.keys - wanted
+          removed_states = removed.map {|tp| drop(tp)}
+          added = []
+          wanted.each do |tp|
+            next if @states.key?(tp)
+            state = @states[tp] = PartitionState.new(tp[0], tp[1], fetch_size: @fetch_size, on_change: method(:adjust))
+            added << state
+            start_unpositioned(state)
+          end
+          @order = wanted.map {|tp| @states.fetch(tp)}
+          offsets.each {|tp, offset| @states.fetch(tp).seek(offset)}
+          [added, removed_states]
+        end
+
+        # Stops tracking `tps` (a no-op for unassigned ones). Their buffers are dropped, late responses ignored.
+        def revoke(tps)
+          dropped = tps.filter_map {|tp| drop(tp) if @states.key?(tp)}
+          @order -= dropped
+          dropped
+        end
+
+        # {tp => position} for partitions whose position is known: what a commit would store (6b).
+        def snapshot
+          @order.each_with_object({}) {|state, acc| acc[state.tp] = state.position if state.position}
+        end
+
+        # Takes up to `max_records` buffered records, partitions in round-robin order. Moves positions (also
+        # past gaps). Returns [records, states that were touched].
+        def take(max_records)
+          out = []
+          touched = []
+          count = @order.size
+          return [out, touched] if count.zero?
+          first = @cursor % count
+          last_served = nil
+          count.times do |i|
+            index = (first + i) % count
+            state = @order[index]
+            next if state.paused || state.buffer.empty?
+            records, position = state.buffer.take(max_records - out.size)
+            next if position.nil?
+            state.position = position
+            state.committable = true
+            touched << state
+            unless records.empty?
+              out.concat(records)
+              last_served = index
+            end
+            break if out.size >= max_records
+          end
+          @cursor = last_served ? last_served + 1 : first
+          [out, touched]
+        end
+
+        def over_limits?(max_bytes, max_records)
+          @buffered_bytes >= max_bytes || @buffered_records >= max_records
+        end
+
+        def pop_error
+          state = @order.find(&:error)
+          return nil unless state
+          error = state.error
+          state.error = nil
+          error
+        end
+
+        def pending_error? = @order.any?(&:error)
+
+        private
+
+        def start_unpositioned(state)
+          if @default_reset == :none
+            state.reset_to(:none)
+            state.halt!(NoOffsetError.new(state.topic, state.partition))
+          else
+            state.reset_to(@default_reset)
+          end
+        end
+
+        def drop(tp)
+          state = @states.delete(tp)
+          state.revoked = true
+          state.buffer.clear
+          state.invalidate!
+          @cursor = 0
+          state
+        end
+
+        def adjust(bytes, records)
+          @buffered_bytes += bytes
+          @buffered_records += records
+        end
+      end
+    end
+  end
+end

@@ -27,12 +27,17 @@ module Async
           "SaslAuthenticate" => 36
         }.freeze
 
+        # Messages that are not requests: serialized inside other messages (the consumer group protocol's
+        # subscription and assignment blobs). They have no API key and are not in the registry.
+        DATA_MESSAGES = %w[ConsumerProtocolSubscription ConsumerProtocolAssignment].freeze
+
         DEFAULT_TAG = "4.0.0"
         SOURCE_BASE = "https://raw.githubusercontent.com/apache/kafka"
         SOURCE_PATH = "clients/src/main/resources/common/message"
 
         def self.schema_files
-          APIS.keys.flat_map {|name| ["#{name}Request.json", "#{name}Response.json"]}
+          APIS.keys.flat_map {|name| ["#{name}Request.json", "#{name}Response.json"]} +
+            DATA_MESSAGES.map {|name| "#{name}.json"}
         end
       end
     end

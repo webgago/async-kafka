@@ -3,7 +3,11 @@
 module Async
   module Kafka
     module Protocol
-      class Error < StandardError; end
+      class Error < StandardError
+        # Garbled data, a schema violation or an unsupported version: asking again would not help. Callers that
+        # classify errors by `retriable?` (producer, consumer) can then treat every error alike.
+        def retriable? = false
+      end
 
       # Raised when a buffer is truncated, malformed or inconsistent with the schema.
       class DecodeError < Error; end
