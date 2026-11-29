@@ -63,6 +63,27 @@ All notable changes to this project are recorded here. The format follows
 - `seek_to_beginning` and `seek_to_end` without arguments now move every assigned partition (as in Java); they used
   to do nothing. `subscribe` refuses the topic names `.` and `..` like the producer does.
 
+### Changed (handler contract and records, breaking)
+
+- **A handler is always called with one argument.** `Async::Kafka.consume` no longer inspects the block's parameters
+  to pass the `Processor` as a second argument (`takes_processor?` is gone; `|message, processor|` now raises
+  `ArgumentError` on a lambda or gets `nil` on a proc). A handler that needs `stop` or `stats` creates the processor
+  itself: `processor = Async::Kafka::Processor.new(...)`, `processor.run {|message| ...}`. `consume` runs until the
+  surrounding task is stopped and no longer returns stats; use the `Processor` for that. With the runner it stays
+  `kafka_processor`.
+- `ConsumerRecord` gains `headers_hash`, `topic_partition`, `time`, `raw_key`, `raw_value` (two new members,
+  defaulting to `key` and `value`) and `ConsumerRecord.build(topic:, value:, ...)` for testing handlers;
+  `Async::Kafka::Message` is an alias of it.
+- `Consumer#offsets_for_times` accepts a `Time` as well as Integer milliseconds.
+- The `ArgumentError` for a non-String key or value now mentions `value_serializer:` / `key_serializer:`.
+
+### Added (serializers)
+
+- `Producer.new(value_serializer:, key_serializer:)`, `Consumer.new(value_deserializer:, key_deserializer:)` and the
+  same deserializers on `Processor` / `Async::Kafka.consume` (callables; the default stays raw bytes). A failing
+  deserializer raises `Async::Kafka::DeserializationError` from `Consumer#poll` (the record is not consumed) and
+  goes to `on_error` in a `Processor`.
+
 ### Changed (error hierarchy, breaking)
 
 - `Error#transient?` (defaults to `retriable?`; always true for `ConnectionError` and `NoBrokerAvailableError`) is the

@@ -404,6 +404,8 @@ Async::Kafka::Error
 
 #### A-H5. The processor is passed by guessing the handler's arity
 
+**Done:** `|message|` is the only form (`takes_processor?` is gone, no shim). A handler that needs the processor creates it (`Processor.new(...)` + `run`); the runner keeps `kafka_processor`.
+
 `processor.rb:737-751` checks the handler's parameters (`takes_processor?`) to decide whether to call it with
 `(message, processor)`. That has edge cases the code has to handle specially (`proc {|m, p = nil|}`,
 `|*args|`, `&:sym`). It also behaves differently from the runner's `consume`, which passes the block straight
@@ -414,6 +416,8 @@ accessor. Either way, document it in the README; today it is only a code comment
 ### Medium
 
 #### A-M1. No serialization helpers; the record shape is raw
+
+**Done** (`headers_hash`, `topic_partition`, `time`, `raw_key`/`raw_value`, `Message` alias, producer serializers, consumer/processor deserializers). The `Record` vs `ConsumerRecord` split is only documented, not merged.
 
 `ConsumerRecord` (`consumer/record.rb:11`) gives binary Strings and headers as `[[key, value], ...]`, so every
 user writes `JSON.parse(record.value)` and `record.headers.to_h`. `Producer#produce` requires a String value
@@ -480,6 +484,8 @@ block); use `.open` in every README example; document the `Interrupt` pattern, o
 
 #### A-M6. Handlers are hard to test
 
+**Partly done:** `ConsumerRecord.build` and the README stats list. Still open: an `async/kafka/testing` module exposing the fake broker, and a `Processor` that accepts a ready-made record source.
+
 `Processor.new` always builds a real `Consumer` (`processor.rb:180`), and the in-process fake broker
 (`test/async/kafka/fake_broker.rb`) is not shipped. A user testing a handler has to build a `ConsumerRecord`
 with nine required fields by hand. Proposal: a documented
@@ -504,6 +510,8 @@ State that next to the runner docs.
 ### Low
 
 #### A-L1. Seconds and milliseconds are mixed in the record API
+
+**Done:** `offsets_for_times` accepts a `Time`, `record.time` exists.
 
 Durations are seconds, but timestamps are milliseconds. `produce(timestamp:)` accepts a `Time`, while
 `offsets_for_times` accepts only Integer milliseconds (`consumer.rb:438-441`). Accept `Time` there too, and add

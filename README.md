@@ -251,6 +251,17 @@ end
 * `close(flush: false)` (or a stopped reactor) fails what is pending with `ProducerClosedError`; a handle always
   settles. The producer's fibers are transient children of the task that created it.
 
+**Serializers.** By default `value` and `key` must be Strings (or nil); anything else raises `ArgumentError` that
+names the serializer option. `value_serializer:` and `key_serializer:` take a callable that turns your object into a
+String before the check (nil is not serialized, so a tombstone stays nil; an error from the serializer is raised as
+`ArgumentError`, with the original as `cause`):
+
+```ruby
+producer = Async::Kafka::Producer.new(bootstrap_servers: "localhost:9092",
+  value_serializer: ->(value) {JSON.generate(value)}, key_serializer: :to_s.to_proc)
+producer.produce_sync("orders", {id: 1, total: 9.5}, key: 1)
+```
+
 Topics are not auto-created: producing to an unknown topic waits up to `metadata_wait` seconds (default 60) for
 it to appear (the metadata request itself counts against that time; the first attempt always runs), then raises
 `Errors::UnknownTopicOrPartition`, or `RequestTimeoutError` if the brokers did not answer in time.
@@ -289,6 +300,21 @@ Sync do
   consumer.each_record {|record| consumer.close if record.value == "stop"}  # also each_batch; ends on close
   consumer.close                               # idempotent, from any fiber, also inside a loop
 end
+```
+
+**Records.** `poll` returns `ConsumerRecord`s, also named `Async::Kafka::Message`: `topic`, `partition`, `offset`,
+`key`, `value`, `headers` (`[[key, value], ...]` pairs), `timestamp` (ms), `timestamp_type`, `leader_epoch`, plus
+helpers `record.headers_hash` (`{"trace" => "abc"}`, the last value of a repeated key wins), `record.topic_partition`
+(a `TopicPartition`) and `record.time` (a `Time`; `nil` when the record has no timestamp). `offsets_for_times` takes a
+`Time` or Integer milliseconds. `key_deserializer:` and `value_deserializer:` (callables taking the bytes of a non-nil
+key or value) make `record.key` / `record.value` the deserialized objects; the bytes stay in `record.raw_key` /
+`record.raw_value`. When a deserializer raises, `poll` returns the records before the failing one, then raises
+`Async::Kafka::DeserializationError` (`topic`, `partition`, `offset`, `field`, `record`, the original error as `cause`)
+without consuming the record: the partition is rewound to it, so the error repeats until you `seek` past it. The
+Processor, which has no such loop, fails just that message through `on_error` (see Processing).
+
+```ruby
+consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", value_deserializer: ->(bytes) {JSON.parse(bytes)})
 ```
 
 **Partitions are `TopicPartition`s.** `Async::Kafka::TopicPartition["orders", 0]` (a `Data` with `topic` and
@@ -437,10 +463,32 @@ Sync do
     commit: :batch,          # or :message
     ordering: :partition,    # or :key, :none
     concurrency: 100) do |message|
-    handle(message)          # a ConsumerRecord; add a second block parameter to also get the Processor (#stop, #stats)
+    handle(message)          # a ConsumerRecord (alias Async::Kafka::Message)
   end
 end
 ```
+
+**Handler contract.** The handler is always called as `handler.call(message)` with exactly one argument, the
+`ConsumerRecord`; there is no second "processor" argument (earlier versions guessed it from the block's parameters). A
+handler that needs the processor (`stop`, `stats`, `commit_now`) owns it: create it with `Async::Kafka::Processor.new(topics, **options)`
+and call `processor.run {|message| ... processor.stop ...}`. `Async::Kafka.consume(topics, **options) {|message| ...}` is
+the same in one call for handlers that never need it: it runs until the surrounding task is stopped. With
+async-runner, the running processor is `kafka_processor` on the job.
+
+**Deserializers.** `value_deserializer:` and `key_deserializer:` work as on the Consumer (`message.value` is what the
+callable returned, `message.raw_value` the bytes), but are applied in the handler's task right before the handler: a
+failing deserializer fails only that message, with `DeserializationError` going to `on_error` (with the raw message), so
+it can be skipped or dead-lettered like any handler error.
+
+**Testing a handler.** Build the records yourself, no broker needed:
+
+```ruby
+record = Async::Kafka::ConsumerRecord.build(topic: "orders", value: '{"id":1}', key: "k", partition: 2, offset: 7,
+  headers: {"trace" => "abc"}, timestamp: Time.now)   # timestamp: a Time or ms; headers: a Hash or pairs
+handler.call(record)
+```
+
+`build` takes `topic:` and `value:` and defaults to `partition: 0, offset: 0, key: nil, headers: [], timestamp: Time.now`.
 
 **Commit mode: one option, `commit:`.** The committed offset is always last finished message + 1.
 
@@ -486,7 +534,7 @@ callback returns, so the rejoin waits for it: no loss, and nothing below the com
 dropped queued offset is delivered again to the next owner (at-least-once). On lost membership
 nothing is committed and the handlers are cancelled (their results are discarded). `on_assigned:`, `on_revoked:`
 and `on_lost:` of yours run after the processor's own work. `stats` (delivered, processed, failed, skipped, in_flight,
-queued, commits, committed_offsets, watermarks, paused) is for tests and operators.
+queued, commits, stale_commits, committed_offsets, watermarks, paused, assigned) is for tests and operators.
 
 ### With async-runner (optional)
 
