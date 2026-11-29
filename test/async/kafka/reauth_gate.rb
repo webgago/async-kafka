@@ -58,7 +58,7 @@ describe "Async::Kafka::Connection::ReauthGate" do
       gate.begin_reauth
       built = []
       exceeded = ->(detail) {built << detail; "budget exceeded #{detail}"}
-      limit = Async::Kafka::Deadline::CLOCK.call + 0.05
+      limit = Async::Kafka::Deadline.now + 0.05
       error = begin
         gate.admit(limit, exceeded, "parked") {}
       rescue Async::Kafka::RequestTimeoutError => e

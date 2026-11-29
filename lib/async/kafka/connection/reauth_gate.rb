@@ -97,7 +97,7 @@ module Async
           ticket = Ticket.new(Thread::Queue.new, Thread::Queue.new)
           @parked << ticket
           begin
-            verdict = Deadline.within(limit && limit - Deadline::CLOCK.call, exceeded, detail) {ticket.go.pop}
+            verdict = Deadline.within(limit && limit - Deadline.now, exceeded, detail) {ticket.go.pop}
           rescue Exception # rubocop:disable Lint/RescueException
             # Cancelled (or out of budget) while parked: leave the line. When the replay already released this
             # ticket (it is no longer in the line) it is waiting for the frame to be written, so tell it nothing

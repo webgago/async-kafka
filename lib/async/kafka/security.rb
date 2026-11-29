@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "console"
 
 require_relative "errors"
 require_relative "security/secret"
@@ -29,7 +28,9 @@ module Async
       # ssl::      Hash (see Security::Tls::Config) or a Tls::Config; only with :ssl and :sasl_ssl
       #            (`ssl: {}` means the system trust store and no client certificate)
       # sasl::     Hash (see Security::Sasl::Config) or a Sasl::Config; required with :sasl_plaintext/:sasl_ssl
-      def initialize(protocol: DEFAULT, ssl: nil, sasl: nil, logger: Console)
+      # logger::   receives the TLS warnings and the connections' SASL lines; without one a connection logs to the
+      #            logger of its client's Runtime (the TLS warnings of a ready Security go to Runtime::LOGGER)
+      def initialize(protocol: DEFAULT, ssl: nil, sasl: nil, logger: nil)
         @protocol = normalize_protocol(protocol)
         @logger = logger
         @tls = tls? ? build_tls(ssl) : reject(:ssl, ssl, "an SSL protocol (:ssl or :sasl_ssl)")
@@ -40,7 +41,7 @@ module Async
       # Turns the options the public classes accept into one Security: a ready `security:` object is returned
       # as it is (and must not be combined with the inline options); otherwise the inline options are validated
       # and built. With no options at all the result is plaintext.
-      def self.resolve(security: nil, security_protocol: nil, ssl: nil, sasl: nil, logger: Console)
+      def self.resolve(security: nil, security_protocol: nil, ssl: nil, sasl: nil, logger: nil)
         unless security.nil? # only nil means "not given": false, 0, "", :ssl, {} are mistakes
           unless security.is_a?(Security)
             raise ConfigError, "security: must be an Async::Kafka::Security (got #{security.class})"

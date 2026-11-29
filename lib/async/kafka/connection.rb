@@ -4,7 +4,6 @@ require "socket"
 require "openssl"
 require "async"
 require "async/semaphore"
-require "console"
 
 require_relative "version"
 require_relative "errors"
@@ -12,6 +11,7 @@ require_relative "validate"
 require_relative "protocol"
 require_relative "versions"
 require_relative "security"
+require_relative "runtime"
 require_relative "deadline"
 require_relative "connection/reauth_gate"
 
@@ -65,7 +65,7 @@ module Async
 
       def initialize(host, port, node_id: nil, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
         request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: MAX_FRAME_SIZE, parent: nil, security: nil,
-        random: Random)
+        runtime: Runtime.default)
         @host = host
         @port = port
         @node_id = node_id
@@ -73,8 +73,8 @@ module Async
         @security = security
         @socket_factory = socket_factory || security&.socket_factory || DEFAULT_SOCKET_FACTORY
         @authenticator = security&.sasl? ? Security::Sasl::Authenticator.new(security.sasl, host: host, port: port) : nil
-        @logger = security&.logger || Console
-        @random = random
+        @logger = security&.logger || runtime.logger
+        @random = runtime.random
         @connect_timeout = connect_timeout
         @request_timeout_overhead = request_timeout_overhead
         @max_frame_size = max_frame_size
@@ -153,7 +153,7 @@ module Async
       # to the socket: callers that abandon the request from the outside (a delivery budget) use it to tell
       # whether the broker may have seen it.
       def request(message, version: nil, timeout: nil, response: true, budget: nil, on_write: nil)
-        limit = budget && Deadline::CLOCK.call + budget
+        limit = budget && Deadline.now + budget
         connecting = ->(_) {"#{ClientVersions.api_name(message.class::API_KEY)} request to #{address} exceeded its #{budget}s budget while connecting"}
         Deadline.within(left(limit), connecting) {connect}
         version ||= version_for(message.class)
@@ -327,7 +327,7 @@ module Async
         [deadline, remaining].min
       end
 
-      def left(limit) = limit && limit - Deadline::CLOCK.call
+      def left(limit) = limit && limit - Deadline.now
 
       def base_timeout(message, timeout)
         return timeout if timeout
@@ -513,7 +513,7 @@ module Async
         @reauth_deadline = @authenticated_at + reauth_delay
       end
 
-      def monotonic_now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      def monotonic_now = Deadline.now
 
       def reauth_delay
         low = REAUTH_FRACTION.begin

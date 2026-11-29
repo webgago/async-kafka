@@ -4,6 +4,7 @@ require "did_you_mean"
 
 require_relative "errors"
 require_relative "validate"
+require_relative "runtime"
 
 module Async
   module Kafka
@@ -99,7 +100,6 @@ module Async
       end
 
       INT32_MAX = 0x7fff_ffff
-      MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
 
       # The options more than one client has, with the one default they all share.
       COMMON = Schema.new("common").tap do |schema|
@@ -113,10 +113,12 @@ module Async
           doc: "how long a topic or partition may stay unknown or without a leader before an error is raised"
         schema.option :owner_check_interval, default: 1.0, check: Validate::POSITIVE, unit: "seconds", api_private: true,
           doc: "how often the client checks that the task that created it is still alive (test hook)"
-        schema.option :clock, default: MONOTONIC_CLOCK, default_label: "monotonic clock", check: Validate::CALLABLE,
+        schema.option :clock, default: Runtime::CLOCK, default_label: "monotonic clock", check: Validate::CALLABLE,
           api_private: true, doc: "time source returning seconds (test hook)"
-        schema.option :random, default: Random, check: nil, api_private: true,
+        schema.option :random, default: Runtime::RANDOM, check: nil, api_private: true,
           doc: "object answering rand, for backoff jitter (test hook)"
+        schema.option :logger, default: Runtime::LOGGER, default_label: "Console", check: nil, api_private: true,
+          doc: "receives warnings, info and debug lines: anything with Console's methods (test hook)"
       end
     end
   end
