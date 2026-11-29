@@ -248,5 +248,41 @@ describe "Async::Kafka::Consumer groups: shutdown paths" do
         expect(consumer.group_state).to be == :closed
       end
     end
+
+    it "rejects a move the table does not allow" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, _events|
+        consumer = gt_consumer(broker, "c1")
+        consumer.subscribe(["t"])
+        member = consumer.member
+        expect(gt_stable(consumer, count: 1)).to be == true
+        expect {member.send(:transition!, :syncing)}.to raise_exception(Async::Kafka::Consumer::Group::Member::IllegalTransition)
+        expect(member.state).to be == :stable
+        consumer.close
+        expect(member.state).to be == :closed
+        expect {member.send(:transition!, :stable)}.to raise_exception(Async::Kafka::Consumer::Group::Member::IllegalTransition)
+        expect(member.state).to be == :closed
+      end
+    end
+
+    it "allows exactly the moves of the table, from every state" do
+      member_class = Async::Kafka::Consumer::Group::Member
+      group = Struct.new(:group_id).new("g")
+      table = member_class::TRANSITIONS
+      expect(table.keys.sort).to be == %i[closed failed joining rebalancing stable syncing unjoined]
+      table.each do |from, allowed|
+        table.each_key do |to|
+          member = member_class.allocate
+          member.instance_variable_set(:@group, group)
+          member.instance_variable_set(:@state, from)
+          if from == to || allowed.include?(to)
+            member.send(:transition!, to)
+            expect(member.state).to be == to
+          else
+            expect {member.send(:transition!, to)}.to raise_exception(member_class::IllegalTransition)
+            expect(member.state).to be == from
+          end
+        end
+      end
+    end
   end
 end

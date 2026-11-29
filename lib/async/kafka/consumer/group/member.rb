@@ -23,8 +23,14 @@ module Async
         # it runs in ONE fiber (`run`), never in the application's `poll`; only the heartbeat has a fiber of its
         # own (see Heartbeat), so a slow handler never delays either.
         #
-        # States (`state`): :unjoined -> :joining -> :syncing -> :stable, and :rebalancing while the previous
-        # assignment is being given up (callbacks, commit). :failed after a fatal error, :closed after close.
+        # States (`state`), with the moves TRANSITIONS allows (anything else raises IllegalTransition):
+        # :unjoined -> :rebalancing (the previous assignment is being given up: callbacks, commit) -> :joining ->
+        # :syncing -> :stable. :failed after a fatal error, :closed once the member is shut down. `closed?` is not
+        # `state == :closed`: it is true from the moment `close` starts (a latch, @closing), while the state only
+        # becomes :closed when close is over, so that commits from on_revoked still see the state they need.
+        # The other instance variables are data, not states: @mode (what the application asked for), @idle (poll
+        # was not called; the state is :unjoined meanwhile), @lost (the identity is no longer valid), @in_callback,
+        # @rejoin_reason (the pending request to rejoin) and @snapshot (partition counts at join time).
         #
         # A rebalance, whatever starts it (the heartbeat says REBALANCE_IN_PROGRESS, the member id or generation
         # is gone, a subscribed topic gained partitions, the subscription changed):
@@ -43,6 +49,22 @@ module Async
           PROTOCOL_TYPE = "consumer"
           STATIC_MEMBERSHIP_JOIN_VERSION = 5
           COMMIT_STATES = %i[stable rebalancing].freeze
+          MIDWAY_STATES = %i[joining syncing].freeze
+
+          # The allowed moves of `state`; staying in the same state is always allowed. :failed -> :unjoined is
+          # `unsubscribe` forgetting the subscription; :failed -> :closed is an orphaned member.
+          TRANSITIONS = {
+            unjoined: %i[rebalancing failed closed],
+            rebalancing: %i[joining unjoined failed closed],
+            joining: %i[syncing unjoined failed closed],
+            syncing: %i[joining stable rebalancing unjoined failed closed],
+            stable: %i[rebalancing unjoined failed closed],
+            failed: %i[unjoined closed],
+            closed: []
+          }.freeze
+
+          # A move that TRANSITIONS does not allow: a bug in the member, never an application error.
+          class IllegalTransition < StateError; end
 
           # Unwinds the member fiber when `close` ran inside one of its callbacks.
           class Closing < Exception; end # rubocop:disable Lint/InheritException
@@ -192,7 +214,7 @@ module Async
             Console.warn(self, "group #{@group.group_id.inspect}: the task that created the consumer ended without " \
               "closing it; abandoning the membership (the broker evicts it after session_timeout)")
             @closing = true
-            @state = :closed
+            transition!(:closed)
             stop_heartbeat
             @on_abandon&.call
             @task.stop if @task && !@task.equal?(Async::Task.current?)
@@ -207,7 +229,7 @@ module Async
             return if @mode == :none || @closing
             mode = @mode
             stop_heartbeat
-            midway = %i[joining syncing].include?(@state)
+            midway = MIDWAY_STATES.include?(@state)
             task = @task
             @task = nil
             task&.stop
@@ -231,7 +253,7 @@ module Async
             ensure
               reset_identity
               @mode = :none
-              @state = :unjoined
+              transition!(:unjoined)
               @topics = nil
               @callbacks = {}
               @rejoin_reason = nil
@@ -252,12 +274,12 @@ module Async
             @wakeup.set
             in_member = @task && @task.equal?(Async::Task.current?)
             stop_heartbeat
-            midway = %i[joining syncing].include?(@state)
+            midway = MIDWAY_STATES.include?(@state)
             @task.stop unless in_member || @task.nil?
             @coordinator.drop_connection! if midway && !in_member
             final_steps(commit, deadline)
           ensure
-            @state = :closed if @closing && @state != :failed
+            transition!(:closed) if @closing && @state != :failed
           end
 
           # Stops the member's fibers at once, without callbacks, commit or LeaveGroup (the broker evicts it after
@@ -267,7 +289,7 @@ module Async
           def abandon!
             return if @closing
             @closing = true
-            @state = :closed unless @state == :failed
+            transition!(:closed) unless @state == :failed
             @wakeup.set
             stop_heartbeat
             task = @task
@@ -396,14 +418,14 @@ module Async
           def leave_idle
             Console.warn(self, "group #{@group.group_id.inspect}: poll was not called for #{@group.max_poll_interval}s " \
               "(max_poll_interval); leaving the group, it is rejoined by the next poll")
-            @state = :rebalancing
+            transition!(:rebalancing)
             revoke_assignment(lost: false)
             stop_heartbeat
             leave_group("consumer poll timeout has expired")
             reset_identity
             @snapshot = nil
             @rejoin_reason = nil
-            @state = :unjoined
+            transition!(:unjoined)
             @idle = true
           end
 
@@ -412,7 +434,7 @@ module Async
           def rebalance
             reason = @rejoin_reason || :initial
             @rejoin_reason = nil
-            @state = :rebalancing
+            transition!(:rebalancing)
             lost = reason == :lost
             revoke_assignment(lost: lost)
             reset_identity if lost
@@ -479,7 +501,7 @@ module Async
           end
 
           def join_group
-            @state = :joining
+            advance!(:joining)
             stop_heartbeat
             @rejoin_reason = nil
             @snapshot = nil
@@ -531,7 +553,7 @@ module Async
           end
 
           def sync_group(join)
-            @state = :syncing
+            advance!(:syncing)
             assignments = @leader ? compute_assignments(join) : []
             message = SYNC.new(group_id: @group.group_id, generation_id: @generation, member_id: @member_id,
               group_instance_id: @group.group_instance_id, protocol_type: PROTOCOL_TYPE,
@@ -628,7 +650,7 @@ module Async
             stop_if_failed
             # Lost while the metadata was refreshed: leave the partitions held (the next rebalance gives them up).
             return if membership_lost?
-            @state = :stable
+            transition!(:stable)
             now = @clock.call
             @next_commit_at = now + @group.auto_commit_interval
             @next_check_at = now + @group.metadata_check_interval
@@ -643,6 +665,21 @@ module Async
           # consumer whose fetcher is fatal.
           def stop_if_failed
             raise Closing if @state == :failed
+          end
+
+          # The next step of a join: a member that failed meanwhile (the heartbeat was fenced while this fiber waited
+          # for the broker) stays :failed and the fiber ends.
+          def advance!(to)
+            stop_if_failed
+            transition!(to)
+          end
+
+          def transition!(to)
+            return if to == @state
+            unless TRANSITIONS.fetch(@state).include?(to)
+              raise IllegalTransition, "group #{@group.group_id.inspect}: the member cannot move from #{@state} to #{to}"
+            end
+            @state = to
           end
 
           # Followers did not compute the counts; they note what they see for their own topics.
@@ -781,7 +818,7 @@ module Async
 
           def fail!(error)
             return if @closing || @state == :failed
-            @state = :failed
+            transition!(:failed)
             stop_heartbeat
             Console.warn(self, "group #{@group.group_id.inspect}: fatal #{error.class}: #{error.message}")
             @fetcher.fatal!(error, message: "consumer group #{@group.group_id.inspect} (member " \
