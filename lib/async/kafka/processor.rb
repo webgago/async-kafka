@@ -7,6 +7,7 @@ require "console"
 
 require_relative "errors"
 require_relative "wakeup"
+require_relative "waiting"
 require_relative "consumer"
 require_relative "processing/offset_tracker"
 require_relative "processing/commit_policy"
@@ -93,9 +94,6 @@ module Async
     # `on_assigned` / `on_revoked` / `on_lost` of the user run after the processor's own work.
     class Processor
       Failure = Struct.new(:error, :record)
-      WaitExpired = Class.new(StandardError)
-      private_constant :WaitExpired
-
       COMMIT_MODES = %i[batch message].freeze
       ORDERINGS = %i[partition key none].freeze
       NO_KEY = :no_key
@@ -407,11 +405,7 @@ module Async
 
       # Waits until the block is true, signalled by every completion. True, or false after `timeout` seconds.
       def wait_until(timeout)
-        return true if yield
-        Async::Task.current.with_timeout(timeout, WaitExpired) {@idle.wait until yield}
-        true
-      rescue WaitExpired
-        false
+        Waiting.wait(@idle, timeout) {yield}
       end
 
       # ---- dispatcher ----
