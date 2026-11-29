@@ -250,6 +250,22 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
       end
     end
 
+    it "each_record and each_batch take timeout: and max_records:, honour max_records and reject unknown keywords" do
+      ct_run do |consumer, broker|
+        ct_log(broker).append(%w[a b c d])
+        consumer.assign([TP["t", 0]])
+        expect {consumer.each_record(timout: 1) {}}.to raise_exception(ArgumentError)
+        expect {consumer.each_batch(max_record: 1) {}}.to raise_exception(ArgumentError)
+        expect {consumer.each_record(bogus: 1)}.to raise_exception(ArgumentError)
+        enum = consumer.each_batch(timeout: 0.1, max_records: 2)
+        expect(enum).to be_a(Enumerator)
+        expect(ct_values(enum.first)).to be == %w[a b]
+        records = consumer.each_record(timeout: 0.1, max_records: 1)
+        expect(records).to be_a(Enumerator)
+        expect(records.first.value).to be == "c"
+      end
+    end
+
     it "closes the connections it opened and leaves no fiber of its own running" do
       FakeBroker.run(topics: {"t" => 1}) do |broker, task|
         consumer = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options)

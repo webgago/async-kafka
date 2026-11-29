@@ -64,19 +64,89 @@ describe "Async::Kafka::Consumer groups: offsets" do
   it "commits asynchronously and reports the outcome through the handle" do
     gt_run do |broker, coordinator, events|
       consumer = joined(broker, events)
-      handle = consumer.commit({TP["t", 1] => 9}, sync: false)
+      handle = consumer.commit_async({TP["t", 1] => 9})
       expect(handle).to be_a(CK::Consumer::Group::CommitHandle)
-      expect(handle.wait(2)).to be == {TP["t", 1] => 9}
+      expect(handle.wait(timeout: 2)).to be == {TP["t", 1] => 9}
       expect(handle).to be(:done?)
       expect(coordinator.group("g").offsets[["t", 1]]).to be == 9
 
       coordinator.fail(8, 22)
-      failed = consumer.commit({TP["t", 1] => 10}, sync: false)
+      failed = consumer.commit_async({TP["t", 1] => 10})
       expect(ct_until {failed.done?}).to be == true
       expect(failed).to be(:failed?)
       expect(failed.error).to be_a(CK::CommitFailedError)
       expect {failed.wait}.to raise_exception(CK::CommitFailedError)
       consumer.close
+    end
+  end
+
+  def record(partition, offset, topic: "t") = CK::ConsumerRecord.build(topic: topic, value: "v", partition: partition, offset: offset)
+
+  it "commits a record: offset + 1 of its partition" do
+    gt_run do |broker, coordinator, events|
+      consumer = joined(broker, events)
+      expect(consumer.commit(record(0, 4))).to be == {TP["t", 0] => 5}
+      expect(coordinator.group("g").offsets).to be == {["t", 0] => 5}
+      consumer.close
+    end
+  end
+
+  it "commits several records, the highest offset of each partition winning, whatever the order" do
+    gt_run do |broker, coordinator, events|
+      consumer = joined(broker, events)
+      stored = consumer.commit([record(0, 7), record(1, 2), record(0, 3), record(1, 9), record(2, 0)])
+      expect(stored).to be == {TP["t", 0] => 8, TP["t", 1] => 10, TP["t", 2] => 1}
+      expect(coordinator.group("g").offsets).to be == {["t", 0] => 8, ["t", 1] => 10, ["t", 2] => 1}
+      expect(coordinator.request_count(8)).to be == 1
+      expect(consumer.commit([])).to be == {}
+      consumer.close
+    end
+  end
+
+  it "rejects anything but a ConsumerRecord, an Array of them, a Hash or nil, before sending" do
+    gt_run do |broker, coordinator, events|
+      consumer = joined(broker, events)
+      expect {consumer.commit("record")}.to raise_exception(ArgumentError)
+      expect {consumer.commit([record(0, 1), ["t", 0]])}.to raise_exception(ArgumentError)
+      expect {consumer.commit_async(5)}.to raise_exception(ArgumentError)
+      expect {consumer.commit({TP["t", 0] => -1})}.to raise_exception(ArgumentError)
+      expect {consumer.commit(record(0, 1), sync: false)}.to raise_exception(ArgumentError)
+      expect(coordinator.request_count(8)).to be == 0
+      consumer.close
+    end
+  end
+
+  it "commit_async takes records, offsets or nothing, and always returns a CommitHandle" do
+    gt_run do |broker, coordinator, events|
+      gt_append(broker, "t", 0, %w[a b c])
+      consumer = joined(broker, events)
+      handle = consumer.commit_async(record(0, 1))
+      expect(handle).to be_a(CK::Consumer::Group::CommitHandle)
+      expect(handle.wait(timeout: 2)).to be == {TP["t", 0] => 2}
+      expect(consumer.commit_async([record(1, 5), record(1, 6)]).wait(timeout: 2)).to be == {TP["t", 1] => 7}
+      expect(consumer.commit_async.wait(timeout: 2)).to be == {} # nothing delivered yet
+      expect(consumer.commit_async({TP["t", 3] => 4}).wait(timeout: 2)).to be == {TP["t", 3] => 4}
+      consumer.close
+    end
+  end
+
+  it "commit_async only reports commit failures through the handle" do
+    gt_run do |broker, coordinator, events|
+      consumer = joined(broker, events)
+      coordinator.fail(8, 22)
+      handle = consumer.commit_async(record(0, 1))
+      expect {handle.wait(timeout: 2)}.to raise_exception(CK::CommitFailedError)
+      consumer.close
+    end
+  end
+
+  it "CommitHandle#wait takes timeout: as a keyword and raises WaitTimeoutError when it expires" do
+    handle = CK::Consumer::Group::CommitHandle.new
+    Sync do
+      expect {handle.wait(timeout: 0.01)}.to raise_exception(CK::WaitTimeoutError)
+      expect {handle.wait(0.01)}.to raise_exception(ArgumentError)
+      handle.finish(offsets: {TP["t", 0] => 1})
+      expect(handle.wait(timeout: 0.01)).to be == {TP["t", 0] => 1}
     end
   end
 
@@ -296,7 +366,7 @@ describe "Async::Kafka::Consumer groups: offsets" do
         consumer = joined(broker, events, "c1", retry_backoff: 1.0, retry_backoff_max: 1.0, api_timeout: 10)
         first_generation = consumer.generation
         coordinator.fail(8, COORDINATOR_LOAD_IN_PROGRESS, times: 1)
-        handle = consumer.commit({TP["t", 0] => 5}, sync: false)
+        handle = consumer.commit_async({TP["t", 0] => 5})
         expect(ct_until {coordinator.request_count(8) >= 1}).to be == true # the first attempt got the retriable error
 
         other = gt_consumer(broker, "c2", enable_auto_commit: false)
@@ -318,7 +388,7 @@ describe "Async::Kafka::Consumer groups: offsets" do
       gt_run do |broker, coordinator, events|
         consumer = joined(broker, events, "c1", retry_backoff: 0.5, retry_backoff_max: 0.5, api_timeout: 10)
         coordinator.fail(8, COORDINATOR_LOAD_IN_PROGRESS, times: 1, only: ->(r) {commit_offset(r) == 10})
-        older = consumer.commit({TP["t", 0] => 10}, sync: false)
+        older = consumer.commit_async({TP["t", 0] => 10})
         expect(ct_until {coordinator.request_count(8) >= 1}).to be == true # the older commit is now in its backoff
 
         expect(consumer.commit({TP["t", 0] => 20})).to be == {TP["t", 0] => 20}
@@ -337,7 +407,7 @@ describe "Async::Kafka::Consumer groups: offsets" do
         tp = TP["t", 0]
         expect(consumer.commit({tp => 10})).to be == {tp => 10}
         coordinator.fail(8, COORDINATOR_LOAD_IN_PROGRESS, times: 1, only: ->(r) {commit_offset(r) == 15})
-        older = consumer.commit({tp => 15}, sync: false)
+        older = consumer.commit_async({tp => 15})
         expect(ct_until {coordinator.request_count(8) >= 2}).to be == true # 15 failed and is in its backoff
         consumer.commit({tp => 20})
         consumer.commit({tp => 10}) # the cache holds 10 again, as when the older commit was issued
@@ -483,7 +553,7 @@ describe "Async::Kafka::Consumer groups: offsets" do
         begin
           consumer.assign([TP["t", 0]])
           coordinator.fail(8, 15, times: 10_000) # COORDINATOR_NOT_AVAILABLE: retried with backoff
-          handle = consumer.commit({TP["t", 0] => 1}, sync: false)
+          handle = consumer.commit_async({TP["t", 0] => 1})
           expect(ct_until {coordinator.request_count(8) >= 1}).to be == true
           consumer.close
           expect(handle.done?).to be == true
@@ -502,7 +572,7 @@ describe "Async::Kafka::Consumer groups: offsets" do
         begin
           consumer.assign([TP["t", 0]])
           coordinator.fail(8, 15, times: 10_000)
-          consumer.commit({TP["t", 0] => 1}, sync: false)
+          consumer.commit_async({TP["t", 0] => 1})
           expect(ct_until {coordinator.request_count(8) >= 1}).to be == true
           consumer.close
           coordinator.clear_faults

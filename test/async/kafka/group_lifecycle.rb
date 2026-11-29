@@ -730,11 +730,11 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
           coordinator.delay(11, 1.5, only: ->(request) {request.message.group_id == "ga"})
           joiner.subscribe(["t"])
           expect(ct_until {joiner.group_state == :joining && broker.requests_for(11).size >= 1}).to be == true
-          handle = other.commit({TP["t", 0] => 1}, sync: false)
+          handle = other.commit_async({TP["t", 0] => 1})
           # The commit is answered on a connection of its own: it reaches the broker while the JoinGroup is pending.
           expect(ct_until(0.3) {broker.requests_for(8).size >= 1}).to be == true
           joiner.close
-          expect(handle.wait(5)).to be == {TP["t", 0] => 1}
+          expect(handle.wait(timeout: 5)).to be == {TP["t", 0] => 1}
           expect(broker.requests_for(8).size).to be == 1 # not failed by the other consumer's close, so not retried
         ensure
           other.close
@@ -996,7 +996,7 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
           gt_subscribe(consumer, "c1", events, on_revoked: ->(_parts) {sleep 30})
           expect(gt_stable(consumer, count: 1)).to be == true
           coordinator.fail(8, 15, times: 10_000) # COORDINATOR_NOT_AVAILABLE: the async commit keeps retrying
-          consumer.commit({TP["t", 0] => 1}, sync: false)
+          consumer.commit_async({TP["t", 0] => 1})
           expect(ct_until {coordinator.request_count(8) >= 1}).to be == true
           started = now
           consumer.close
@@ -1031,7 +1031,7 @@ describe "Async::Kafka::Consumer groups: cancelled close" do
         gt_subscribe(consumer, "c1", events)
         expect(gt_stable(consumer)).to be == true
         coordinator.delay(8, 5.0, times: 1) # the async commit stays parked, so close waits for it
-        consumer.commit({TP["t", 0] => 1}, sync: false)
+        consumer.commit_async({TP["t", 0] => 1})
         expect(ct_until {coordinator.request_count(8) >= 1}).to be == true
         closer = task.async {consumer.close}
         sleep 0.1

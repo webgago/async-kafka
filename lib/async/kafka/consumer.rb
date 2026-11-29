@@ -202,7 +202,7 @@ module Async
         @cluster = cluster || Cluster.new(bootstrap_servers: bootstrap_servers, client_id: client_id, **cluster_options)
         @closed = false
         @closing = false # close is running its revoke callback and final commit: only `commit` still works
-        @async_commits = {} # running task => CommitHandle of the commits made with sync: false
+        @async_commits = {} # running task => CommitHandle of the commits made with commit_async
         @parent = Async::Task.current
         @mode = nil
         @group = group
@@ -287,18 +287,32 @@ module Async
         self
       end
 
-      # Stores offsets for the group: {TopicPartition => next offset to read} (keys may also be ["topic", 0] pairs). Without `offsets` it stores the
-      # positions the application has been handed (what auto-commit stores). Offsets equal to what this consumer
-      # already committed are skipped. With `sync: true` (default) it waits for the broker and returns the stored
-      # offsets; retriable coordinator errors are retried for up to api_timeout seconds; CommitFailedError says the
-      # member is no longer in the generation (or not in the group right now). With `sync: false` it returns a
-      # CommitHandle at once and never raises; use `handle.wait`. Works with `subscribe` and with `assign` (then
-      # without a membership, like Java).
-      def commit(offsets = nil, sync: true)
+      # Stores offsets for the group and waits for the broker; returns the stored offsets ({TopicPartition => next
+      # offset to read}). `what` is
+      #
+      # * a ConsumerRecord, or an Array of them: stores `record.offset + 1` for each record's partition (the highest
+      #   offset wins when several records share a partition), so the caller never computes the off-by-one;
+      # * a Hash {TopicPartition => next offset to read} (keys may also be ["topic", 0] pairs);
+      # * nil (default): the positions the application has been handed (what auto-commit stores).
+      #
+      # Offsets equal to what this consumer already committed are skipped. Retriable coordinator errors are retried
+      # for up to api_timeout seconds; CommitFailedError says the member is no longer in the generation (or not in
+      # the group right now). Works with `subscribe` and with `assign` (then without a membership, like Java). For a
+      # commit that does not block the caller see `commit_async`.
+      def commit(what = nil)
         check_open!(closing_ok: true)
         require_group!("commit")
-        offsets = offsets.nil? ? @fetcher.committable_positions : normalize_offsets(offsets)
-        return @committer.commit(offsets) if sync
+        @committer.commit(commit_offsets_for(what))
+      end
+
+      # Like `commit`, but returns a CommitHandle at once; the commit runs in a fiber of its own and never raises
+      # into the caller: `handle.wait(timeout: nil)` returns the stored offsets or raises the commit's error.
+      # Invalid arguments still raise here, before anything is started. `close` waits up to close_timeout for
+      # commits that are still running.
+      def commit_async(what = nil)
+        check_open!(closing_ok: true)
+        require_group!("commit_async")
+        offsets = commit_offsets_for(what)
         handle = Group::CommitHandle.new
         task = @parent.async(transient: true, annotation: "kafka async commit") do
           handle.finish(offsets: @committer.commit(offsets))
@@ -432,9 +446,11 @@ module Async
         self
       end
 
-      def each_record(**options)
-        return enum_for(:each_record, **options) unless block_given?
-        each_batch(**options) do |records|
+      # Yields each record of each non-empty poll result until the consumer is closed; `timeout:` and `max_records:`
+      # are those of `poll`. Without a block returns an Enumerator.
+      def each_record(timeout: 1.0, max_records: 500)
+        return enum_for(:each_record, timeout: timeout, max_records: max_records) unless block_given?
+        each_batch(timeout: timeout, max_records: max_records) do |records|
           records.each do |record|
             break if closed?
             yield record
@@ -521,7 +537,7 @@ module Async
             left = deadline - MONOTONIC_CLOCK.call
             break if left <= 0
             begin
-              handle.wait(left)
+              handle.wait(timeout: left)
             rescue StandardError
               nil # the failure is in the handle for whoever holds it
             end
@@ -542,6 +558,32 @@ module Async
       def group_member
         @member ||= Group::Member.new(fetcher: @fetcher, cluster: @cluster, coordinator: @coordinator,
           committer: @committer, settings: @settings, group: @group, parent: @parent, on_abandon: method(:abandon))
+      end
+
+      # The Hash {TopicPartition => next offset} a `commit` argument stands for.
+      def commit_offsets_for(what)
+        case what
+        when nil then @fetcher.committable_positions
+        when ConsumerRecord then record_offsets([what])
+        when Array
+          unless what.all?(ConsumerRecord)
+            raise ArgumentError, "commit takes a ConsumerRecord, an Array of ConsumerRecords, a Hash of " \
+              "TopicPartition => offset, or nil (got an Array with #{what.reject {|e| e.is_a?(ConsumerRecord)}.first.inspect})"
+          end
+          record_offsets(what)
+        when Hash then normalize_offsets(what)
+        else
+          raise ArgumentError, "commit takes a ConsumerRecord, an Array of ConsumerRecords, a Hash of " \
+            "TopicPartition => offset, or nil (got #{what.class})"
+        end
+      end
+
+      def record_offsets(records)
+        records.each_with_object({}) do |record, offsets|
+          tp = record.topic_partition
+          next_offset = record.offset + 1
+          offsets[tp] = next_offset if !offsets.key?(tp) || offsets[tp] < next_offset
+        end
       end
 
       def normalize_offsets(offsets)

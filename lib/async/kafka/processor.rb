@@ -680,7 +680,7 @@ module Async
           # assigned again (on_assigned cleared @committed), and must not repopulate it for the new assignment
           issued = @partitions.slice(*offsets.keys)
           begin
-            stored = @consumer.commit(offsets, sync: true)
+            stored = @consumer.commit(offsets)
             stored.each do |tp, offset|
               part = issued[tp]
               @committed[tp] = offset if part && !part.lost && @partitions[tp].equal?(part)

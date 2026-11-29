@@ -147,7 +147,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
         expect(consumers.map {|c| c.assignment.size}).to be == [2, 2, 2]
         expect(consumers.count(&:group_leader?)).to be == 1
         expect(seen.values.uniq).to be == [1]
-        consumers.each {|c| c.commit(sync: true)}
+        consumers.each {|c| c.commit}
         # the group tool agrees on who owns what
         members = ig_members(group)
         expect(members.size).to be == 3

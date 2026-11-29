@@ -423,7 +423,7 @@ describe "Async::Kafka::Processor: commits" do
         expect(gt_stable(other)).to be == true
         tp = other.assignment.first
         expect(tp).not.to be_nil
-        other.commit({tp => 2}, sync: true) # lowers what the group has for a partition p1 gave up
+        other.commit({tp => 2}) # lowers what the group has for a partition p1 gave up
         expect(pt_offsets(coordinator)[tp.to_ary]).to be == 2
         processed.clear
         other.close(commit: false)
