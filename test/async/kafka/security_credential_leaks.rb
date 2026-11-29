@@ -323,4 +323,52 @@ describe "Async::Kafka credential diagnostics with a sentinel secret" do
       end
     end
   end
+
+  describe "configuration objects" do
+    def sentinel_security
+      AKS::Security.new(protocol: :sasl_ssl,
+        ssl: TestPki.client_options.merge(cert_file: TestPki.pem(:client),
+          key_file: TestPki.encrypted_key_pem(:client, SENTINEL), key_password: SENTINEL),
+        sasl: {mechanism: :plain, username: "alice", password: SENTINEL, authzid: "alice"})
+    end
+
+    def sentinel_objects
+      oauth = AKS::Security.new(protocol: :sasl_plaintext, sasl: {mechanism: :oauthbearer, token: SENTINEL})
+      objects = {security: sentinel_security, tls: sentinel_security.tls, sasl: sentinel_security.sasl, oauth: oauth.sasl,
+        secret: AKS::Security::Secret.new(SENTINEL), token: AKS::Security::Sasl::Token.new(value: SENTINEL)}
+      objects[:connection] = AKS::Connection.new("127.0.0.1", 1, security: oauth)
+      Sync do
+        {cluster: AKS::Cluster, producer: AKS::Producer, consumer: AKS::Consumer}.each do |name, klass|
+          extra = name == :consumer ? {group_id: "g"} : {}
+          objects[name] = klass.new(bootstrap_servers: "127.0.0.1:1", security_protocol: :sasl_plaintext,
+            sasl: {mechanism: :plain, username: "alice", password: SENTINEL}, **extra)
+        end
+      end
+      objects
+    end
+
+    it "inspect, to_s, pp, YAML and JSON of every configuration and client object hide the secrets" do
+      leaks = sentinel_objects.flat_map do |name, object|
+        views = %i[inspect to_s pp yaml json]
+        representations(object).each_with_index.select {|text, _| text.include?(SENTINEL)}.map {|_, index| [name, views[index]]}
+      end
+      expect(leaks).to be == []
+    end
+
+    it "Marshal refuses to serialise a secret, a token or a SASL config" do
+      objects = sentinel_objects.values_at(:secret, :token, :sasl, :oauth)
+      objects.each do |object|
+        dumped = begin
+          Marshal.dump(object)
+        rescue TypeError
+          nil
+        end
+        expect(dumped.to_s.include?(SENTINEL)).to be == false
+      end
+    end
+
+    it "as_json (ActiveSupport walks instance variables) of a secret is the mask" do
+      expect(AKS::Security::Secret.new(SENTINEL).as_json).to be == AKS::Security::Secret::MASK
+    end
+  end
 end
