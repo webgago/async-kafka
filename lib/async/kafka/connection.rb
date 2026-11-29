@@ -354,12 +354,14 @@ module Async
           header = Protocol::RequestHeader.new(api_key: pending.api_key, api_version: pending.version,
             correlation_id: id, client_id: @client_id)
           header_version = Protocol::RequestHeader.version_for(pending.api_key, pending.version)
-          frame = Protocol::Framing.frame(header.encode(header_version) + body)
+          head = header.encode(header_version)
+          prefix = Protocol::Framing.prefix(head.bytesize + body.bytesize)
           @in_flight[id] = pending if track
           begin
             pending.write_started = true
             pending.on_write&.call
-            @io.write(frame)
+            # Three buffers in one call: no concatenated copy of the (possibly megabytes) request body.
+            @io.write(prefix, head, body)
           rescue IOError, SystemCallError, OpenSSL::SSL::SSLError => e
             # An SSLError on an established TLS connection (a record-layer failure, a fatal alert) is a transport
             # failure like a reset: it fails the connection, not the caller's request for good.

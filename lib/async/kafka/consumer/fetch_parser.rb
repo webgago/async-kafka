@@ -40,6 +40,11 @@ module Async
           queue = read_committed && aborted ? aborted.sort_by(&:first_offset) : []
           queue_index = 0
           active = {}
+          # The batch decoder builds the ConsumerRecords itself (no intermediate Record per message).
+          factory = lambda do |offset, timestamp, key, value, headers, leader_epoch, timestamp_type|
+            ConsumerRecord.new(topic: topic, partition: partition, offset: offset, timestamp: timestamp,
+              timestamp_type: timestamp_type, key: key, value: value, headers: headers, leader_epoch: leader_epoch)
+          end
           pos = 0
           size = data.bytesize
           while pos < size
@@ -60,7 +65,7 @@ module Async
               break
             end
             begin
-              batch = RecordBatch.decode(data.byteslice(pos, total), registry: registry)
+              batch = RecordBatch.decode(data.byteslice(pos, total), registry: registry, record_factory: factory)
               markers = read_committed && batch.control? && batch.producer_id >= 0 ? batch.control_records : nil
             rescue StandardError => e
               parsed.error = decode_error(topic, partition, parsed.next_offset, "#{e.class}: #{e.message}", e)
@@ -80,20 +85,16 @@ module Async
                 skip = true
               end
             end
-            collect(parsed, topic, partition, batch, fetch_offset) unless skip || batch.control?
+            collect(parsed, batch, fetch_offset) unless skip || batch.control?
             parsed.next_offset = batch.next_offset if batch.next_offset > parsed.next_offset
           end
           parsed
         end
 
-        def collect(parsed, topic, partition, batch, fetch_offset)
-          epoch = batch.partition_leader_epoch
-          type = batch.timestamp_type
+        def collect(parsed, batch, fetch_offset)
           batch.records.each do |r|
             next if r.offset < fetch_offset
-            parsed.records << ConsumerRecord.new(topic: topic, partition: partition, offset: r.offset,
-              timestamp: r.timestamp, timestamp_type: type, key: r.key, value: r.value, headers: r.headers,
-              leader_epoch: epoch)
+            parsed.records << r
             parsed.bytes += RECORD_OVERHEAD + (r.key&.bytesize || 0) + (r.value&.bytesize || 0) +
               r.headers.sum {|k, v| k.bytesize + (v&.bytesize || 0)}
           end

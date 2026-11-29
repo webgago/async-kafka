@@ -59,11 +59,12 @@ describe "Async::Kafka::CRC32C" do
   end
 
   it "delegates to an installed implementation" do
+    previous = CRC.implementation
     CRC.implementation = ->(string, crc) {[string, crc]}
     begin
       expect(CRC.checksum("abc", 7)).to be == ["abc", 7]
     ensure
-      CRC.implementation = nil
+      CRC.implementation = previous
     end
     expect(CRC.checksum("123456789")).to be == 0xE3069283
   end
