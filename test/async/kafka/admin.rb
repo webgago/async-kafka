@@ -192,4 +192,320 @@ describe "Async::Kafka::Admin" do
       end
     end
   end
+
+  # ---- consumer groups ----
+
+  def ad_member(id, partitions: [], **fields)
+    assignment = Async::Kafka::Protocol::ConsumerProtocol.encode_assignment(partitions)
+    FakeBroker::FakeMember.new(member_id: id, client_id: "client-#{id}", client_host: "/10.0.0.1", assignment: assignment, **fields)
+  end
+
+  # Two brokers on one directory; node 2 coordinates the groups that name it.
+  def ad_two_brokers
+    Sync do |task|
+      directory = FakeBroker::Directory.new({"orders" => 1})
+      one = FakeBroker.new(node_id: 1, directory: directory).start(task)
+      two = FakeBroker.new(node_id: 2, directory: directory).start(task)
+      begin
+        PK::Admin.open(bootstrap_servers: one.address, **ad_options) {|admin| yield admin, directory, one, two}
+      ensure
+        two.stop
+        one.stop
+      end
+    end
+  end
+
+  describe "#describe_group" do
+    it "describes a consumer group with its members and their assignments" do
+      directory = FakeBroker::Directory.new({"orders" => 2})
+      directory.add_group("billing", members: [
+        ad_member("m1", partitions: [["orders", 0]], group_instance_id: "static-1"),
+        ad_member("m2", partitions: [["orders", 1]])
+      ])
+      FakeBroker.run(directory: directory) do |broker|
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+          group = admin.describe_group("billing")
+          expect(group).to be_a(PK::Admin::GroupDescription)
+          expect(group.group_id).to be == "billing"
+          expect(group.state).to be == "Stable"
+          expect(group.protocol_type).to be == "consumer"
+          expect(group.protocol).to be == "range"
+          expect(group.members.map(&:member_id)).to be == %w[m1 m2]
+          expect(group.members.first).to be_a(PK::Admin::GroupMember)
+          expect(group.members.first.group_instance_id).to be == "static-1"
+          expect(group.members.first.client_id).to be == "client-m1"
+          expect(group.members.first.client_host).to be == "/10.0.0.1"
+          expect(group.members.map(&:assignment)).to be == [
+            [PK::TopicPartition.new(topic: "orders", partition: 0)], [PK::TopicPartition.new(topic: "orders", partition: 1)]
+          ]
+          expect(broker.requests_for(15).last.message.groups).to be == ["billing"]
+        end
+      end
+    end
+
+    it "reports an empty assignment and a nil one for another protocol type" do
+      directory = FakeBroker::Directory.new({})
+      directory.add_group("c", state: "Empty", members: [ad_member("m")])
+      directory.add_group("connect", protocol_type: "connect", members: [FakeBroker::FakeMember.new(member_id: "w", client_id: "w", client_host: "h")])
+      FakeBroker.run(directory: directory) do |broker|
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+          expect(admin.describe_group("c").members.first.assignment).to be == []
+          expect(admin.describe_group("connect").members.first.assignment).to be == nil
+        end
+      end
+    end
+
+    it "raises GroupIdNotFound for a group that does not exist (the broker calls it Dead)" do
+      ad_run(topics: {}) do |admin|
+        error = pt_outcome {admin.describe_group("ghost")}
+        expect(error).to be_a(PK::Errors::GroupIdNotFound)
+        expect(error.message).to be(:include?, "ghost")
+      end
+    end
+
+    it "maps the broker's group errors to Errors classes" do
+      ad_run(topics: {}) do |admin, broker|
+        broker.on(15) do |request|
+          PK::Protocol::Messages::DescribeGroupsResponse.new(groups: [
+            PK::Protocol::Messages::DescribeGroupsResponse::DescribedGroup.new(error_code: 30, group_id: request.message.groups.first)
+          ])
+        end
+        expect(pt_outcome {admin.describe_group("g")}).to be_a(PK::Errors::GroupAuthorizationFailed)
+      end
+    end
+
+    it "asks the coordinator the FindCoordinator lookup names, not the bootstrap broker" do
+      ad_two_brokers do |admin, directory, one, two|
+        directory.add_group("g", coordinator: 2)
+        expect(admin.describe_group("g").group_id).to be == "g"
+        expect(one.requests_for(15)).to be(:empty?)
+        expect(two.requests_for(15).size).to be == 1
+        expect(one.requests_for(10).size).to be == 1
+      end
+    end
+
+    it "looks the coordinator up again and retries after NOT_COORDINATOR" do
+      ad_two_brokers do |admin, directory, one, two|
+        directory.add_group("g", coordinator: 1)
+        lookups = 0
+        # The first lookup names node 2, which does not coordinate the group (NOT_COORDINATOR), the next names node 1.
+        one.on(10) do |request|
+          lookups += 1
+          one.send(:find_coordinator, request, naming: lookups == 1 ? 2 : 1)
+        end
+        expect(admin.describe_group("g").group_id).to be == "g"
+        expect(lookups).to be == 2
+        expect(two.requests_for(15).size).to be == 1
+        expect(one.requests_for(15).size).to be == 1
+      end
+    end
+
+    it "gives up after a few NOT_COORDINATOR answers" do
+      ad_two_brokers do |admin, directory, one, two|
+        directory.add_group("g", coordinator: 1)
+        one.on(10) {|request| one.send(:find_coordinator, request, naming: 2)} # always names node 2, which is not the coordinator
+        expect(pt_outcome {admin.describe_group("g")}).to be_a(PK::Errors::NotCoordinator)
+        expect(two.requests_for(15).size).to be == PK::Admin::GROUP_ATTEMPTS
+      end
+    end
+
+    it "validates the group id before sending anything" do
+      ad_run(topics: {}) do |admin, broker|
+        [nil, "", :sym, 3].each {|id| expect {admin.describe_group(id)}.to raise_exception(PK::ConfigError)}
+        expect(broker.requests_for(10)).to be(:empty?)
+      end
+    end
+
+    it "speaks the version the broker negotiates, down to non-flexible v0" do
+      ranges = PK::Protocol::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+      ranges[15] = (0..0)
+      directory = FakeBroker::Directory.new({})
+      directory.add_group("g", members: [ad_member("m")])
+      FakeBroker.run(directory: directory, ranges: ranges) do |broker|
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+          expect(admin.describe_group("g").members.map(&:member_id)).to be == ["m"]
+          expect(broker.requests_for(15).map(&:version)).to be == [0]
+        end
+      end
+    end
+  end
+
+  describe "#delete_group" do
+    it "deletes an empty group" do
+      directory = FakeBroker::Directory.new({})
+      directory.add_group("old", state: "Empty")
+      directory.add_group("keep", state: "Empty")
+      FakeBroker.run(directory: directory) do |broker|
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+          expect(admin.delete_group("old")).to be == nil
+          expect(directory.groups.keys).to be == ["keep"]
+          expect(broker.requests_for(42).last.message.groups_names).to be == ["old"]
+        end
+      end
+    end
+
+    it "raises NonEmptyGroup for a group that still has members" do
+      directory = FakeBroker::Directory.new({})
+      directory.add_group("busy", members: [ad_member("m")])
+      FakeBroker.run(directory: directory) do |broker|
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+          error = pt_outcome {admin.delete_group("busy")}
+          expect(error).to be_a(PK::Errors::NonEmptyGroup)
+          expect(error.message).to be(:include?, "busy")
+          expect(directory.groups.key?("busy")).to be == true
+        end
+      end
+    end
+
+    it "raises GroupIdNotFound for a group that does not exist" do
+      ad_run(topics: {}) do |admin|
+        expect(pt_outcome {admin.delete_group("ghost")}).to be_a(PK::Errors::GroupIdNotFound)
+      end
+    end
+
+    it "sends the request to the group's coordinator" do
+      ad_two_brokers do |admin, directory, one, two|
+        directory.add_group("g", coordinator: 2, state: "Empty")
+        admin.delete_group("g")
+        expect(one.requests_for(42)).to be(:empty?)
+        expect(two.requests_for(42).size).to be == 1
+        expect(directory.groups).to be(:empty?)
+      end
+    end
+
+    it "validates the group id" do
+      ad_run(topics: {}) do |admin|
+        expect {admin.delete_group("")}.to raise_exception(PK::ConfigError)
+      end
+    end
+  end
+
+  describe "#list_groups" do
+    it "asks every broker and merges the groups, sorted by id" do
+      ad_two_brokers do |admin, directory, one, two|
+        directory.add_group("b", coordinator: 2, state: "Empty")
+        directory.add_group("a", coordinator: 1)
+        directory.add_group("c", coordinator: 1, protocol_type: "connect")
+        groups = admin.list_groups
+        expect(groups).to be == [
+          PK::Admin::GroupInfo.new(group_id: "a", protocol_type: "consumer", state: "Stable"),
+          PK::Admin::GroupInfo.new(group_id: "b", protocol_type: "consumer", state: "Empty"),
+          PK::Admin::GroupInfo.new(group_id: "c", protocol_type: "connect", state: "Stable")
+        ]
+        expect(one.requests_for(16).size).to be == 1
+        expect(two.requests_for(16).size).to be == 1
+      end
+    end
+
+    it "filters by state" do
+      ad_two_brokers do |admin, directory, one, two|
+        directory.add_group("a", coordinator: 1)
+        directory.add_group("b", coordinator: 2, state: "Empty")
+        expect(admin.list_groups(states: ["Empty"]).map(&:group_id)).to be == ["b"]
+        expect(admin.list_groups(states: "Stable").map(&:group_id)).to be == ["a"]
+        expect(one.requests_for(16).last.message.states_filter).to be == ["Stable"]
+      end
+    end
+
+    it "returns an empty list when there are no groups" do
+      ad_run(topics: {}) {|admin| expect(admin.list_groups).to be == []}
+    end
+
+    it "raises the broker's error instead of returning a partial list" do
+      ad_two_brokers do |admin, directory, one, two|
+        directory.add_group("a", coordinator: 1)
+        two.on(16) {PK::Protocol::Messages::ListGroupsResponse.new(error_code: 14)}
+        expect(pt_outcome {admin.list_groups}).to be_a(PK::Errors::CoordinatorLoadInProgress)
+      end
+    end
+
+    [3, 1].each do |max|
+      it "works on a broker that speaks ListGroups only up to v#{max}, but cannot filter there" do
+        ranges = PK::Protocol::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+        ranges[16] = (0..max)
+        directory = FakeBroker::Directory.new({})
+        directory.add_group("a")
+        FakeBroker.run(directory: directory, ranges: ranges) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            expect(admin.list_groups.map(&:group_id)).to be == ["a"]
+            expect(admin.list_groups.first.state).to be == ""
+            expect(broker.requests_for(16).map(&:version)).to be == [max, max]
+            expect(pt_outcome {admin.list_groups(states: ["Stable"])}).to be_a(PK::UnsupportedVersionError)
+          end
+        end
+      end
+    end
+  end
+
+  describe "#describe_configs" do
+    it "reads a topic's configs, with their source, sorted by name" do
+      FakeBroker.run(topics: {"orders" => 1}) do |broker|
+        broker.directory.topic_configs["orders"] = {"retention.ms" => "86400000"}
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+          configs = admin.describe_configs(:topic, "orders")
+          expect(configs.map(&:name)).to be == %w[cleanup.policy retention.ms]
+          expect(configs.first).to be_a(PK::Admin::ConfigEntry)
+          expect(configs.last.value).to be == "86400000"
+          expect(configs.last.source).to be == :dynamic_topic
+          expect(configs.last.default?).to be == false
+          expect(configs.first.source).to be == :default
+          expect(configs.first.default?).to be == true
+          request = broker.requests_for(32).last.message.resources.first
+          expect([request.resource_type, request.resource_name, request.configuration_keys]).to be == [2, "orders", nil]
+        end
+      end
+    end
+
+    it "limits the answer to the given keys" do
+      FakeBroker.run(topics: {"orders" => 1}) do |broker|
+        broker.directory.topic_configs["orders"] = {"retention.ms" => "1", "segment.ms" => "2"}
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+          expect(admin.describe_configs(:topic, "orders", keys: ["segment.ms"]).map(&:name)).to be == ["segment.ms"]
+          expect(broker.requests_for(32).last.message.resources.first.configuration_keys).to be == ["segment.ms"]
+        end
+      end
+    end
+
+    it "reads a broker's configs from that broker, hiding sensitive values" do
+      ad_two_brokers do |admin, directory, one, two|
+        directory.broker_configs[2] = {"log.dirs" => "/data", "ssl.keystore.password" => "secret"}
+        configs = admin.describe_configs(:broker, 2)
+        expect(configs.map(&:name)).to be == %w[log.dirs ssl.keystore.password]
+        expect(configs.map(&:value)).to be == ["/data", nil]
+        expect(configs.map(&:sensitive)).to be == [false, true]
+        expect(configs.first.source).to be == :static_broker
+        expect(one.requests_for(32)).to be(:empty?)
+        expect(two.requests_for(32).last.message.resources.first.resource_name).to be == "2"
+        expect(admin.describe_configs(:broker, "2").size).to be == 2
+      end
+    end
+
+    it "raises the broker's error for a topic that does not exist" do
+      ad_run(topics: {}) do |admin|
+        error = pt_outcome {admin.describe_configs(:topic, "ghost")}
+        expect(error).to be_a(PK::Errors::UnknownTopicOrPartition)
+        expect(error.message).to be(:include?, "ghost")
+      end
+    end
+
+    it "validates its arguments before sending anything" do
+      ad_run(topics: {"t" => 1}) do |admin, broker|
+        expect {admin.describe_configs(:group, "g")}.to raise_exception(PK::ConfigError)
+        expect {admin.describe_configs(:topic, "a b")}.to raise_exception(PK::ConfigError)
+        expect {admin.describe_configs(:broker, "one")}.to raise_exception(PK::ConfigError)
+        expect {admin.describe_configs(:topic, "t", keys: "x")}.to raise_exception(PK::ConfigError)
+        expect(broker.requests_for(32)).to be(:empty?)
+      end
+    end
+  end
+
+  it "refuses the group and config calls once closed" do
+    ad_run(topics: {"t" => 1}) do |admin|
+      admin.close
+      expect {admin.describe_group("g")}.to raise_exception(PK::StateError)
+      expect {admin.delete_group("g")}.to raise_exception(PK::StateError)
+      expect {admin.list_groups}.to raise_exception(PK::StateError)
+      expect {admin.describe_configs(:topic, "t")}.to raise_exception(PK::StateError)
+    end
+  end
 end
