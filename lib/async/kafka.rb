@@ -17,6 +17,7 @@ require_relative "kafka/cluster"
 require_relative "kafka/producer"
 require_relative "kafka/consumer"
 require_relative "kafka/processor"
+require_relative "kafka/admin"
 
 module Async
   module Kafka

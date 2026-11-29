@@ -413,6 +413,8 @@ describe "Async::Kafka::Producer" do
         expect(error).to be_a(PK::Errors::UnknownTopicOrPartition)
         expect(error.message).to be(:include?, "\"ghost\"")
         expect(error.message).to be(:include?, "never auto-creates")
+        expect(error.message).to be(:include?, "create it first")
+        expect(error.message).to be(:include?, "Admin#create_topic")
         expect(producer.buffered_records).to be == 0
       end
     end

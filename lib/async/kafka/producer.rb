@@ -608,7 +608,8 @@ module Async
       def unavailable_error(topic, last_error)
         if last_error.is_a?(KafkaError)
           Errors.exception_for(last_error.code, "topic #{topic.inspect} did not become available within " \
-            "#{@metadata_wait}s (does it exist? the producer never auto-creates topics)")
+            "#{@metadata_wait}s (does it exist? the producer never auto-creates topics: create it first, " \
+            "e.g. with Async::Kafka::Admin#create_topic)")
         else
           last_error || RequestTimeoutError.new("the Metadata request for topic #{topic.inspect} was not answered " \
             "within metadata_wait (#{@metadata_wait}s)", request_sent: true)
