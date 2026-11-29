@@ -19,16 +19,16 @@ begin
       enable_auto_commit: false,    # we commit ourselves, after each record is handled
       session_timeout: 10) do |consumer|
       consumer.subscribe([Examples::ORDERS],
-        on_assigned: ->(partitions) {puts "assigned: #{partitions.inspect}"},
-        on_revoked: ->(partitions) {puts "revoked:  #{partitions.inspect}"},
-        on_lost: ->(partitions) {puts "lost:     #{partitions.inspect}"})
+        on_assigned: ->(partitions) {puts "assigned: #{partitions.map(&:to_s).join(", ")}"},
+        on_revoked: ->(partitions) {puts "revoked:  #{partitions.map(&:to_s).join(", ")}"},
+        on_lost: ->(partitions) {puts "lost:     #{partitions.map(&:to_s).join(", ")}"})
 
       puts "member of #{group}; waiting for records (Ctrl-C to leave the group)"
       consumer.each_record do |record|
         order = JSON.parse(record.value)
         puts "#{record.topic}-#{record.partition}@#{record.offset}: order #{order["id"]} for #{order["customer"]}"
         # The committed offset is the *next* one to read.
-        consumer.commit({[record.topic, record.partition] => record.offset + 1})
+        consumer.commit({Async::Kafka::TopicPartition[record.topic, record.partition] => record.offset + 1})
       end
     end
   end

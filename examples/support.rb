@@ -41,9 +41,9 @@ module Examples
     end
   end
 
-  # All [topic, partition] pairs of a topic, for manual assignment.
+  # All TopicPartitions of a topic, for manual assignment.
   def partitions_of(cluster, topic)
-    cluster.refresh_metadata!(topics: [topic], force: true).topics.fetch(topic).partitions.map {|p| [topic, p.partition]}
+    cluster.refresh_metadata!(topics: [topic], force: true).topics.fetch(topic).partitions.map {|p| Async::Kafka::TopicPartition[topic, p.partition]}
   end
 
   def describe(record)
