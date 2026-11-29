@@ -125,7 +125,7 @@ describe "Clients whose creating task is stopped without close" do
   it "starts no fibers when Producer.new fails because of an invalid owner_check_interval" do
     FakeBroker.run(topics: {"t" => 1}) do |broker, root|
       outcome = ct_outcome {CK::Producer.new(bootstrap_servers: broker.address, owner_check_interval: 0)}
-      expect(outcome).to be_a(ArgumentError)
+      expect(outcome).to be_a(Async::Kafka::ConfigError)
       expect(kafka_tasks(root).map(&:annotation)).to be == []
     end
   end
