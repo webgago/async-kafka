@@ -585,6 +585,82 @@ describe "Async::Kafka::Cluster" do
     end
   end
 
+  describe "a known node after metadata_max_age" do
+    it "connects from the cached broker list without a blocking full-cluster refresh" do
+      FakeBroker.run(topics: {"t" => 1}) do |broker|
+        clock = TestClock.new
+        cluster = cluster_for(broker, clock: clock, metadata_min_age: 5, metadata_max_age: 300)
+        cluster.refresh_metadata!(force: true)
+        clock.now += 301
+        expect(cluster.broker(1).node_id).to be == 1
+        expect(cluster.connection(1)).to be(:connected?)
+        expect(broker.requests_for(3).size).to be == 1 # no second Metadata request, in particular no all-topics one
+        cluster.close
+      end
+    end
+
+    it "serves the broker list from the cache as well" do
+      FakeBroker.run(topics: {"t" => 1}) do |broker|
+        clock = TestClock.new
+        cluster = cluster_for(broker, clock: clock, metadata_max_age: 300)
+        cluster.brokers
+        clock.now += 301
+        expect(cluster.brokers.map(&:node_id)).to be == [1]
+        expect(broker.requests_for(3).size).to be == 1
+        cluster.close
+      end
+    end
+
+    it "refreshes once, for the brokers only, when the node is missing, and then raises" do
+      FakeBroker.run(topics: {"t" => 1}) do |broker, task|
+        clock = TestClock.new
+        cluster = cluster_for(broker, clock: clock, metadata_min_age: 5)
+        cluster.refresh_metadata!(force: true)
+        clock.now += 10
+        errors = 5.times.map {task.async {outcome_of {cluster.broker(99)}}}.map(&:wait)
+        errors.each {|e| expect(e).to be_a(AKCL::Error)}
+        expect(errors.first.code).to be == AKCL::Errors::Code::BROKER_NOT_AVAILABLE
+        requests = broker.requests_for(3)
+        expect(requests.size).to be == 2
+        expect(requests.last.message.topics.map(&:name)).to be == []
+        cluster.close
+      end
+    end
+  end
+
+  describe "freshness of partial refreshes" do
+    it "keeps the age of the snapshot's other topics when one topic is refreshed" do
+      FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker|
+        clock = TestClock.new
+        cluster = cluster_for(broker, clock: clock, metadata_min_age: 5, metadata_max_age: 300)
+        cluster.refresh_metadata!(force: true)
+        full_at = cluster.cached_metadata.fetched_at
+        clock.now += 100
+        cluster.refresh_metadata!(topics: ["a"], force: true)
+        expect(cluster.cached_metadata.fetched_at).to be == full_at # the partial refresh is not a full one
+        expect(cluster.cached_metadata.topic_fetched_at).to be == {"a" => 200.0, "b" => 100.0}
+        expect(cluster.topic_age("b")).to be == 100
+        cluster.close
+      end
+    end
+
+    it "does not let a refresh of one topic satisfy the min-age floor of another" do
+      FakeBroker.run(topics: {"a" => 1, "b" => 1}) do |broker|
+        clock = TestClock.new
+        cluster = cluster_for(broker, clock: clock, metadata_min_age: 5, metadata_max_age: 300)
+        cluster.refresh_metadata!(force: true)
+        clock.now += 10
+        cluster.refresh_metadata!(topics: ["a"], force: true)
+        before = broker.requests_for(3).size
+        cluster.refresh_metadata!(topics: ["a"]) # a is 0 s old: served from the cache
+        expect(broker.requests_for(3).size).to be == before
+        cluster.refresh_metadata!(topics: ["b"]) # b is 10 s old, past the floor: fetched
+        expect(broker.requests_for(3).size).to be == before + 1
+        cluster.close
+      end
+    end
+  end
+
   it "leaves no open socket when the cluster is closed during a dial" do
     FakeBroker.run(topics: {"t" => 1}) do |broker, task|
       cluster = cluster_for(broker)
