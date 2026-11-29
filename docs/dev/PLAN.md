@@ -5,13 +5,23 @@ Nothing is taken from `ruby-kafka`. The design draws on research into franz-go (
 (JavaScript), and the official Kafka protocol definitions. Findings were gathered by reading public source and docs;
 see "Unverified" at the end.
 
+## Status as of 0.2.0
+
+Version 0.2.0 is prepared and not yet released (`CHANGELOG.md`). Milestones 1 to 8 are done; milestone 9 (KIP-848,
+cooperative-sticky) is not built; milestone 10 is split into 10a (producer transactions, not built) and 10b (Admin,
+partial: create, list and delete topic). The notes below were written while the milestones were built: where the code
+has moved on, a **Today** line says so. What is open is listed once, in [`BACKLOG.md`](BACKLOG.md), and the notes point
+to its ids instead of repeating it. How to run things and where they live: [`STATUS.md`](STATUS.md). The review that
+reshaped the code after 0.0.1 is [`RECOMMENDATIONS.md`](RECOMMENDATIONS.md).
+
 ## 1. Decisions
 
 - Pure Ruby (>= 3.3), `async` 2.x, no `librdkafka`.
 - The core depends only on `async`. The `async-runner` integration is an optional file.
 - Two commit modes, switched with one setting (`commit:`).
 - Per-partition ordering is the default (`ordering:`).
-- Target brokers: Kafka 3.x and 4.x (KRaft). Protocol versions are negotiated per broker.
+- Target brokers: Kafka 3.x and 4.x (KRaft). Protocol versions are negotiated per broker. **Today:** only 4.0.0 was ever
+  exercised (B-43).
 
 ## 2. What the research changes
 
@@ -20,7 +30,7 @@ see "Unverified" at the end.
 | Kafka ships machine-readable message definitions (`clients/src/main/resources/common/message/*.json`). franz-go generates codecs from a schema; kafkajs's hand-written per-version files are heavily copy-pasted. | Generate Ruby codecs from the official JSON: one class per message with `write`/`read` taking a version. A round-trip test checks them against the schema. |
 | Wire quirks: the client-id in the request header is never compact; the ApiVersions response header is always v0; flexible request headers add an empty tagged-field byte. | Handle these in the header code with golden-byte tests. |
 | franz-go and kafkajs pick the highest version both sides support; kafkajs ignores the broker's minimum. | `min(client max, broker max, user cap)`; raise a clear error if the result is below our minimum. |
-| franz-go splits connections by request class so long polls do not block other requests. | One writer fiber and one reader fiber per connection, responses matched by correlation ID. Separate connections for fetch, produce and group traffic. |
+| franz-go splits connections by request class so long polls do not block other requests. | One reader fiber per connection with writes serialised by a mutex (no writer fiber, see the milestone 4 notes), responses matched by correlation ID. Separate connections for fetch, produce and group traffic. |
 | Fetch and JoinGroup need a read timeout longer than their own wait time. | Every request gets a deadline equal to its timeout plus overhead; a timeout closes the connection and fails everything in flight on it. |
 | kafkajs only heartbeats as handlers make progress, so one slow handler triggers a group-wide rebalance. | A dedicated heartbeat fiber, independent of handlers. |
 | kafkajs restarts the whole fetch pipeline on one handler error. | Failure and recovery are scoped to one partition. |
@@ -30,20 +40,24 @@ see "Unverified" at the end.
 
 1. **Codec layer**: primitives and generated messages. RecordBatch v2 with CRC-32C. Gzip via `zlib`; snappy, lz4 and
    zstd are optional plug-ins registered by the user.
-2. **Connection**: reader and writer fibers, an in-flight map, a configurable limit on pipelined requests. TLS via
-   `OpenSSL::SSL`. SASL PLAIN and SCRAM with stdlib OpenSSL; OAUTHBEARER later. Re-authentication drains in-flight
-   requests and queues new ones in order.
-3. **Cluster**: a single metadata fiber with coalesced refresh requests and a minimum refresh interval. Error
-   classification with a retriable flag per error code. Leader-epoch tracking.
+2. **Connection**: one reader fiber (writes are serialised by a mutex), an in-flight map, a configurable limit on
+   pipelined requests. TLS via `OpenSSL::SSL`. SASL PLAIN, SCRAM and OAUTHBEARER with stdlib OpenSSL.
+   Re-authentication drains in-flight requests and queues new ones in order (`Connection::ReauthGate`).
+3. **Cluster**: a single metadata fiber with coalesced refresh requests and a minimum refresh interval (today
+   `Cluster::MetadataTracker`, with per-topic freshness). Error classification with a retriable flag per error code.
+   Leader-epoch tracking (today: the epoch is stored and sent as `current_leader_epoch`, and truncation detection is not
+   built, B-02).
 4. **Producer**: bounded buffer per partition with a linger time. Murmur2 partitioning compatible with the Java client.
    Idempotence by default: up to 5 in-flight batches per partition, sequences assigned at send time, retried batches
    stay at the head of the queue.
 5. **Consumer**: one fetch fiber per broker, at most one fetch outstanding, backpressure from handlers. Group
    coordination with the heartbeat in its own fiber. Pause and resume per partition.
-6. **Admin**: basic topic and group calls, later.
+6. **Admin**: basic topic and group calls. **Today:** `Admin` creates, lists and deletes topics; group calls and the rest
+   are not built (B-36, B-37).
 
-API versions to target (recommendations, to be confirmed against the JSON definitions): Metadata v12, Produce v9 to
-v11 (v13 needs Kafka 4.1+ brokers), Fetch v12, JoinGroup v7+, OffsetCommit v8, OffsetFetch v8, ApiVersions v3.
+API versions to target (confirmed against the JSON definitions and fixed in `ClientVersions::PREFERRED_MAX`,
+`lib/async/kafka/versions.rb`): Metadata v12, Produce up to v11 (v13 needs Kafka 4.1+ brokers), Fetch v12, JoinGroup v7,
+OffsetCommit v8, OffsetFetch v8, ApiVersions v3 (B-04).
 
 ## 4. Consumer semantics
 
@@ -51,9 +65,9 @@ v11 (v13 needs Kafka 4.1+ brokers), Fetch v12, JoinGroup v7+, OffsetCommit v8, O
 
 - `:partition` (default). One message at a time per partition, in order. Different partitions run concurrently,
   bounded by the concurrency limit.
-- `:key` (opt-in, later). Same key stays in order, different keys run concurrently. Offsets are committed up to the
+- `:key` (opt-in; implemented). Same key stays in order, different keys run concurrently. Offsets are committed up to the
   contiguous processed watermark.
-- `:none` (opt-in, later). Maximum throughput, same watermark commit. Documented as unsafe for order-sensitive work.
+- `:none` (opt-in; implemented). Maximum throughput, same watermark commit. Documented as unsafe for order-sensitive work.
 
 Running one partition's messages in parallel reorders processing and makes "commit the next offset" unsafe, which is why
 it is not the default.
@@ -81,20 +95,26 @@ LeaveGroup.
 
 ## 6. Milestones
 
-Each runs in its own worktree under `.worktrees/`. Nothing is pushed without approval.
+Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.md` section 6).
 
-1. Skeleton: gemspec, `sus`, Docker Compose KRaft broker, CI.
-2. Schema codegen and primitives, with golden-byte tests.
-3. RecordBatch v2 and CRC-32C, compared against `kafka-dump-log` output.
+1. Skeleton: gemspec, `sus`, Docker Compose KRaft broker, CI. **Done** (`config/sus.rb`, `docker-compose.yml`,
+   `.github/workflows/test.yaml`).
+2. Schema codegen and primitives, with golden-byte tests. **Done** (`protocol/codegen/`, `tasks/kafka_schemas.rake`,
+   `test/async/kafka/golden_encoding.rb`).
+3. RecordBatch v2 and CRC-32C, compared against `kafka-dump-log` output. **Done** (`record_batch.rb`,
+   `test/fixtures/kafka-4.0.0-*.log`, `test/async/kafka/broker_fixtures.rb`).
 4. Connection, ApiVersions and Metadata: first contact with a real broker. **Done** (see notes below).
 5. Producer MVP, then idempotence. **Done** (see notes below).
-6. Consumer MVP (manual assignment, **6a done**, see notes below), then groups (classic eager protocol, **6b done**, see notes below), then `commit:` and `ordering:` plus the runner integration (**6c done**, see notes below).
+6. Consumer MVP (manual assignment, **6a done**, see notes below), then groups (classic eager protocol, **6b done**, see
+   notes below), then `commit:` and `ordering:` plus the runner integration (**6c done**, see notes below).
 7. Runner integration and `examples/consume.rb`, tested with `--forked` and `--threaded`. **Done in 6c.**
-8. TLS and SASL (PLAIN, SCRAM, OAUTHBEARER, re-authentication). **Done** (see notes below). Compression codecs for snappy/lz4/zstd remain.
-9. KIP-848 (new group protocol), then cooperative-sticky rebalancing if needed.
-10. Transactions and admin.
-
-Milestones 2 and 3 are independent and can run in parallel.
+8. TLS and SASL (PLAIN, SCRAM, OAUTHBEARER, re-authentication). **Done** (see notes below). The compression codecs for
+   snappy, lz4 and zstd were not built (B-07).
+9. KIP-848 (new group protocol), then cooperative-sticky rebalancing if needed. **Not built** (B-18, B-19).
+10. Transactions and admin, now two items:
+    - 10a. Producer transactions. **Not built** (B-12).
+    - 10b. Admin. **Partial:** `Admin` creates, lists and deletes topics (`lib/async/kafka/admin.rb`); the rest is
+      B-36 to B-38.
 
 ### Milestone 4 notes
 
@@ -112,13 +132,20 @@ Milestones 2 and 3 are independent and can run in parallel.
 - `Retry.run(idempotent: true)` also retries errors that may have reached the broker (`maybe_delivered?`).
 - Error table generated from `Errors.java` 4.0.0; retriable = exception class descends from `RetriableException`.
 - Verified live against Kafka 4.0.0 (`rake test:integration`).
+- **Today:** a client's Produce, Fetch and group connections are keyed by `[node_id, purpose, owner]` (PR #13), so one
+  client's cancellations never fail another client's requests on a shared `Cluster` (`cluster.rb:117-122`).
 
 ### Milestone 5 notes
 
-- Producer layout: `Producer` (API, dispatcher fiber, InitProducerId) / `Accumulator` (per-partition queues, buffer
-  accounting, draining, expiry) / `Sender` (one fiber per leader broker; one child fiber per in-flight request) /
-  `Idempotence` / `Batch` / `DeliveryHandle`. Ready batches leave a partition's queue only from its head; a retried
+- Producer layout (as built for milestone 5; **today** see the next bullet): `Producer` (API, dispatcher fiber,
+  InitProducerId) / `Accumulator` (per-partition queues, buffer accounting, draining, expiry) / `Sender` (one fiber per
+  leader broker; one child fiber per in-flight request) / `Idempotence` / `Batch` / `DeliveryHandle`. Ready batches leave a partition's queue only from its head; a retried
   batch is reinserted by its `serial`, so it always precedes newer batches.
+- **Today** (after the producer split, RECOMMENDATIONS I-H4): `Producer` is the API; `Producer::Config` (validated
+  settings), `RecordInput`, `Lifecycle` (`:open`/`:closing`/`:closed`/`:failed`), `Dispatcher` (the scheduling fiber:
+  leaders, expiry, metadata, senders), `Sender` (with a narrow `Sender::Context`), `Idempotence` (the producer id
+  manager and its state machine), `Accumulator`, `Batch`, `TimerHeap` (deadlines) live in `producer/`;
+  `DeliveryHandle` is `Async::Kafka::DeliveryHandle` in `producer/delivery.rb`, not under `Producer::`.
 - Sequences are assigned (and the batch encoded) when a batch is first drained for sending and kept for every
   retry. They are only renumbered by a producer id reset (all in-flight requests finished, new id from
   InitProducerId, every partition restarts at 0). A batch the broker definitely rejected (non-retriable error)
@@ -134,9 +161,10 @@ Milestones 2 and 3 are independent and can run in parallel.
   our Murmur2; reports' offsets match console-consumer and `kafka-dump-log` output; idempotent batches carry a real
   producerId with contiguous baseSequence per partition; gzip batches are flagged; 20 fibers x 500 records keep
   order; a broker restart in the middle of a run loses and duplicates nothing (no producer id reset needed).
-- Not done: transactions, SASL/TLS, using `current_leader`/`node_endpoints` from Produce responses (v10+) to skip a
-  metadata round trip, batch splitting after a broker MESSAGE_TOO_LARGE (records fail instead), sticky partitioner
-  load statistics (Java's adaptive partitioning).
+- Not done at the time: transactions (B-12), using `current_leader`/`node_endpoints` from Produce responses (v10+) to
+  skip a metadata round trip and sticky partitioner load statistics (B-14), batch splitting after a broker
+  MESSAGE_TOO_LARGE (B-13; records fail instead). SASL/TLS was done in milestone 8. A client-side split of a batch whose
+  compressed encoding exceeds the limit exists (`producer/accumulator.rb`, `prepare` and `split`).
 
 ### Milestone 6a notes (consumer core)
 
@@ -156,11 +184,11 @@ Milestones 2 and 3 are independent and can run in parallel.
   bad one are still delivered and a too-small `max_partition_fetch_bytes` grows (doubling, then the batch's real size)
   up to `max(fetch_max_bytes, max_partition_fetch_bytes)`.
 - Fetch v12 only is exercised on the wire by the unit tests and Kafka 4.0.0; the code uses no field that is missing
-  from v4-v11. Not done (see 6b/6c and later): fetch sessions (`session_id` 0 always), `last_fetched_epoch` /
-  truncation detection (KIP-320, always -1), follower fetching (`rack_id`, `preferred_read_replica`), fetch v13+
-  (topic ids), interrupting a long poll when the assignment changes (a new partition on a broker waits for that
-  broker's current Fetch, at most `fetch_max_wait`), consumer-level compression registry (uses
-  `Compression.default`), lag metrics.
+  from v4-v11. Not done: fetch sessions (`session_id` 0 always, B-01), `last_fetched_epoch` / truncation detection
+  (KIP-320, always -1, B-02), follower fetching (`rack_id`, `preferred_read_replica`, B-03), fetch v13+ (topic ids,
+  B-04), interrupting a long poll when the assignment changes (a new partition on a broker waits for that broker's
+  current Fetch, at most `fetch_max_wait`, B-05), consumer-level compression registry (uses `Compression.default`,
+  B-08), lag metrics (B-06).
 - Hooks for 6b/6c: `Fetcher#assign(tps, offsets)`, `Fetcher#revoke(tps)` (drops buffers, stops fetching, late
   answers ignored), `Fetcher#snapshot` / `Consumer#positions` (`{tp => next offset}`, i.e. what a commit stores),
   `PartitionState#seek`. 6b still needs: FindCoordinator, JoinGroup/SyncGroup/Heartbeat (own fiber), OffsetCommit/
@@ -168,7 +196,7 @@ Milestones 2 and 3 are independent and can run in parallel.
   `Consumer#subscribe`. 6c still needs: `commit:` modes (offset watermark tracking on top of `snapshot`), the
   `ordering:` dispatch (per-partition workers fed from `Positions#take`-like per-partition access, which needs a
   per-partition `take`), and the async-runner integration.
-- Verified live against Kafka 4.0.0 (`test/integration/consumer.rb`): see the notes in the commit history/README; a real
+- Verified live against Kafka 4.0.0 (`test/integration/consumer.rb`; the details are in the commit history); a real
   aborted transaction was produced by killing `kafka-producer-perf-test.sh` mid-transaction with a 3 s transaction
   timeout so the coordinator wrote the ABORT marker.
 
@@ -197,8 +225,10 @@ Milestones 2 and 3 are independent and can run in parallel.
   connection's requests in order, so it would time out and close the connection). (4) A transient fiber outlives a
   stopped parent in async 2.x (children are re-parented), so `OwnerWatch` (one fiber per Consumer and per Producer,
   `owner_check_interval`, default 1 s) notices that the creating task is gone and shuts everything down (group member:
-  no LeaveGroup, the broker's session timeout evicts it; producer: `close(flush: false)`); the heartbeat and member
-  fibers also check, which is faster. Covered by `test/async/kafka/owner_gone.rb`. (5) `unsubscribe` was added
+  no LeaveGroup, the broker's session timeout evicts it; producer: `close(flush: false)`). **Today** `OwnerWatch` is a
+  module (`owner_watch.rb`) started through `ClientLifecycle#start_owner_watch`, and it is the only orphan detector
+  (the member and heartbeat checks of the first version were removed, RECOMMENDATIONS I-H3). Covered by
+  `test/async/kafka/owner_gone.rb`. (5) `unsubscribe` was added
   afterwards (same rules as `close`).
 - Positions: `Fetcher#assign(tps, offsets, hold: true)` adds partitions that are not fetched until `release` (the
   `on_assigned` callback runs in between and may seek); `hold` stops fetching and drops buffers but keeps positions
@@ -215,8 +245,10 @@ Milestones 2 and 3 are independent and can run in parallel.
   false)` if it committed itself); it must turn off `enable_auto_commit` for `commit: :batch`/`:message`. It needs a
   per-partition `take` from `Positions` and a hook to learn about assignment changes (`Fetcher#assignment_changed`
   already wakes polls; `on_assigned`/`on_revoked` are the natural places to start and stop per-partition workers).
-- Not done: cooperative/sticky assignors, rack-aware assignment, pattern subscriptions, KIP-848,
-  follower fetching, LeaveGroup reasons beyond a fixed text, a per-consumer compression registry.
+- Not done: cooperative/sticky assignors (B-19), rack-aware assignment (B-20), pattern subscriptions (B-21), KIP-848
+  (B-18), follower fetching (B-03), LeaveGroup reasons beyond a fixed text (B-29), a per-consumer compression registry
+  (B-08). **Today** the member's state is a transition table (`Member::TRANSITIONS`, `transition!`) and a `TopicWatch`
+  object notices partition-count changes (RECOMMENDATIONS I-H3, I-H1).
 
 ### Milestone 6c notes (processing layer, runner integration)
 
@@ -240,7 +272,7 @@ Milestones 2 and 3 are independent and can run in parallel.
   resumed partition waits for the broker's current Fetch: pausing unconditionally cost ~7x throughput in the live
   run). `max_outstanding_records` (default max(10_000, 2 x max_queued_records)) also pauses a partition whose
   tracker holds that many delivered offsets past a blocked watermark (`:key`/`:none`), resuming at half.
-  run). The consumer's fetch buffer bound is soft (one response per partition, up to `max_partition_fetch_bytes`).
+  The consumer's fetch buffer bound is soft (one response per partition, up to `max_partition_fetch_bytes`).
 - Decisions: null keys with `ordering: :key` are one serial lane per partition (same key in different partitions is
   not ordered); the error raised from `run` is the original exception object, extended with `MessageFailure`
   (`kafka_topic/partition/offset`); an error raised by `on_error` is logged and the original error is raised;
@@ -248,12 +280,14 @@ Milestones 2 and 3 are independent and can run in parallel.
 - Runner: signals reach the `run` block as `Async::Cancel` (the controller sends SIGINT to instances; forked, threaded
   and hybrid alike); `consume` drains/commits/leaves in its `ensure` before the job's `rescue_from Interrupt` runs.
   Handler errors go to `Job#handle_exception` through `on_error`, so a matching `rescue_from` means "handled".
-  async-runner 0.2.0 (`job_id`) is on GitHub, not on rubygems (0.1.2), hence the optional `:runner` group in `gems.rb`.
+  async-runner 0.2.0 (`job_id`) is on GitHub, not on rubygems (0.1.2), hence the optional `:runner` group in `gems.rb`
+  (B-41).
 - Needs from async-runner: nothing required. A `--commit` CLI flag (or a generic `-o key=value` passthrough to the
   script) would need a change there; the environment variable covers it meanwhile. Note `Job#async` makes the handler
   tasks children of the calling task (Barrier without a parent), which is why the scheduler outlives the handlers.
-- Not done (remaining milestones): KIP-848, cooperative-sticky rebalancing (revokes are eager), TLS/SASL, compression
-  gems (snappy/lz4/zstd), transactions and admin.
+- Not done at the time of 6c (since then TLS/SASL, milestone 8, and a topic `Admin` exist): KIP-848 (B-18),
+  cooperative-sticky rebalancing, revokes are eager (B-19), compression gems for snappy/lz4/zstd (B-07), transactions
+  (B-12) and the rest of admin (B-36, B-37).
 
 ### Milestone 8 notes (TLS, SASL, re-authentication)
 
@@ -272,12 +306,15 @@ Milestones 2 and 3 are independent and can run in parallel.
   authentication and nobody sees the connection before it is authenticated; a failed one closes it.
   SaslHandshake v1 (v0 refused), SaslAuthenticate v2 preferred.
 - Re-authentication: one timer fiber per authenticated connection (stopped by `terminate`); `@reauthenticating`
-  parks new requests (a `Ticket` with two queues each), the timer waits for `@admitted` to reach zero (drain), runs
+  parks new requests (**today** `Connection::ReauthGate`, `reauth_gate.rb`, with `ReauthGate::Ticket`, a struct of two
+  queues, per parked request), the timer waits for `@admitted` to reach zero (drain), runs
   the SASL exchange with `gated: false`, then replays the parked requests one at a time, each only after its frame
   is written, while later arrivals keep queuing behind them (strict arrival order, also for `max_in_flight`
   smaller than the backlog). Failure: `terminate(AuthenticationError)`; parked requests get a retriable
-  ConnectionClosedError.
-- Error design (deviation from "KafkaError family"): `AuthenticationError` and `TlsError` derive from `Error`, NOT
+  ConnectionClosedError. A request sent after the deadline but before the timer fiber ran closes the gate itself
+  (`Connection#begin_reauth_if_due`, PR #31; `INVESTIGATIONS.md` section 5).
+- Error design (deviation from "KafkaError family"; **today** the root is `Async::Kafka::Error`, `error.rb`, and
+  `KafkaError < Error` is the class of broker error codes): `AuthenticationError` and `TlsError` derive from `Error`, NOT
   from `ConnectionError`, because every retry loop in the producer/consumer/group code retries ConnectionErrors forever.
   `SecurityProtocolMismatchError` IS a ConnectionError (an EOF on the first read also happens when a broker restarts).
 - Bugs fixed on the way (separate commit): the producer sender retried any non-retriable `Error` raised while
@@ -287,12 +324,15 @@ Milestones 2 and 3 are independent and can run in parallel.
 - Verified live (apache/kafka 4.0.0, `test/integration/security/`): every protocol and mechanism including
   OAUTHBEARER with the broker's default unsecured JWT validator, mutual TLS, wrong CA, wrong host name, protocol
   mismatches, three or more re-authentications with a 5 s lifetime, ACL denial; see the milestone report for numbers.
-- Not done: GSSAPI, delegation tokens, SASLprep, TLS context reload, session resumption tuning, per-broker
-  overrides, OAUTHBEARER token acquisition (OIDC), `sasl_authzid` for OAUTHBEARER, compression gems, KIP-848.
+- Not done: GSSAPI (B-31), SASLprep (B-32), OAUTHBEARER token acquisition (OIDC) and `sasl_authzid` for OAUTHBEARER
+  (B-33), delegation tokens, TLS context reload, session resumption tuning and per-broker overrides (B-34), compression
+  gems (B-07), KIP-848 (B-18).
 
 ## 7. Unverified
 
-- Snappy's Xerial framing and which lz4 gem to use.
-- CRC-32C: resolved for now with a table-driven slice-by-8 in pure Ruby (`CRC32C.implementation=` can swap in a native one). Verified against real Kafka 4.0.0 segments (`test/async/kafka/broker_fixtures.rb`).
-- The default `group.version` for KIP-848 on 4.0 brokers.
-- The kafkajs consumer and the transaction code were not read in full.
+- Snappy's Xerial framing and which lz4 gem to use (B-44).
+- CRC-32C: resolved with a table-driven slice-by-8 in pure Ruby (`CRC32C.implementation=` can swap in a native one),
+  verified against real Kafka 4.0.0 segments (`test/async/kafka/broker_fixtures.rb`). **Today** an installed `digest-crc`
+  is picked up automatically and `ASYNC_KAFKA_PURE_CRC32C` keeps pure Ruby (`record_batch/crc32c.rb`).
+- The default `group.version` for KIP-848 on 4.0 brokers (B-45).
+- The kafkajs consumer and the transaction code were not read in full (B-46).

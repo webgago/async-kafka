@@ -1,6 +1,7 @@
 # Review recommendations
 
-A code review of async-kafka at `bd93529` (2026-11-28), version 0.0.1 (pre-1.0, unreleased). It covers the
+A code review of async-kafka at `bd93529` (2026-11-28), version 0.0.1 (pre-1.0, never published; 0.2.0 is the first
+release, see `CHANGELOG.md`). It covers the
 internal design of `lib/async/kafka/` (the generated codecs in `protocol/messages/` excluded) and the
 user-facing API. Paths are relative to `lib/async/kafka/` unless they start with another top-level folder. The
 line numbers belong to that commit. Claims marked **(verified)** were re-checked by hand against the code; the
@@ -9,8 +10,61 @@ others come from a careful read and are worth confirming before you act on them.
 Priorities: **High** pays off the most or blocks other work, **Medium** is worth doing before 1.0, **Low** is
 cleanup. "Breaking" marks public API changes; since the gem is unreleased, they are cheapest now.
 
+## Status at 0.2.0
+
+This file is a record of the review of `bd93529`. Every `file:line` in the original text of an item belongs to that
+commit and is historical: the code was restructured by the work these items asked for (pull requests #20 to #34), so
+the old lines do not match any more. The "Done" notes and the table below give the current places (checked against
+`07c3069`, version 0.2.0); the original review text of each item is kept unchanged beneath its note. Item ids are
+referenced from `docs/PERFORMANCE.md` and from tests, so they are never renumbered. What remains open is in
+[`BACKLOG.md`](BACKLOG.md) (ids `B-nn`); the current state is in [`STATUS.md`](STATUS.md).
+
+Status: DONE (implemented; a remainder, if any, is a backlog item), PARTIAL (part implemented), SUPERSEDED (replaced
+by a different design). Paths are under `lib/async/kafka/` unless they start with another top-level folder.
+
+| Id | Title | Status | Where it lives now | Backlog |
+|---|---|---|---|---|
+| I-H1 | One metadata refresh mechanism; the 300 s stall | DONE | `cluster/metadata_tracker.rb:38`, `single_flight.rb:15`, `cluster.rb:117-131` (`connection` reads the cache) | B-09 |
+| I-H2 | Error hierarchy | DONE | `error.rb:6-13` (`transient?`), `errors.rb:47`, `protocol/errors.rb:10`, `errors.rb:138,146` | B-25, B-27 |
+| I-H3 | `Group::Member` state flags and shutdown paths | DONE | `consumer/group/member.rb:56` (`TRANSITIONS`), `:410,422,618,644,658` | B-28 |
+| I-H4 | `Producer` god object | DONE | `producer/config.rb:83`, `producer/record_input.rb:17`, `producer/lifecycle.rb:18`, `producer/dispatcher.rb:17`, `producer/sender.rb:44` | |
+| I-M1 | Shared client set-up and close | DONE | `client_lifecycle.rb:18,42,79,110,129` | |
+| I-M2 | Option checking and defaults | DONE | `options.rb:20`, `validate.rb:11`, `docs/OPTIONS.md` (generated) | |
+| I-M3 | Retry and backoff copy-paste | DONE | `retry.rb:27,109,141` | B-26 |
+| I-M4 | Timed waits and single-flight | DONE | `waiting.rb:9`, `single_flight.rb:15` | B-28 |
+| I-M5 | Unbounded callback queue | DONE | `producer.rb:416-436`, `producer/accumulator.rb:122,361` | |
+| I-M6 | Hot-path rescans, tables that never shrink | DONE | `consumer/positions.rb:121,136`, `producer/timer_heap.rb:9`, `producer/accumulator.rb:69-72`, `docs/PERFORMANCE.md` | |
+| I-M7 | Each produced byte copied 5-6 times | DONE | `record_batch.rb:157,162`, `connection.rb:358`, `docs/PERFORMANCE.md` | |
+| I-M8 | Pure-Ruby CRC, two objects per record | DONE | `record_batch/crc32c.rb:41-70`, `record_batch.rb:168-172`, `docs/PERFORMANCE.md` | |
+| I-L1 | Half-removed `batch_sealed` hook | DONE | `partitioner.rb:15-68`, `producer/accumulator.rb:78-80,136` | B-16 |
+| I-L2 | Hard-coded error codes | DONE | `errors/codes.rb:150` (`Errors::Code`), used in `producer/sender.rb:18-30` | |
+| I-L3 | Injected logger and clock | DONE | `runtime.rb:19` | |
+| I-L4 | `ArgumentError` as control flow in the processor | DONE | `errors.rb:201` (`NotAssignedError`) | |
+| I-L5 | Re-authentication inside `Connection` | DONE | `connection/reauth_gate.rb:18`, `connection.rb:500-556` | |
+| A-H1 | README without a quick start | DONE | `README.md`, `docs/getting-started.md`, `docs/INTERNALS.md`, `docs/TESTING.md`, `docs/SECURITY.md` | |
+| A-H2 | No admin API | PARTIAL | `admin.rb:23,62,85,94` (create, list, delete topic) | B-36, B-37, B-38 |
+| A-H3 | `TopicPartition` | DONE | `topic_partition.rb:24`, `consumer.rb:315,328` | |
+| A-H4 | What to rescue | DONE | `errors.rb:72,165`, `docs/errors.md`; the `ConfigError` marker module was not adopted | B-25 |
+| A-H5 | Handler arity guessing | DONE | `processor.rb` (one-argument handler), `runner.rb:71` (`kafka_processor`) | |
+| A-M1 | Serialization helpers | DONE | `consumer/record.rb:72-77,101`, `producer.rb` (serializers) | |
+| A-M2 | Committing by hand | DONE | `consumer.rb:240,250` | |
+| A-M3 | Produce and handle API inconsistencies | DONE | `consumer/group/commit_handle.rb:32`, `producer/delivery.rb:34,49`, `producer.rb:155` | |
+| A-M4 | Option lists huge and flat | DONE | `options.rb`, `docs/OPTIONS.md`, `test/async/kafka/options.rb:84-94` | |
+| A-M5 | Reactor requirement, `ensure` in the README | PARTIAL | `processor.rb:794-803` (`consume` wraps `Sync`), `docs/getting-started.md` | B-22 |
+| A-M6 | Handlers are hard to test | PARTIAL | `consumer/record.rb:31` (`build`), `docs/processing.md:167-170` | B-24 |
+| A-M7 | `on_error` documentation | DONE | `docs/processing.md:119-139`, `docs/runner.md:71-74` | |
+| A-L1 | Seconds and milliseconds | DONE | `consumer.rb:408-416`, `consumer/record.rb:77` | |
+| A-L2 | Runner DSL | DONE | `runner.rb:56,76-88`, `client_lifecycle.rb:83` | B-38 |
+| A-L3 | Small naming points | DONE | `consumer/record.rb:101`, `consumer.rb:376,392` | |
+| A-L4 | Mark `Cluster`/`Retry` advanced, document `cluster:` | DONE | `docs/INTERNALS.md:51,84-98` | B-23 |
+
+Unlike the original text, the following were found while writing this status: `A-H2` is no longer "no admin API"
+(a topic `Admin` exists); the examples use `Admin` instead of a `CreateTopicsRequest` helper (`examples/support.rb`);
+`producer.rb` is 462 lines, not 466.
+
 ## Contents
 
+- [Status at 0.2.0](#status-at-020)
 - [What already works well](#what-already-works-well)
 - [Part 1: Internal design](#part-1-internal-design)
 - [Part 2: Public API and DSL](#part-2-public-api-and-dsl)
@@ -46,6 +100,12 @@ cleanup. "Breaking" marks public API changes; since the gem is unreleased, they 
 
 #### I-H1. Metadata refresh is written four times or more, with different freshness rules
 
+**Done (0.2.0):** `Cluster::MetadataTracker` (`cluster/metadata_tracker.rb`: per-topic freshness, `watch`/`unwatch`,
+`stale!`, `epoch_reached?`, one coalescing refresher with backoff) and `SingleFlight`; `Producer`, `Fetcher`, `Offsets`
+and `Group::TopicWatch` use it (the old `Member#check_topics` / `record_snapshot` are gone). `Cluster#connection` and
+`#broker` read the cached broker list and refresh only when the node is missing, so the 300 s stall is fixed; one
+remainder: `Cluster#metadata` still forces a full refresh when the full snapshot is old (B-09).
+
 - **Producer:** `start_refresh`, `request_refresh`, `refresh_topic` and `wait_for_topic` (`producer.rb:307-317`,
   `491-547`, `626-716`). That is about 150 lines and 9 instance variables of bookkeeping (`producer.rb:176-185`).
 - **Fetcher:** a second, different algorithm based on sequence numbers (`fetcher.rb:427-440`, `509-565`).
@@ -70,6 +130,13 @@ with backoff, and a `SingleFlight` primitive. The producer and the fetcher then 
 refresh only when the node is missing.
 
 #### I-H2. The error hierarchy is inconsistent
+
+**Done (0.2.0):** `Error#transient?` (defaults to `retriable?`; `ConnectionError` and `NoBrokerAvailableError` are
+transient), `request_sent?` kept for the idempotency question; `Protocol::Error < Async::Kafka::Error` and one
+`UnsupportedVersionError`; the producer raises `ConfigError` for configuration problems (it used to raise
+`ArgumentError`). Differences from the proposal: `ConfigError < Error` is **not** an `ArgumentError` and has no marker
+module (B-25), and a few explicit `rescue ConnectionError, NoBrokerAvailableError, ...` lists remain on purpose, each
+with a comment (B-27).
 
 - **`retriable?` means two different things.** `ConnectionError#retriable?` means "safe to resend this
   request" (`!request_sent`, `errors.rb:45-47`), but callers usually ask "is this problem temporary?". The
@@ -100,6 +167,11 @@ refresh only when the node is missing.
 
 #### I-H3. `Group::Member` keeps its state in flags and has six overlapping shutdown paths
 
+**Done (0.2.0):** `Member::TRANSITIONS` and `transition!`, one `give_up_assignment(callback:, commit:)`, `safe_commit`,
+`stop_fibers(drop_connection:)` and `invoke_callback`; `run_callback_for_close`, `commit_on_revoke` and `commit_now` are
+gone; `OwnerWatch` (a module, `owner_watch.rb`) is the only orphan detector. The entry points `unsubscribe`, `close`,
+`abandon!`, `orphaned!`, `leave_idle` and `fail!` still exist as separate methods that share the primitives (B-28).
+
 - **The state is spread over 8 variables:** `@state`, `@mode`, `@lost`, `@idle`, `@closing`, `@in_callback`,
   `@rejoin_reason` and `@snapshot` (`member.rb:83-104`). `closed?` returns `@closing` (`member.rb:109`), which
   is not the same as `state == :closed`. The transitions are scattered: `:rebalancing` at lines 395 and 411,
@@ -121,7 +193,7 @@ Then one `give_up_assignment(callback: :on_revoked | :on_lost | nil, commit:)`, 
 #### I-H4. `Producer` is a god object, and `Sender` reaches into it (done)
 
 **Done:** `Producer::Config`, `RecordInput`, `Lifecycle` (`:open`/`:closing`/`:closed`/`:failed`), `Dispatcher` and
-`Sender::Context` now exist, and producer id management lives in `Idempotence`; `producer.rb` is 847 -> 466 lines.
+`Sender::Context` now exist, and producer id management lives in `Idempotence`; `producer.rb` is 847 -> 462 lines.
 Corrections to the text below: the readers were 13 `attr_reader`s plus 5 `@api private` methods (`random` and
 `retry_backoff` were never readers).
 
@@ -198,6 +270,10 @@ settings object.
 
 #### I-M3. Retry and backoff code is copy-pasted
 
+**Done (0.2.0):** `Retry::Backoff` (built once from the settings), `Retry.until_deadline(deadline, backoff:, classify:)`
+and `Retry::TRANSIENT` (`retry.rb`); the hand-written loops use it. `Retry.run` is still used once, by the coordinator
+lookup (`consumer/group/coordinator.rb:145`, B-26).
+
 - `Retry.backoff(n, retry_backoff, retry_backoff_max, 2, 0.2, random)` with the literal `2, 0.2` appears at 12
   call sites (`producer.rb:513/634/678/774`, `sender.rb:290`, `fetcher.rb:405/489/536`, `committer.rb:115/149`,
   `heartbeat.rb:85`, `member.rb:484`, `offsets.rb:116`).
@@ -211,6 +287,10 @@ settings object.
 their real logic.
 
 #### I-M4. Timed waits and single-flight are reimplemented about 8 times
+
+**Done (0.2.0):** `Waiting.wait(condition, timeout) { ... }` (`waiting.rb`) and `SingleFlight` (`single_flight.rb`); both
+`Flight` classes are gone. `Producer::MetadataWaitExceeded` and `Sender::DeliveryBudgetExceeded` remain as private
+sentinels for `Retry.until_deadline` / `with_timeout`, which are not condition waits (B-28).
 
 - The same pattern, a private `Expired` exception plus `with_timeout` plus a condition loop, appears in
   `Wakeup` (`wakeup.rb:11-36`), `Notifier` (49-76), `Accumulator#wait_for` (`accumulator.rb:334-343`),
@@ -331,6 +411,9 @@ cursor per topic ever seen (it is not wired to the producer; left as it is). The
 
 #### I-L2. Error codes are hard-coded numbers even though a generated table exists
 
+**Done (0.2.0):** `Errors::Code` (`errors/codes.rb`, generated from the same table) gives named constants; the sender,
+the coordinator (`Codes` aliases), the cluster, the fetcher and `Admin` use them. Only `when 0` (NONE) literals remain.
+
 The constants in `sender.rb:17-26`, `Group::Codes` (`coordinator.rb:15-29`), and literals at
 `fetcher.rb:322`, `497-501`, `619`, `cluster.rb:156-173` and `producer.rb:504-505`, `769`. Generate named
 constants (for example `Errors::Code::NOT_COORDINATOR`) from `TABLE` in `errors/codes.rb`.
@@ -365,6 +448,8 @@ logged through an injected logger, the line numbers were stale, and it did not l
 
 #### I-L4. The processor uses `ArgumentError` for control flow
 
+**Done (0.2.0):** `NotAssignedError < StateError` (`errors.rb:201`), raised by the fetcher and rescued by the processor.
+
 `pause_if_full` and `resume_if_drained` rescue `ArgumentError` (`processor.rb:476`, `485`) to notice that a
 partition is no longer assigned (raised at `fetcher.rb:298`). That also swallows `ConfigError` and real
 programming errors. Use a `NotAssignedError < StateError`, or check `consumer.assigned?(tp)` first.
@@ -390,6 +475,10 @@ instead of up to four interpolated strings).
 ### High
 
 #### A-H1. The README has no quick start and opens with internals
+
+**Done (0.2.0):** `README.md` is a short entry point (features, requirements, install, quick start, guide index);
+the details moved to `docs/getting-started.md`, `docs/INTERNALS.md`, `docs/TESTING.md`, `docs/SECURITY.md` and the other
+guides under `docs/`. The review text below describes the README at `bd93529`.
 
 `README.md` starts with "Work in progress", then protocol codegen, RecordBatch, Cluster and Retry. The first
 producer example is at line 173, after about 95 lines of security reference. A first-time user meets protocol
@@ -417,6 +506,12 @@ end
 ```
 
 #### A-H2. There is no admin API, so a first try fails at step one
+
+**Partly done (0.2.0):** `Async::Kafka::Admin` (`admin.rb`) has `Admin.open`, `new(cluster:)`, `create_topic(name,
+partitions:, replication_factor:, config:, if_not_exists:)`, `topics` (`TopicInfo`) and `delete_topic`; the unknown-topic
+errors say "never auto-creates topics: create it first, e.g. with Async::Kafka::Admin#create_topic"; the examples use
+`Admin`. `describe_group` and `delete_group` were not built (the messages are not generated, B-36), and `Admin` does not
+use `ClientLifecycle`/`Options` (B-38).
 
 Topics are not auto-created (README "Producer"). Without the Kafka CLI, a new user's first `produce` waits
 `metadata_wait` (60 s) and then raises `UnknownTopicOrPartition`. The examples work around this with a
@@ -462,6 +557,11 @@ Decide before 1.0: these Arrays already appear as Hash keys in `commit(offsets)`
 `watermarks`.
 
 #### A-H4. Users can't tell what to rescue (breaking, small)
+
+**Done (0.2.0):** `ClosedError` groups `ProducerClosedError` and `ConsumerClosedError`; `TimeoutError` is a module
+included by `WaitTimeoutError`, `DeliveryTimeoutError` and `RequestTimeoutError` (a marker module, not a class);
+`docs/errors.md` has the tree and the rescue guidance. The proposed marker so that `rescue ArgumentError` keeps catching
+`ConfigError` was **not** adopted (B-25).
 
 - `ConfigError < ArgumentError` (`errors.rb:134`), so `rescue Async::Kafka::Error` misses it (see I-H2).
 - `WaitTimeoutError` (`errors.rb:147`) and `RequestTimeoutError` (69) are unrelated classes.
@@ -537,7 +637,7 @@ consumer.commit_async(offsets)        # => CommitHandle; commit(sync: false) sta
   document it and consider a `produce_many(topic, records)`.
 - Add a helper to wait on many handles: `DeliveryHandle.wait_all(handles)`.
 
-**Done:** `CommitHandle#wait(timeout: nil)`, `DeliveryHandle.wait_all(handles, timeout: nil)` (waits for all, then raises the first failure in order), `Producer#produce_many(topic, records)` (up-front validation). The `produce(topic, value, key:)` form is documented in the README. Line numbers quoted above were off (`produce` is at `producer.rb:221`).
+**Done:** `CommitHandle#wait(timeout: nil)`, `DeliveryHandle.wait_all(handles, timeout: nil)` (waits for all, then raises the first failure in order), `Producer#produce_many(topic, records)` (up-front validation). The `produce(topic, value, key:)` form is documented in `docs/producer.md`. Line numbers quoted above were off (`produce` is at `producer.rb:221`).
 
 #### A-M4. The option lists are huge and flat
 
@@ -558,10 +658,14 @@ raises `ConfigError` with a "did you mean" hint, for `Producer`, `Consumer`, `Pr
 hooks (`clock:`, `random:`, `logger:`, `owner_check_interval:`, `parent:`) are `api_private` in the schema and
 listed apart in the reference. `Producer::Config` is the frozen settings object (it was already one); a
 `Consumer::Config` was not added (the consumer keeps `Settings` and `Group::Settings`). The counts above were a bit
-off: `Producer.new` took 28 keywords and `Consumer.new` 32 (not 27 and about 37). There is no `Admin` class, so no
-Admin section.
+off: `Producer.new` took 28 keywords and `Consumer.new` 32 (not 27 and about 37). `Admin` was added afterwards; its few options are listed in
+`docs/admin.md`, not in the generated reference.
 
 #### A-M5. Lifecycle: the reactor requirement and missing `ensure` in the README
+
+**Partly done (0.2.0):** `Async::Kafka.consume` runs its own `Sync` outside a reactor and returns `nil` on `Interrupt`;
+the docs use `.open` and describe the `Interrupt` pattern (`docs/getting-started.md`). `Producer`, `Consumer` and `Admin`
+still raise `ReactorRequiredError` outside a reactor (B-22).
 
 - Every client raises `ReactorRequiredError` outside a reactor (`producer.rb:105`, `consumer.rb:140`), and
   `Async::Kafka.consume` doesn't wrap `Sync` itself, so the smallest script needs `Sync do ... end`.
@@ -576,7 +680,7 @@ block); use `.open` in every README example; document the `Interrupt` pattern, o
 
 #### A-M6. Handlers are hard to test
 
-**Partly done:** `ConsumerRecord.build` and the README stats list. Still open: an `async/kafka/testing` module exposing the fake broker, and a `Processor` that accepts a ready-made record source.
+**Partly done:** `ConsumerRecord.build` and the stats list (`docs/processing.md`). Still open (B-24): an `async/kafka/testing` module exposing the fake broker, and a `Processor` that accepts a ready-made record source.
 
 `Processor.new` always builds a real `Consumer` (`processor.rb:180`), and the in-process fake broker
 (`test/async/kafka/fake_broker.rb`) is not shipped. A user testing a handler has to build a `ConsumerRecord`
@@ -599,8 +703,8 @@ on_error: ->(error, message) {
 In the runner (`runner.rb:70-85`) the default is the job's `rescue_from`, while the core default is `:raise`.
 State that next to the runner docs.
 
-**Done:** the README (Processing, "Errors") has the dead-letter example and the runner section states the default.
-(The README did not have a dead-letter example before, only a passing mention.)
+**Done:** `docs/processing.md` ("Errors") has the dead-letter example and `docs/runner.md` states the runner's default.
+(They were in the README at the time; the README had no dead-letter example before, only a passing mention.)
 
 ### Low
 
@@ -627,7 +731,7 @@ Processor, Consumer and Cluster schemas, so the "did you mean" hint comes for fr
 `consume`); the `LoadError` names async-runner 0.2.0 and the GitHub source, and a loaded async-runner older than
 0.2.0 raises it too (checked with `Async::Runner::VERSION`); `Producer` and `Consumer` default `bootstrap_servers:`
 to `ENV["KAFKA_BOOTSTRAP_SERVERS"]` in `ClientLifecycle#setup_cluster!` (not in `Cluster`, which is the low-level
-object; documented in the README and `docs/OPTIONS.md`). `ASYNC_KAFKA_COMMIT` stays as documented.
+object; documented in `docs/getting-started.md` and `docs/OPTIONS.md`). `ASYNC_KAFKA_COMMIT` stays as documented.
 
 #### A-L3. Small naming points
 
@@ -641,6 +745,9 @@ object; documented in the README and `docs/OPTIONS.md`). `ASYNC_KAFKA_COMMIT` st
 
 #### A-L4. Mark `Cluster` and `Retry` as advanced
 
+**Done (0.2.0):** `docs/INTERNALS.md` marks `Cluster#connection`, `Cluster#request` and `Retry` as advanced and documents
+sharing a `cluster:` between clients. Cluster options given together with `cluster:` are ignored (B-23).
+
 `Cluster#request(node_id, message)` takes generated protocol messages, and the README shows it as a main API.
 Mark `Cluster#connection`, `#request` and `Retry` as advanced in the docs. Sharing a `cluster:` between clients
 is a good feature that is only mentioned inside a code comment; document it.
@@ -648,6 +755,9 @@ is a good feature that is only mentioned inside a code comment; document it.
 ---
 
 ## Suggested order
+
+Historical: this was the order proposed in the review. Every step has been carried out except the remainders listed in
+the status table at the top (backlog ids there).
 
 1. **Errors and shared primitives (I-H2, A-H4, I-M3, I-M4).** Small and cheap, and they make the larger
    refactors easier.
@@ -659,6 +769,6 @@ is a good feature that is only mentioned inside a code comment; document it.
    record helpers, `commit(record)`, keyword `wait`.
 5. **Split the big classes (I-H3, I-H4, I-M1, I-M2).** A state table for `Member`, splitting `Producer`, a
    shared client lifecycle and option schemas.
-6. **Performance (I-M5, I-M6, I-M7, I-M8; I-M6 to I-M8 done).** Bound the callback queue first (it is a memory-safety issue), then
+6. **Performance (I-M5, I-M6, I-M7, I-M8; all done).** Bound the callback queue first (it is a memory-safety issue), then
    measure with `examples/07_benchmark.rb` before and after each hot-path change.
 7. **Cleanup (I-L*, A-L*).**
