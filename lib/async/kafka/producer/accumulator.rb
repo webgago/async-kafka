@@ -21,7 +21,7 @@ module Async
         # State of one topic-partition.
         class Queue
           attr_reader :topic, :partition, :ready, :inflight
-          attr_accessor :open, :leader, :next_sequence, :acked_sequence, :last_serial, :last_active
+          attr_accessor :open, :leader, :next_sequence, :acked_sequence, :last_serial, :last_active, :established
           # The keys this queue has in the Accumulator's heaps (see Accumulator#rekey); nil: no entry.
           attr_accessor :expiry_key, :timer_key
 
@@ -39,6 +39,9 @@ module Async
             @last_active = 0
             @expiry_key = nil
             @timer_key = nil
+            # Whether the broker has acknowledged a batch of this partition under the current producer id, i.e.
+            # certainly holds sequence state for it. Until then it would accept any first base sequence (see drain).
+            @established = false
           end
 
           def idle? = @open.nil? && @ready.empty? && @inflight.empty?
@@ -205,7 +208,13 @@ module Async
           taken = []
           total = 0
           queues.each do |queue|
-            next if queue.inflight.size >= partition_limit
+            # Until the first batch of a partition is acknowledged the broker has no sequence state for our
+            # producer id and accepts whatever base sequence arrives first. With several batches in flight, a
+            # transient failure of the first one (e.g. NOT_LEADER_OR_FOLLOWER) would let a later one claim the
+            # start of the sequence, and the first batch could then never be stored (OUT_OF_ORDER_SEQUENCE_NUMBER
+            # until its delivery timeout). So an idempotent partition starts with a single batch in flight.
+            limit = identity && !queue.established ? 1 : partition_limit
+            next if queue.inflight.size >= limit
             batch = sendable(queue, now) or next
             next if !taken.empty? && total + (batch.encoded ? batch.encoded.bytesize : batch.bytes) > max_bytes
             fresh = batch.encoded.nil?
@@ -256,6 +265,7 @@ module Async
           @queues.each_value do |queue|
             queue.next_sequence = 0
             queue.acked_sequence = 0
+            queue.established = false
             queue.ready.each(&:drop_encoding!)
           end
         end

@@ -268,6 +268,7 @@ module Async
           @accumulator.inflight_done(batch)
           if batch.sequenced?
             queue = @accumulator.queue_of(batch)
+            queue.established = true
             # Only forward: a duplicate answer for an older retried batch must not lower it.
             queue.acked_sequence = batch.end_sequence if Sequence.later?(batch.end_sequence, queue.acked_sequence)
           end
