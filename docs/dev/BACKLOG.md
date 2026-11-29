@@ -19,7 +19,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-03 | Follower fetching, rack-aware fetch | NOT BUILT | Protocol/Fetch |
 | B-04 | Fetch v13+ and Produce v12+ (topic ids) | NOT BUILT | Protocol/Fetch |
 | B-05 | A long poll is not interrupted when the assignment changes | PARTIAL | Protocol/Fetch |
-| B-06 | No lag metrics | NOT BUILT | Protocol/Fetch |
+| B-06 | No lag metrics | PARTIAL | Protocol/Fetch |
 | B-07 | Snappy, LZ4 and ZSTD codecs | NOT BUILT | Protocol/Fetch |
 | B-08 | The consumer always decodes with the default compression registry | DONE | Protocol/Fetch |
 | B-09 | `Cluster#metadata` can still force a full refresh | KNOWN LIMIT | Protocol/Fetch |
@@ -120,13 +120,17 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-06. No lag metrics
 
-- **Status:** NOT BUILT
-- **What:** No API reports consumer lag (end offset minus position), per partition or in total, and there are no
-  client metrics in general.
-- **Evidence:** a search of `lib/` for lag finds nothing beyond `end_offsets`/`positions` building blocks
-  (`consumer.rb`); `Processor` stats (`processor.rb:31-32`) have no lag field.
+- **Status:** PARTIAL (unreleased: the lag API exists, general client metrics do not)
+- **What:** `Consumer#lag(partitions = nil)` and `#total_lag` give `end_offsets - position` per partition and in total
+  (blocking, asks the brokers); `Consumer#fetched_lag` gives the same from the last Fetch responses without I/O and
+  `ProcessorStats#lag` reports it. There are still no client metrics in general (no counters, no per-fetch latency,
+  no `records-lag-max`-style gauges).
+- **Evidence:** `consumer.rb` (`lag`, `total_lag`, `fetched_lag`), `consumer/fetcher.rb` (`fetched_lag`),
+  `processor.rb` (`ProcessorStats#lag`); tests in `test/async/kafka/consumer_lag.rb`. Rules (paused, unassigned,
+  empty log, no position, read_committed) are in `docs/consumer.md`.
 - **Origin:** PLAN 6a notes.
-- **Known / not known:** Known: `Consumer#end_offsets` and `#positions` exist, so lag can be computed by the caller.
+- **Known / not known:** Known: `fetched_lag` uses the high watermark, so under `:read_committed` it differs from
+  `lag` (last stable offset); it is stale for a paused partition and `{}` after the processor's consumer was closed.
 - **Repro:** n/a.
 
 ### B-07. Snappy, LZ4 and ZSTD codecs

@@ -160,6 +160,14 @@ module Async
         # {tp => next offset to be delivered} for partitions whose position is known.
         def snapshot = @positions.snapshot
 
+        # {tp => max(high watermark of the last Fetch response - position, 0)} for the partitions that have both (no I/O).
+        def fetched_lag
+          @positions.states.each_with_object({}) do |state, acc|
+            next unless state.position && state.high_watermark
+            acc[state.tp] = [state.high_watermark - state.position, 0].max
+          end
+        end
+
         # The position, resolving it (ListOffsets per auto_offset_reset) when it is not known yet.
         def position(tp)
           state = state_for(tp)

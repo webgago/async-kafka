@@ -9,6 +9,8 @@ to earlier unpublished drafts, not to a released version.
 
 - Consumer: `compression_registry:` option, a per-consumer codec registry for decoding fetched batches (default
   `Compression.default`). Backlog B-08.
+- Consumer: `lag`, `total_lag` (end offset minus position, per partition and summed) and `fetched_lag` (no I/O).
+  `ProcessorStats` has a new `lag` field. Backlog B-06 (client metrics in general are still not built).
 
 ## 0.2.0 (not yet released)
 

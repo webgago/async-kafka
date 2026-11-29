@@ -27,9 +27,10 @@ module Async
     end
 
     # What Processor#stats returns. Offsets are "next offset to read" (what a commit stores). `committed_offsets` and
-    # `watermarks` are keyed by TopicPartition; `paused` and `assigned` are Arrays of TopicPartition.
+    # `watermarks` are keyed by TopicPartition; `paused` and `assigned` are Arrays of TopicPartition. `lag` is
+    # {TopicPartition => offsets behind} from `Consumer#fetched_lag` (no I/O, as old as the partition's last fetch).
     ProcessorStats = Data.define(:delivered, :processed, :failed, :skipped, :in_flight, :queued, :commits,
-      :stale_commits, :committed_offsets, :watermarks, :paused, :assigned)
+      :stale_commits, :committed_offsets, :watermarks, :paused, :assigned, :lag)
 
     # The message-processing layer on top of a group Consumer: it polls, runs your handler for every message under
     # an ordering rule and a concurrency limit, tracks which offsets are finished, and commits them.
@@ -300,7 +301,8 @@ module Async
         ProcessorStats.new(delivered: @delivered, processed: @processed, failed: @failed, skipped: @skipped,
           in_flight: @in_flight, queued: @queued, commits: @commits, stale_commits: @stale_commits,
           committed_offsets: committed_offsets, watermarks: watermarks,
-          paused: @partitions.values.select(&:paused).map(&:tp), assigned: @partitions.keys)
+          paused: @partitions.values.select(&:paused).map(&:tp), assigned: @partitions.keys,
+          lag: @consumer.fetched_lag)
       end
 
       private
