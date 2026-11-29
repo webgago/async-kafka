@@ -2,6 +2,9 @@ async-kafka
 Copyright (c) async-kafka contributors. Licensed under the MIT License (see LICENSE).
 
 The files under lib/async/kafka/protocol/messages/ are generated from the Apache Kafka message
-definitions (clients/src/main/resources/common/message/*.json), which are Copyright The Apache
-Software Foundation and licensed under the Apache License, Version 2.0
-(https://www.apache.org/licenses/LICENSE-2.0). Each generated file states the Kafka tag it came from.
+definitions (clients/src/main/resources/common/message/*.json), and lib/async/kafka/errors/codes.rb is
+generated from Kafka's clients/src/main/java/org/apache/kafka/common/protocol/Errors.java. Those
+sources are Copyright The Apache Software Foundation and licensed under the Apache License,
+Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0); the generated files are derivative works
+of them. Each generated file states the Kafka tag and the source file it came from. A copy of the
+Apache License, Version 2.0 is in LICENSES/Apache-2.0.txt.
