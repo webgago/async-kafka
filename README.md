@@ -94,7 +94,7 @@ async-runner `consume`/`kafka_defaults` helpers: `:plaintext` (default), `:ssl`,
 with the SASL mechanisms PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER, including re-authentication
 (KIP-368). **GSSAPI/Kerberos is not supported**, and neither are SASL delegation tokens.
 
-The options are the same everywhere (they travel through `**cluster_options`), inline or as one prebuilt object:
+The options are the same everywhere (they travel through `**cluster_options`), inline or as one prebuilt object (every option of every class, with its default, unit and Java equivalent, is listed in [docs/OPTIONS.md](docs/OPTIONS.md)):
 
 ```ruby
 # TLS only (the broker's certificate must chain to a CA you trust)

@@ -32,6 +32,32 @@ All notable changes to this project are recorded here. The format follows
   all use it for their metadata refreshing; no client keeps a refresh algorithm of its own any more.
   `MetadataTracker#ensure_fresh(topics, max_age:)` fetches only the topics older than `max_age`.
 
+- **Options reference and schemas.** `docs/OPTIONS.md` lists every option of `Producer`, `Consumer`, `Processor`
+  and `Cluster` with its default, unit and Java equivalent. It is generated from the option schemas
+  (`Producer::OPTIONS`, `Consumer::OPTIONS`, `Processor::OPTIONS`, `Cluster::OPTIONS`, built with
+  `Async::Kafka::Options::Schema`) by `rake docs:options`, and a test fails when the file is out of date. The
+  defaults shared by several classes (`request_timeout`, `retry_backoff`, `retry_backoff_max`, `metadata_wait`,
+  `owner_check_interval`) are declared once, and one `Async::Kafka::Validate` replaces the separate `positive!`
+  helpers.
+- **`Async::Kafka::ClientLifecycle`**, shared by `Producer` and `Consumer`: the reactor check, the `bootstrap_servers:` /
+  `cluster:` rules, the cluster the client owns, the owner watch and `close_once`.
+
+### Changed (options and close, breaking)
+
+- **A misspelled option raises `ConfigError`** (it used to be a bare `ArgumentError: unknown keyword` from `Cluster`),
+  with a hint: `unknown option for Producer: :retry_backof (did you mean retry_backoff:?)`. The same goes for
+  `Cluster.new` and `Processor.new`.
+- **Cluster options are validated**: `metadata_min_age`, `metadata_max_age`, `connect_timeout`,
+  `request_timeout_overhead`, `max_frame_size` and `socket_factory` raise `ConfigError` for nonsense values;
+  `max_in_flight` (also `Connection.new`) raises `ConfigError` instead of `ArgumentError`. `Processor` refuses a
+  non-positive `revoke_timeout`, and `shutdown_timeout`'s message now reads "zero or a positive number".
+- **A second `Consumer#close` waits for the first one** (callbacks, final commit, LeaveGroup, closed sockets), like
+  `Producer#close` always did; it used to return at once while the first was still running. A rebalance callback that
+  calls `close` while a close is waiting for that callback still returns at once.
+- **Gone:** `Producer::RecordInput.validate_topic!` and `Producer::TOPIC_NAME` (use `Async::Kafka::Validate.topic!`,
+  one rule for the producer, the consumer and `TopicPartition`: 1-249 characters of `a-z A-Z 0-9 . _ -`, not `.` or `..`).
+  `Producer::Config.build` now fills in defaults for options it is not given.
+
 ### Removed
 
 - **`Cluster#metadata_age`.** Nothing uses it; use `Cluster#topic_age(name)` (per topic) instead.

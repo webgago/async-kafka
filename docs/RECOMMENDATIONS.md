@@ -161,6 +161,15 @@ Corrections to the text below: the readers were 13 `attr_reader`s plus 5 `@api p
 **Refactor:** a `ClientLifecycle` mixin with `setup_cluster!`, `start_owner_watch` and `close_once { ... }`,
 which runs the body once and makes every later caller wait for it.
 
+**Done:** `lib/async/kafka/client_lifecycle.rb` (`Producer` and `Consumer` include it). `setup_cluster!` checks the
+reactor and the `bootstrap_servers:` / `cluster:` rules, splits and validates the options, and builds the owned
+cluster; `start_owner_watch`, `release_cluster!` (owned connections, then the cluster if the client built it) and
+`self.open` are shared too. `close_once` is a `CloseLatch` (first caller runs the body, the rest wait, also when the
+body raised or was cancelled); `Producer::Lifecycle` keeps that same latch as its `done!`/`wait_done`, so "closing
+started" and "shutdown done" are stored once. `Consumer#close` and `#abandon` end in one `release!`, and a second
+`Consumer#close` now waits for the first. A rebalance callback that calls `close` while a close waits for it returns
+at once (the consumer tracks the tasks running its callbacks; no change to `member.rb` was needed).
+
 #### I-M2. Option checking and defaults are scattered
 
 - There are three different `positive!` helpers (`producer.rb:357` raises `ArgumentError`, `consumer.rb:598`
@@ -176,6 +185,16 @@ which runs the body once and makes every later caller wait for it.
 
 **Refactor:** a small `Config` module with option schemas (name, default, check) shared by Producer, Consumer
 and Cluster, and a single `Validate.topic!`. Pair it with the single `ConfigError` from I-H2.
+
+**Done:** `Async::Kafka::Options` (`Schema`, `COMMON`, `partition`) and `Async::Kafka::Validate`. `Producer::OPTIONS`,
+`Consumer::OPTIONS`, `Processor::OPTIONS` and `Cluster::OPTIONS` hold name, default, check, unit, Java name and a
+description; the shared defaults exist once in `Options::COMMON`, and the consumer's group-settings fallback reads
+the cluster's real `metadata_max_age`. The Cluster options are validated now. Three of the claims above were
+already out of date: the producer's `positive!` had become a `ConfigError` with I-H2 (it was in `Producer::Config`,
+not `producer.rb:357`), and the consumer did reject `"."` and `".."` (it called `TopicPartition.check_topic!`, which
+has the same test), so the only real duplicate was `RecordInput.validate_topic!`, now removed in favour of
+`Validate.topic!`. The name `Config` was not used for the module: `Producer::Config` already names the validated
+settings object.
 
 #### I-M3. Retry and backoff code is copy-pasted
 
@@ -479,6 +498,15 @@ Proposal: an options reference per class in `docs/OPTIONS.md` (name, default, un
 from the comments at `producer.rb:78-96` and `consumer.rb:91-128`; mark the test hooks `@api private`; add a
 "did you mean" hint for unknown keywords. Optionally, frozen `Producer::Config` / `Consumer::Config` objects
 that can be shared.
+
+**Done:** `docs/OPTIONS.md` is generated from the schemas (`rake docs:options`; a test compares the checked-in file
+with the generator output and so also fails when an option is added without regenerating). A misspelled option
+raises `ConfigError` with a "did you mean" hint, for `Producer`, `Consumer`, `Processor` and `Cluster`; the test
+hooks (`clock:`, `random:`, `logger:`, `owner_check_interval:`, `parent:`) are `api_private` in the schema and
+listed apart in the reference. `Producer::Config` is the frozen settings object (it was already one); a
+`Consumer::Config` was not added (the consumer keeps `Settings` and `Group::Settings`). The counts above were a bit
+off: `Producer.new` took 28 keywords and `Consumer.new` 32 (not 27 and about 37). There is no `Admin` class, so no
+Admin section.
 
 #### A-M5. Lifecycle: the reactor requirement and missing `ensure` in the README
 
