@@ -290,6 +290,24 @@ describe "Async::Kafka::Cluster::MetadataTracker" do
     end
   end
 
+  it "ensure_fresh answers at once for young topics and fetches only the old ones otherwise" do
+    Sync do
+      clock = clock_class.new
+      fetch, calls = recording
+      tracker = build(fetch, clock: clock)
+      expect(tracker.ensure_fresh(%w[a b], max_age: 60, timeout: 1)).to be == true # never fetched
+      expect(calls).to be == [%w[a b]]
+      clock.now += 30
+      expect(tracker.ensure_fresh(%w[a b], max_age: 60, timeout: 1)).to be == true
+      expect(calls.size).to be == 1 # both are 30 s old
+      clock.now += 40
+      tracker.wait(tracker.stale!(["b"]), timeout: 1) # b is young again, a is 70 s old
+      expect(tracker.ensure_fresh(%w[a b], max_age: 60, timeout: 1)).to be == true
+      expect(calls.last).to be == ["a"]
+      tracker.close
+    end
+  end
+
   it "wakes waiters with ClosedError when closed, and refuses new stale! calls" do
     Sync do |task|
       gate = Async::Queue.new

@@ -136,6 +136,15 @@ module Async
 
         def epoch_reached?(epoch) = epoch <= @completed
 
+        # True at once when every topic was fetched less than `max_age` seconds ago (a refresh of another topic does
+        # not count). Otherwise makes them stale and waits as `wait` does (same `timeout`, `until_failure`, errors and
+        # result), so a caller that only needs "not older than" does not fetch what somebody just fetched, and fetches only the topics that are older.
+        def ensure_fresh(topics, max_age: @max_age, timeout: nil, until_failure: false)
+          old = topics.reject {|topic| (fetched = age(topic)) && fetched < max_age}
+          return true if old.empty?
+          wait(stale!(old), timeout: timeout, until_failure: until_failure)
+        end
+
         # Blocks until `epoch` is reached; true then. False when `timeout` seconds pass first. Raises the error of a
         # failed round (not a transient one) that `epoch` was waiting for, and ClosedError when the tracker closes.
         # With `until_failure: true` it also returns false as soon as a round numbered `epoch` or later has failed

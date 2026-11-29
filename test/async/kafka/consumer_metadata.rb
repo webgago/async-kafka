@@ -55,4 +55,54 @@ describe "Async::Kafka::Consumer metadata freshness" do
       end
     end
   end
+
+  describe "ad-hoc lookups" do
+    def offsets_for(cluster)
+      CK::Consumer::Offsets.new(cluster, isolation_level: 0, request_timeout: 1, retry_backoff: 0.01,
+        retry_backoff_max: 0.05, api_timeout: 2, clock: -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)},
+        random: Random)
+    end
+
+    it "does not run the full refresh when the topic is cached and fresh, whatever the age of the snapshot" do
+      FakeBroker.run(topics: {"t" => 1, "other" => 1}) do |broker|
+        clock = Class.new {attr_accessor :now; def call = @now}.new.tap {|c| c.now = 100.0}
+        cluster = CK::Cluster.new(bootstrap_servers: [broker.address], clock: clock, metadata_max_age: 300,
+          request_timeout_overhead: 1)
+        offsets = offsets_for(cluster)
+        begin
+          cluster.metadata # full snapshot at t=100
+          clock.now = 399
+          cluster.refresh_metadata!(topics: ["t"], force: true) # "t" is 1 s old; the full snapshot is 299 s old
+          clock.now = 401 # the full snapshot is 301 s old: `metadata` would run a full refresh
+          before = broker.requests_for(3).size
+          result = offsets.lookup({["t", 0] => CK::Consumer::Offsets::EARLIEST})
+          expect(result.keys).to be == [["t", 0]]
+          expect(broker.requests_for(3).size).to be == before # no Metadata request at all
+        ensure
+          offsets.close
+          cluster.close
+        end
+      end
+    end
+
+    it "fetches only the topic, not all of them, when its metadata is older than metadata_max_age" do
+      FakeBroker.run(topics: {"t" => 1, "other" => 1}) do |broker|
+        clock = Class.new {attr_accessor :now; def call = @now}.new.tap {|c| c.now = 100.0}
+        cluster = CK::Cluster.new(bootstrap_servers: [broker.address], clock: clock, metadata_max_age: 300,
+          request_timeout_overhead: 1)
+        offsets = offsets_for(cluster)
+        begin
+          cluster.metadata
+          clock.now = 500
+          before = broker.requests_for(3).size
+          offsets.lookup({["t", 0] => CK::Consumer::Offsets::LATEST})
+          requests = broker.requests_for(3).drop(before)
+          expect(requests.map {|r| r.message.topics&.map(&:name)}).to be == [["t"]]
+        ensure
+          offsets.close
+          cluster.close
+        end
+      end
+    end
+  end
 end

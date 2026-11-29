@@ -25,7 +25,7 @@ module Async
       # First Metadata version with allow_auto_topic_creation; older ones cannot ask the broker not to create topics.
       MIN_METADATA_VERSION = 4
 
-      attr_reader :bootstrap_servers, :client_id, :metadata_max_age, :security
+      attr_reader :bootstrap_servers, :client_id, :metadata_min_age, :metadata_max_age, :security
 
       # `parent` is the task that owns connection reader fibers (default: the task constructing the cluster).
       #
@@ -151,8 +151,11 @@ module Async
 
       # The leader Broker of a partition. Raises a (retriable) Errors:: error when the topic or partition is
       # unknown or has no leader; the caller should refresh metadata and retry.
+      # Reads the cached snapshot (fetching it only when there is none yet): it never blocks on the full refresh that
+      # `metadata` runs once the last one is `metadata_max_age` old. Keeping a topic young is the caller's business
+      # (`metadata_tracker.ensure_fresh` / `stale!`).
       def leader_for(topic_name, partition)
-        snapshot = metadata
+        snapshot = @metadata || metadata
         what = "#{topic_name}-#{partition}"
         topic = snapshot.topics[topic_name] or
           raise Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "topic #{topic_name.inspect} is not in the cached metadata")

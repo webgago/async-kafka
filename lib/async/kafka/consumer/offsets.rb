@@ -131,6 +131,7 @@ module Async
           by_node = Hash.new {|h, k| h[k] = []}
           pending.each_key do |tp|
             leader = Deadline.within(deadline - @clock.call, "ListOffsets leader lookup exceeded #{@api_timeout}s") do
+              topic_fresh(tp.first, deadline)
               @cluster.leader_for(*tp)
             end
             by_node[leader.node_id] << tp
@@ -142,14 +143,27 @@ module Async
           by_node.each {|node_id, tps| yield node_id, tps, nil}
         end
 
-        # `remaining` caps the refresh so that it, the backoff sleep and the next attempt fit the deadline.
+        # Has the tracker fetch `topic` if its metadata is older than `metadata_max_age` (per topic: a refresh of
+        # others does not count, and nothing else is fetched). When that does not succeed the cache is used as it is;
+        # the cluster then raises the error that matters (no snapshot at all, unknown topic, no leader).
+        def topic_fresh(topic, deadline)
+          tracker = @cluster.metadata_tracker
+          tracker.ensure_fresh([topic], max_age: @cluster.metadata_max_age,
+            timeout: [deadline - @clock.call, 0].max, until_failure: true)
+        rescue ConnectionError, NoBrokerAvailableError, ClosedError
+          nil
+        end
+
+        # Has the tracker fetch `topics` again (one request, shared with whoever else asks), after a retriable
+        # failure. `remaining` caps the wait so that it, the backoff sleep and the next attempt fit the deadline.
         def refresh(topics, remaining)
+          tracker = @cluster.metadata_tracker
           Deadline.within(remaining, "metadata refresh exceeded the ListOffsets deadline") do
-            @cluster.refresh_metadata!(topics: topics, force: true)
+            tracker.wait(tracker.stale!(topics), timeout: [remaining, 0].max, until_failure: true)
           end
         # Not `rescue Error` + transient?: the refresh can also raise a retriable KafkaError (a Metadata answer), which
         # must keep failing the lookup as before.
-        rescue ConnectionError, NoBrokerAvailableError
+        rescue ConnectionError, NoBrokerAvailableError, ClosedError
           nil
         end
       end
