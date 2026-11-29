@@ -6,6 +6,8 @@ require "async/semaphore"
 require "console"
 
 require_relative "errors"
+require_relative "options"
+require_relative "validate"
 require_relative "wakeup"
 require_relative "waiting"
 require_relative "consumer"
@@ -114,6 +116,65 @@ module Async
       # Default for `max_outstanding_records`, raised to 2 x max_queued_records when that is larger.
       DEFAULT_MAX_OUTSTANDING = 10_000
 
+      # The options of a Processor; every other option goes to the Consumer it builds (Consumer::OPTIONS and
+      # Cluster::OPTIONS), except `enable_auto_commit`, which the processor owns.
+      OPTIONS = Options::Schema.new("Processor").tap do |schema|
+        schema.option :commit, default: :batch, unit: ":batch or :message",
+          doc: "when offsets are committed: :batch (after commit_threshold messages or commit_interval) or :message (every finished message, in order)",
+          check: ->(name, value) do
+            mode = value.respond_to?(:to_sym) ? value.to_sym : value
+            raise ConfigError, "commit must be :batch or :message (got #{value.inspect})" unless COMMIT_MODES.include?(mode)
+          end
+        schema.option :ordering, default: :partition, unit: ":partition, :key or :none",
+          doc: "which messages may run concurrently: one per partition, one per key within a partition, or all",
+          check: ->(name, value) do
+            mode = value.respond_to?(:to_sym) ? value.to_sym : value
+            raise ConfigError, "ordering must be :partition, :key or :none (got #{value.inspect})" unless ORDERINGS.include?(mode)
+          end
+        schema.option :concurrency, default: 100, check: Validate::POSITIVE_INTEGER, unit: "handlers",
+          doc: "handlers running at once"
+        schema.option :commit_interval, default: 5, check: Validate::POSITIVE, unit: "seconds",
+          doc: "with commit: :batch, the longest a finished message waits for its commit"
+        schema.option :commit_threshold, default: 1000, check: Validate::POSITIVE_INTEGER, unit: "messages",
+          doc: "with commit: :batch, finished messages that trigger a commit"
+        schema.option :shutdown_timeout, default: 30, check: Validate::NON_NEGATIVE, unit: "seconds",
+          doc: "how long running handlers get to finish when the processor stops"
+        schema.option :on_error, default: :raise, unit: ":raise, :skip or a callable (error, message)",
+          doc: "what a failing handler does: stop the processor, skip the message, or ask the callable",
+          check: ->(_name, value) do
+            unless value == :raise || value == :skip || value.respond_to?(:call)
+              raise ConfigError, "on_error must be :raise, :skip or a callable taking (error, message) (got #{value.inspect})"
+            end
+          end
+        schema.option :spawn, nullable: true, check: Validate::CALLABLE, unit: "callable",
+          doc: "runs a handler as a task of your choosing (a block runs as a concurrent task)"
+        schema.option :max_queued_records, nullable: true, default_label: "2 x concurrency", check: Validate::POSITIVE_INTEGER,
+          unit: "messages", doc: "polled messages waiting for a free handler"
+        schema.option :max_lane_records, nullable: true, default_label: "max_queued_records / 2", check: Validate::POSITIVE_INTEGER,
+          unit: "messages", doc: "queued messages of one lane (partition or key)"
+        schema.option :max_outstanding_records, nullable: true, default_label: "max(#{DEFAULT_MAX_OUTSTANDING}, 2 x max_queued_records)",
+          check: Validate::POSITIVE_INTEGER, unit: "messages", doc: "queued plus running plus finished-but-uncommitted messages"
+        schema.option :revoke_timeout, nullable: true, default_label: "80% of the consumer's rebalance_timeout",
+          check: Validate::POSITIVE, unit: "seconds", doc: "how long the handlers of revoked partitions get to finish"
+        schema.option :poll_timeout, default: 0.5, check: Validate::POSITIVE, unit: "seconds",
+          doc: "longest a poll waits (capped to a quarter of max_poll_interval)"
+        schema.option :keepalive_interval, default: 1.0, check: Validate::POSITIVE, unit: "seconds",
+          doc: "how often the group is told the processor is alive while every handler is busy (capped like poll_timeout)"
+        schema.option :on_assigned, nullable: true, check: Validate::CALLABLE, unit: "callable",
+          doc: "called with the assigned partitions, after the processor's own work"
+        schema.option :on_revoked, nullable: true, check: Validate::CALLABLE, unit: "callable",
+          doc: "called with the revoked partitions, after the processor's own work"
+        schema.option :on_lost, nullable: true, check: Validate::CALLABLE, unit: "callable",
+          doc: "called when the membership was lost, after the processor's own work"
+        schema.option :key_deserializer, nullable: true, check: Validate::CALLABLE, unit: "callable",
+          doc: "applied to message keys (see Consumer)"
+        schema.option :value_deserializer, nullable: true, check: Validate::CALLABLE, unit: "callable",
+          doc: "applied to message values (see Consumer)"
+        schema.option :logger, default: Console, api_private: true, doc: "receives warnings and errors"
+        schema.option :clock, default: Options::MONOTONIC_CLOCK, default_label: "monotonic clock", api_private: true,
+          check: Validate::CALLABLE, doc: "time source returning seconds (test hook)"
+      end
+
       # Everything the processor knows about one assigned partition.
       class PartitionState
         attr_reader :tp, :tracker, :lanes
@@ -149,62 +210,43 @@ module Async
 
       attr_reader :consumer, :failure, :commit_mode, :ordering
 
-      # `topics` are subscribed by `run`. Options not listed here (bootstrap_servers:, group_id:, client_id:,
+      # `topics` are subscribed by `run`. Options not listed in OPTIONS (bootstrap_servers:, group_id:, client_id:,
       # group_instance_id:, session_timeout:, ... see Consumer) go to the Consumer. Must be called inside a reactor.
-      def initialize(topics, consumer: nil, commit: :batch, ordering: :partition, concurrency: 100,
-        commit_interval: 5, commit_threshold: 1000, shutdown_timeout: 30, on_error: :raise, spawn: nil,
-        max_queued_records: nil, max_lane_records: nil, max_outstanding_records: nil, revoke_timeout: nil, poll_timeout: 0.5,
-        keepalive_interval: 1.0, on_assigned: nil, on_revoked: nil, on_lost: nil, logger: Console, clock: Processing::MONOTONIC_CLOCK,
-        key_deserializer: nil, value_deserializer: nil, **consumer_options)
-        @commit_mode = commit.respond_to?(:to_sym) ? commit.to_sym : commit
-        @ordering = ordering.respond_to?(:to_sym) ? ordering.to_sym : ordering
-        raise ConfigError, "commit must be :batch or :message (got #{commit.inspect})" unless COMMIT_MODES.include?(@commit_mode)
-        raise ConfigError, "ordering must be :partition, :key or :none (got #{ordering.inspect})" unless ORDERINGS.include?(@ordering)
-        positive_integer!(:concurrency, concurrency)
-        positive_integer!(:commit_threshold, commit_threshold)
-        positive_number!(:commit_interval, commit_interval)
-        positive_number!(:poll_timeout, poll_timeout)
-        positive_number!(:keepalive_interval, keepalive_interval)
-        raise ConfigError, "shutdown_timeout must be a non-negative number (got #{shutdown_timeout.inspect})" unless
-          shutdown_timeout.is_a?(Numeric) && shutdown_timeout >= 0
-        unless on_error == :raise || on_error == :skip || on_error.respond_to?(:call)
-          raise ConfigError, "on_error must be :raise, :skip or a callable taking (error, message) (got #{on_error.inspect})"
-        end
-        raise ConfigError, "spawn must respond to #call (a block runs as a concurrent task)" unless spawn.nil? || spawn.respond_to?(:call)
-        @max_queued = max_queued_records || 2 * concurrency
-        positive_integer!(:max_queued_records, @max_queued)
+      # An unknown option raises ConfigError (with a "did you mean" hint).
+      def initialize(topics, consumer: nil, **options)
+        # bootstrap_servers: and cluster: are arguments of Consumer.new, not options of its schema
+        own, consumer_options = Options.partition(options.except(:bootstrap_servers, :cluster), own: OPTIONS,
+          rest: [Consumer::OPTIONS, Cluster::OPTIONS])
+        consumer_options.merge!(options.slice(:bootstrap_servers, :cluster))
+        resolved = OPTIONS.resolve(own)
+        @commit_mode = resolved[:commit].to_sym
+        @ordering = resolved[:ordering].to_sym
+        concurrency = resolved[:concurrency]
+        @max_queued = resolved[:max_queued_records] || 2 * concurrency
         # small polls: `poll` serves partitions round-robin per call, so the queue fills evenly instead of one lane at a time
         @poll_batch = [[@max_queued / 8, 1].max, 500].min
-        @max_lane = max_lane_records || [@max_queued / 2, 1].max
-        positive_integer!(:max_lane_records, @max_lane)
-        @max_outstanding = max_outstanding_records || [DEFAULT_MAX_OUTSTANDING, 2 * @max_queued].max
-        positive_integer!(:max_outstanding_records, @max_outstanding)
-        @callbacks = {on_assigned: on_assigned, on_revoked: on_revoked, on_lost: on_lost}
-        @callbacks.each do |name, callback|
-          raise ConfigError, "#{name} must respond to #call" unless callback.nil? || callback.respond_to?(:call)
-        end
+        @max_lane = resolved[:max_lane_records] || [@max_queued / 2, 1].max
+        @max_outstanding = resolved[:max_outstanding_records] || [DEFAULT_MAX_OUTSTANDING, 2 * @max_queued].max
+        @callbacks = resolved.slice(:on_assigned, :on_revoked, :on_lost)
         @topics = topics
-        @on_error = on_error
-        {key_deserializer: key_deserializer, value_deserializer: value_deserializer}.each do |name, callable|
-          raise ConfigError, "#{name} must respond to #call (got #{callable.inspect})" unless callable.nil? || callable.respond_to?(:call)
-        end
-        @key_deserializer = key_deserializer
-        @value_deserializer = value_deserializer
-        @spawn = spawn
+        @on_error = resolved[:on_error]
+        @key_deserializer = resolved[:key_deserializer]
+        @value_deserializer = resolved[:value_deserializer]
+        @spawn = resolved[:spawn]
         @concurrency = concurrency
-        @shutdown_timeout = shutdown_timeout
-        @poll_timeout = poll_timeout
-        @keepalive_interval = keepalive_interval
-        @logger = logger
-        @policy = Processing::CommitPolicy.build(@commit_mode, interval: commit_interval, threshold: commit_threshold,
-          clock: clock)
+        @shutdown_timeout = resolved[:shutdown_timeout]
+        @poll_timeout = resolved[:poll_timeout]
+        @keepalive_interval = resolved[:keepalive_interval]
+        @logger = resolved[:logger]
+        @policy = Processing::CommitPolicy.build(@commit_mode, interval: resolved[:commit_interval],
+          threshold: resolved[:commit_threshold], clock: resolved[:clock])
         @consumer = build_consumer(consumer, consumer_options)
         # a poll that waits longer than max_poll_interval would itself make the member leave
         if (interval = @consumer.max_poll_interval)
           @poll_timeout = [@poll_timeout, interval / 4.0].min
           @keepalive_interval = [@keepalive_interval, interval / 4.0].min
         end
-        @revoke_timeout = revoke_timeout || (rebalance = @consumer.rebalance_timeout || 300
+        @revoke_timeout = resolved[:revoke_timeout] || (rebalance = @consumer.rebalance_timeout || 300
                                              [rebalance * 0.8, rebalance - 5].max)
         init_state
       end
@@ -310,14 +352,6 @@ module Async
         end
         options = {max_buffered_records: [4 * @max_queued, 1000].max}.merge(options)
         Consumer.new(**options, enable_auto_commit: false)
-      end
-
-      def positive_integer!(name, value)
-        raise ConfigError, "#{name} must be a positive Integer (got #{value.inspect})" unless value.is_a?(Integer) && value.positive?
-      end
-
-      def positive_number!(name, value)
-        raise ConfigError, "#{name} must be a positive number (got #{value.inspect})" unless value.is_a?(Numeric) && value.positive?
       end
 
       # ---- start and stop ----

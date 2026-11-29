@@ -34,12 +34,6 @@ module Async
           new(topic: topic, key: key, value: value, headers: pairs, timestamp: timestamp, partition: partition, size: size)
         end
 
-        def self.validate_topic!(topic)
-          unless topic.is_a?(String) && TopicPartition::TOPIC_NAME.match?(topic) && topic != "." && topic != ".."
-            raise ArgumentError, "invalid topic name #{topic.inspect} (1-249 characters of a-z A-Z 0-9 . _ -)"
-          end
-        end
-
         def self.serialize(name, serializer, value)
           return value if serializer.nil? || value.nil?
           serializer.call(value)
