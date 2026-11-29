@@ -305,7 +305,7 @@ module Async
         @topic = topic
         @partition = partition
         @offset = offset
-        entry = Errors.for_code(1)
+        entry = Errors.for_code(Errors::Code::OFFSET_OUT_OF_RANGE)
         super(entry.code, entry.name, "offset #{offset} is out of range for #{topic}-#{partition}#{detail && " (#{detail})"}",
           nil, retriable: false)
       end

@@ -501,8 +501,8 @@ module Async
               @known_topics << topic
               return info
             end
-            code = info ? info.error_code : 3
-            last_error = Errors.exception_for(code.zero? ? 5 : code, "topic #{topic.inspect} is not available")
+            code = info ? info.error_code : Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
+            last_error = Errors.exception_for(code.zero? ? Errors::Code::LEADER_NOT_AVAILABLE : code, "topic #{topic.inspect} is not available")
             raise last_error unless last_error.retriable?
           # Not `rescue Error` + transient?: a KafkaError raised by the refresh (even a retriable one) must propagate,
           # only transport failures are waited out here.
@@ -769,7 +769,7 @@ module Async
             request_refresh(@known_topics.to_a)
           end
           unless error.transient?
-            hint = error.respond_to?(:code) && error.code == 31 ? " (idempotence needs the IdempotentWrite permission; " \
+            hint = error.respond_to?(:code) && error.code == Errors::Code::CLUSTER_AUTHORIZATION_FAILED ? " (idempotence needs the IdempotentWrite permission; " \
               "pass idempotent: false to go without)" : ""
             return fatal!(self.class.fatal_error("InitProducerId failed: #{error.message}#{hint}", error))
           end

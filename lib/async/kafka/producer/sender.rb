@@ -14,16 +14,21 @@ module Async
       # leads, sends them in one Produce request (up to `max_in_flight` requests at a time, each in its own
       # child fiber) and decides what every answer means for each batch: delivered, retried or failed.
       class Sender
-        DUPLICATE_SEQUENCE_NUMBER = 46
-        OUT_OF_ORDER_SEQUENCE_NUMBER = 45
+        Code = Errors::Code
+        DUPLICATE_SEQUENCE_NUMBER = Code::DUPLICATE_SEQUENCE_NUMBER
+        OUT_OF_ORDER_SEQUENCE_NUMBER = Code::OUT_OF_ORDER_SEQUENCE_NUMBER
         # After these the producer id (or its epoch) is no good any more: reset it (see Producer).
-        RESET_CODES = [47, 59, 90].freeze # INVALID_PRODUCER_EPOCH, UNKNOWN_PRODUCER_ID, PRODUCER_FENCED
+        RESET_CODES = [Code::INVALID_PRODUCER_EPOCH, Code::UNKNOWN_PRODUCER_ID, Code::PRODUCER_FENCED].freeze
         # Errors that mean our idea of the partition leader is stale.
-        STALE_METADATA_CODES = [3, 5, 6, 8, 9, 74, 75, 100].freeze # UNKNOWN_TOPIC_OR_PARTITION ... UNKNOWN_TOPIC_ID
+        STALE_METADATA_CODES = [
+          Code::UNKNOWN_TOPIC_OR_PARTITION, Code::LEADER_NOT_AVAILABLE, Code::NOT_LEADER_OR_FOLLOWER,
+          Code::BROKER_NOT_AVAILABLE, Code::REPLICA_NOT_AVAILABLE, Code::FENCED_LEADER_EPOCH,
+          Code::UNKNOWN_LEADER_EPOCH, Code::UNKNOWN_TOPIC_ID
+        ].freeze
         # Retriable errors the broker answers after it may already have appended the batch, so resending without
-        # idempotence can duplicate it: NOT_ENOUGH_REPLICAS_AFTER_APPEND, REQUEST_TIMED_OUT.
-        AMBIGUOUS_CODES = [20, 7].freeze
-        UNKNOWN_SERVER_ERROR = -1
+        # idempotence can duplicate it.
+        AMBIGUOUS_CODES = [Code::NOT_ENOUGH_REPLICAS_AFTER_APPEND, Code::REQUEST_TIMED_OUT].freeze
+        UNKNOWN_SERVER_ERROR = Code::UNKNOWN_SERVER_ERROR
         PRODUCE = Protocol::Messages::ProduceRequest
 
         attr_reader :node_id

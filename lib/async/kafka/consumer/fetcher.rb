@@ -319,7 +319,7 @@ module Async
           code = data.error_code
           if code.zero?
             accept(state, entry, data)
-          elsif code == 1
+          elsif code == Errors::Code::OFFSET_OUT_OF_RANGE
             out_of_range(state, data)
           else
             error = Errors.exception_for(code,
@@ -494,11 +494,11 @@ module Async
 
         def report_unavailable(state, info, part, now)
           return if now - state.unavailable_since < @settings.metadata_wait || state.error
-          code = if info.nil? || !info.error_code.zero? then (info && info.error_code) || 3
-          elsif part.nil? then 3
-          else 5
+          code = if info.nil? || !info.error_code.zero? then (info && info.error_code) || Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
+          elsif part.nil? then Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
+          else Errors::Code::LEADER_NOT_AVAILABLE
           end
-          code = 3 if code.zero?
+          code = Errors::Code::UNKNOWN_TOPIC_OR_PARTITION if code.zero?
           state.error = Errors.exception_for(code, "#{state} is not available (no leader after " \
             "#{@settings.metadata_wait}s; does the topic exist? the consumer never auto-creates topics)")
           state.unavailable_since = now
@@ -610,13 +610,13 @@ module Async
             # A position() lookup may have resolved the partition while this reset was on the wire: keep its answer.
             next unless state.current?(token) && state.position.nil?
             answer = answers[state.tp]
-            code = answer ? answer.error_code : 3
+            code = answer ? answer.error_code : Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
             if code.zero? && answer.offset >= 0
               state.position = state.fetch_offset = answer.offset
               state.error_count = 0
               state.backoff_until = 0
             else
-              error = Errors.exception_for(code.zero? ? 78 : code, "ListOffsets (offset reset) for #{state}")
+              error = Errors.exception_for(code.zero? ? Errors::Code::OFFSET_NOT_AVAILABLE : code, "ListOffsets (offset reset) for #{state}")
               fail_partition(state, token, error, sent_at)
             end
           end

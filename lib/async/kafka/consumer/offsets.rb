@@ -101,7 +101,7 @@ module Async
               targets.each do |tp|
                 answer = answers[tp]
                 if answer.nil?
-                  last_error = Errors.exception_for(3, "ListOffsets for #{tp.join("-")}: the broker did not answer for it")
+                  last_error = Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "ListOffsets for #{tp.join("-")}: the broker did not answer for it")
                 elsif answer.error_code.zero?
                   results[tp] = answer
                   pending.delete(tp)

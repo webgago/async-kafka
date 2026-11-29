@@ -153,7 +153,7 @@ module Async
 
       def broker(node_id)
         metadata.brokers.fetch(node_id) do
-          raise Errors.exception_for(8, "node #{node_id} is not in the cluster metadata")
+          raise Errors.exception_for(Errors::Code::BROKER_NOT_AVAILABLE, "node #{node_id} is not in the cluster metadata")
         end
       end
 
@@ -163,14 +163,14 @@ module Async
         snapshot = metadata
         what = "#{topic_name}-#{partition}"
         topic = snapshot.topics[topic_name] or
-          raise Errors.exception_for(3, "topic #{topic_name.inspect} is not in the cached metadata")
+          raise Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "topic #{topic_name.inspect} is not in the cached metadata")
         Errors.raise_for(topic.error_code, "topic #{topic_name.inspect}")
-        info = topic.partition(partition) or raise Errors.exception_for(3, "partition #{what} does not exist")
+        info = topic.partition(partition) or raise Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "partition #{what} does not exist")
         unless info.leader?
-          raise Errors.exception_for(info.error_code.zero? ? 5 : info.error_code, "partition #{what} has no leader")
+          raise Errors.exception_for(info.error_code.zero? ? Errors::Code::LEADER_NOT_AVAILABLE : info.error_code, "partition #{what} has no leader")
         end
         snapshot.brokers.fetch(info.leader) do
-          raise Errors.exception_for(8, "leader #{info.leader} of #{what} is not in the cluster metadata")
+          raise Errors.exception_for(Errors::Code::BROKER_NOT_AVAILABLE, "leader #{info.leader} of #{what} is not in the cluster metadata")
         end
       end
 

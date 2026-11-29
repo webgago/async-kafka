@@ -13,19 +13,20 @@ module Async
       module Group
         # Protocol error codes the group code reacts to.
         module Codes
-          REQUEST_TIMED_OUT = 7
-          COORDINATOR_LOAD_IN_PROGRESS = 14
-          COORDINATOR_NOT_AVAILABLE = 15
-          NOT_COORDINATOR = 16
-          ILLEGAL_GENERATION = 22
-          INCONSISTENT_GROUP_PROTOCOL = 23
-          INVALID_TOPIC_EXCEPTION = 17
-          TOPIC_AUTHORIZATION_FAILED = 29
-          UNKNOWN_MEMBER_ID = 25
-          REBALANCE_IN_PROGRESS = 27
-          UNSTABLE_OFFSET_COMMIT = 88
-          FENCED_INSTANCE_ID = 82
-          MEMBER_ID_REQUIRED = 79
+          REQUEST_TIMED_OUT = Errors::Code::REQUEST_TIMED_OUT
+          BROKER_NOT_AVAILABLE = Errors::Code::BROKER_NOT_AVAILABLE
+          COORDINATOR_LOAD_IN_PROGRESS = Errors::Code::COORDINATOR_LOAD_IN_PROGRESS
+          COORDINATOR_NOT_AVAILABLE = Errors::Code::COORDINATOR_NOT_AVAILABLE
+          NOT_COORDINATOR = Errors::Code::NOT_COORDINATOR
+          ILLEGAL_GENERATION = Errors::Code::ILLEGAL_GENERATION
+          INCONSISTENT_GROUP_PROTOCOL = Errors::Code::INCONSISTENT_GROUP_PROTOCOL
+          INVALID_TOPIC_EXCEPTION = Errors::Code::INVALID_TOPIC_EXCEPTION
+          TOPIC_AUTHORIZATION_FAILED = Errors::Code::TOPIC_AUTHORIZATION_FAILED
+          UNKNOWN_MEMBER_ID = Errors::Code::UNKNOWN_MEMBER_ID
+          REBALANCE_IN_PROGRESS = Errors::Code::REBALANCE_IN_PROGRESS
+          UNSTABLE_OFFSET_COMMIT = Errors::Code::UNSTABLE_OFFSET_COMMIT
+          FENCED_INSTANCE_ID = Errors::Code::FENCED_INSTANCE_ID
+          MEMBER_ID_REQUIRED = Errors::Code::MEMBER_ID_REQUIRED
 
           def self.fence_message(group_id, instance_id)
             "group #{group_id.inspect}: the group instance id #{instance_id.inspect} is used by another consumer, " \
@@ -156,7 +157,7 @@ module Async
             @connection = begin
               @cluster.connection(node, purpose: :group, owner: self)
             rescue KafkaError => e
-              raise unless e.code == 8 # the node is not in the metadata we have: refresh once
+              raise unless e.code == Codes::BROKER_NOT_AVAILABLE # the node is not in the metadata we have: refresh once
               @cluster.refresh_metadata!(force: true)
               @cluster.connection(node, purpose: :group, owner: self)
             end
@@ -232,7 +233,7 @@ module Async
 
           def coordinator_from(response, version)
             entry = version >= 4 ? response.coordinators.find {|c| c.key == @group_id} : response
-            raise Errors.exception_for(15, "FindCoordinator for group #{@group_id.inspect}: no answer for the group") unless entry
+            raise Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE, "FindCoordinator for group #{@group_id.inspect}: no answer for the group") unless entry
             code = entry.error_code
             Errors.raise_for(code, "FindCoordinator for group #{@group_id.inspect}")
             entry.node_id

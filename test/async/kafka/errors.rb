@@ -154,3 +154,18 @@ describe "Async::Kafka grouping errors" do
     expect(AKE::ConfigError.new("x")).not.to be_a(ArgumentError)
   end
 end
+
+describe "Async::Kafka::Errors::Code" do
+  it "has one named constant per table entry, with the entry's code" do
+    AKE::Errors::ENTRIES.each do |entry|
+      expect(AKE::Errors::Code.const_get(entry.name)).to be == entry.code
+    end
+    expect(AKE::Errors::Code.constants.size).to be == AKE::Errors::ENTRIES.size
+  end
+
+  it "names the codes the client reacts to" do
+    expect(AKE::Errors::Code::NOT_COORDINATOR).to be == 16
+    expect(AKE::Errors::Code::UNKNOWN_SERVER_ERROR).to be == -1
+    expect(AKE::Errors::Code::NONE).to be == 0
+  end
+end

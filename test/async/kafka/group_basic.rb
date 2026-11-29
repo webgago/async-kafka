@@ -297,7 +297,7 @@ describe "Async::Kafka::Consumer groups: membership" do
              {group_id: "g", max_poll_interval: 0}]
       bad.each do |options|
         error = ct_outcome {CK::Consumer.new(bootstrap_servers: "127.0.0.1:1", **options)}
-        expect(error).to be_a(ArgumentError)
+        expect(error).to be_a(CK::ConfigError)
       end
       consumer = CK::Consumer.new(bootstrap_servers: "127.0.0.1:1", group_id: "g", max_poll_interval: nil)
       expect(consumer.group_state).to be == :unjoined
