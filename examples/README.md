@@ -74,5 +74,4 @@ docker compose -f examples/docker-compose.yml down -v          # stops the broke
 * Ctrl-C raises `Interrupt` in the reactor: the consumer and the processor shut down gracefully (handlers finish,
   offsets are committed, the group is left) and the scripts rescue the `Interrupt` outside `Sync`. They also turn
   SIGTERM into an `Interrupt`, because Ruby's default SIGTERM exits without that shutdown.
-* `support.rb` holds the bootstrap address and a `create_topics` helper built on the low-level
-  `Cluster#request`; the gem has no admin API yet.
+* `support.rb` holds the bootstrap address and a `create_topics` helper built on `Async::Kafka::Admin`.
