@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -18,3 +19,39 @@ jobs:
           ruby-version: ${{ matrix.ruby }}
           bundler-cache: true
       - run: bundle exec sus
+
+  integration:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BUNDLE_WITH: runner
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Start the Kafka broker
+        run: docker compose up -d
+      - name: Wait for the broker
+        run: |
+          for i in $(seq 1 45); do
+            if docker compose exec -T kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1; then
+              echo "broker ready after ~$((i * 2))s"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "broker did not become ready in 90s" >&2
+          docker compose logs kafka
+          exit 1
+      - name: Integration tests
+        run: KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration
+      - name: Broker logs
+        if: failure()
+        run: docker compose logs kafka
+      - name: Stop the broker
+        if: always()
+        run: docker compose down -v

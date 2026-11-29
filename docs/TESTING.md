@@ -19,6 +19,10 @@ bundle exec rake test:integration  # sets KAFKA_BOOTSTRAP=localhost:9092 if unse
 docker compose down -v
 ```
 
+CI runs these integration tests automatically on pushes to `main` (not on pull requests), against the broker from
+the repo's `docker-compose.yml`, with `KAFKA_CONTAINER` set and the `runner` bundler group enabled; see
+`.github/workflows/test.yaml`.
+
 Any broker works (`KAFKA_BOOTSTRAP=host:port`); the tests create the 3-partition topic `async-kafka-it`
 (`KAFKA_TEST_TOPIC` to rename) themselves and assume the broker advertises `localhost:9092`.
 
