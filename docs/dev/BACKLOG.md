@@ -135,7 +135,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 - **What:** Only `none` and `gzip` are registered. A user can register other codecs (`Compression.register`) with a gem
   of their choice; the library ships none and reading a batch with an unregistered codec fails.
 - **Evidence:** `record_batch/compression.rb:100-101` (registry), `:13-25` (registration example), `:34` (`KNOWN_IDS`).
-- **Origin:** PLAN milestone 8 ("Compression codecs ... remain"), HANDOFF 5.6.
+- **Origin:** PLAN milestone 8 ("Compression codecs ... remain"), the 2026-11 handoff (section 5.6).
 - **Known / not known:** See B-44 for the unverified framing and gem questions.
 - **Repro:** n/a.
 
@@ -236,10 +236,10 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 - **Status:** PARTIAL
 - **What:** `Dispatcher#ensure_senders` creates one sender (one fiber) per leader node id and only stops them when the
   producer stops; a long-running producer on a cluster that keeps replacing broker ids slowly accumulates idle sender
-  fibers. The HANDOFF suggested removing empty leader buckets and stopping senders without partitions or in-flight
+  fibers. The earlier handoff suggested removing empty leader buckets and stopping senders without partitions or in-flight
   requests.
 - **Evidence:** `producer/dispatcher.rb:45,95,107,128-131` (`@senders` is only added to at 130).
-- **Origin:** HANDOFF 5.3 (a bot comment on PR #5 that was merged unfixed).
+- **Origin:** the 2026-11 handoff (section 5.3) (a bot comment on PR #5 that was merged unfixed).
 - **Known / not known:** Known: no code removes an entry. Not known: the real-world growth rate.
 - **Repro:** n/a.
 
@@ -261,7 +261,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
   more as "our leader is stale" and requests a metadata refresh with the retry; whether that covers every case (and the
   consumer side) was not reviewed.
 - **Evidence:** `producer/sender.rb:23-28` (`STALE_METADATA_CODES`), `:250` (use in `handle_partition`).
-- **Origin:** HANDOFF 5.3.
+- **Origin:** the 2026-11 handoff (section 5.3).
 - **Known / not known:** Known: handling exists. Not known: whether it is complete; the lead is "probably look at how the
   producer reacts to NOT_LEADER responses and metadata that names a stale leader" (the earlier handoff's words).
 - **Repro:** n/a.
@@ -409,7 +409,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
   recalled, a failing lookup redialling after a consumer closed until `api_timeout`.
 - **Evidence:** `producer/accumulator.rb:532`, `connection.rb:538`, `docs/SECURITY.md:114-120`; the others were not
   re-checked.
-- **Origin:** HANDOFF 5.4.
+- **Origin:** the 2026-11 handoff (section 5.4).
 - **Known / not known:** Not re-verified: the in-flight window, gzip trailing bytes, the commit and lookup limits.
 - **Repro:** n/a.
 
@@ -539,7 +539,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
   `examples/` (eight numbered scripts, `consume.rb`, `consume_standalone.rb`); the examples were never run against a
   broker as part of an automated check.
 - **Evidence:** `.github/workflows/test.yaml:10-21,23-61`; `Rakefile:13,30,39`; `examples/README.md:23-34`.
-- **Origin:** HANDOFF 5.2 and 5.6.
+- **Origin:** the 2026-11 handoff (sections 5.2 and 5.6).
 - **Known / not known:** Not known: whether all examples still run against 4.0.0 after PRs #20 to #34 (they use `Admin`,
   `TopicPartition`, the one-argument handler contract).
 - **Repro:** n/a.
@@ -562,8 +562,8 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 - **What:** A broker started from `examples/docker-compose.yml` lacks `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000`, so
   the dead-member test in `consumer_groups.rb` and the two crash tests in `processing.rb` (session timeouts of 3 to
   4 s) fail with `INVALID_SESSION_TIMEOUT`. The root `docker-compose.yml` is the one the tests need.
-- **Evidence:** `docker-compose.yml:21-22`, `examples/docker-compose.yml` (no such setting), `test/integration/consumer_groups.rb:385`,
-  `docs/TESTING.md:34-36`.
+- **Evidence:** `docker-compose.yml:21-22`, `examples/docker-compose.yml` (no such setting),
+  `test/integration/consumer_groups.rb:385`, `docs/TESTING.md:34-36`.
 - **Origin:** investigation of 2026-11 (INVESTIGATIONS section 3).
 - **Known / not known:** Known and verified with a temporary broker. Not known: the full pass totals on the misconfigured
   broker (output was truncated).
@@ -577,7 +577,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 - **What:** The design targets Kafka 3.x and 4.x with per-broker version negotiation, but everything was exercised against
   4.0.0 only: the CI broker, the integration suites and the schema codegen (`KAFKA_TAG` default).
 - **Evidence:** `docker-compose.yml:6`, `protocol/codegen/apis.rb:34`, `tasks/kafka_schemas.rake:7`, `versions.rb:11-16`.
-- **Origin:** PLAN section 1 (decisions); HANDOFF audit.
+- **Origin:** PLAN section 1 (decisions); an audit of the earlier handoff.
 - **Known / not known:** Known: `BrokerVersions` and the unit tests cover negotiation against older version ranges in the
   fake broker. Not known: behaviour against a real 3.x broker.
 - **Repro:** n/a.
