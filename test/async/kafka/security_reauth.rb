@@ -123,6 +123,69 @@ describe "Async::Kafka re-authentication (KIP-368)" do
     end
   end
 
+  def held_drain_broker(delay, lifetime_ms: 500, enforce: true, &block)
+    reauth_broker(lifetime_ms: lifetime_ms, enforce: enforce) do |broker|
+      slow_seen = false
+      broker.on(3) do |request|
+        if request.message.topics.to_a.map(&:name) == ["slow"] && !slow_seen
+          slow_seen = true
+          next FakeBroker::Delay.new(delay, nil) # the drain waits for this request
+        end
+        broker.send(:metadata, request)
+      end
+      block.call(broker)
+    end
+  end
+
+  def one_way(marker) = AKS::Protocol::Messages::ProduceRequest.new(acks: 0, timeout_ms: marker)
+
+  it "replays one-way (acks=0) requests parked behind a re-authentication drain in arrival order" do
+    held_drain_broker(0.35) do |broker|
+      conn = reauth_connection(broker, mechanism: :plain).connect
+      sleep 0.2
+      slow = Async::Task.current.async {conn.request(sec_metadata_request("slow")).topics.size}
+      expect(sec_until(2) {conn.reauthenticating?}).to be == true
+      parked = Array.new(10) do |i|
+        task = Async::Task.current.async {conn.request(one_way(100 + i), response: false)}
+        sleep 0.002 # arrival order = spawn order
+        task
+      end
+      expect(sec_until(1) {conn.reauthenticating?}).to be == true
+      expect(broker.requests_for(0)).to be == [] # nothing went out during the drain
+      expect(slow.wait).to be == 1
+      expect(parked.map(&:wait)).to be == [nil] * 10
+      expect(sec_until(2) {broker.requests_for(0).size == 10}).to be == true # (the broker reads them asynchronously)
+      requests = broker.requests
+      handshake = requests.select {|r| r.api_key == 17}.last
+      after = requests.drop(requests.index(handshake))
+      expect(after.first(2).map(&:api_key)).to be == [17, 36]
+      expect(after.drop(2).select {|r| r.api_key == 0}.map {|r| r.message.timeout_ms}).to be == (100...110).to_a
+      expect(conn.reauthenticating?).to be == false
+      expect(conn.closed?).to be == false
+      conn.close
+    end
+  end
+
+  it "leaves a one-way request unsent, without closing the connection, when its budget runs out parked behind a drain" do
+    held_drain_broker(1.5, enforce: false) do |broker|
+      conn = reauth_connection(broker, mechanism: :plain).connect
+      slow = Async::Task.current.async {conn.request(sec_metadata_request("slow"))}
+      expect(sec_until(3) {conn.reauthenticating?}).to be == true
+      started = sec_now
+      outcome = sec_outcome {conn.request(one_way(777), response: false, budget: 0.1)}
+      expect(outcome).to be_a(AKS::RequestTimeoutError)
+      expect(outcome.request_sent?).to be == false
+      expect(sec_now - started).to be < 0.6
+      expect(conn.closed?).to be == false # nothing was sent: the connection is left alone
+      expect(slow.wait.topics.size).to be == 1 # the drained request still completes
+      expect(sec_outcome {conn.request(sec_metadata_request("q"), budget: 2)}).to be_a(AKS::Protocol::Messages::MetadataResponse)
+      expect(sec_outcome {conn.request(one_way(778), response: false, budget: 2)}).to be == nil
+      conn.request(sec_metadata_request("sync")) # a response-bearing round trip: earlier writes have been read
+      expect(broker.requests_for(0).map {|r| r.message.timeout_ms}).to be == [778] # the expired one never goes out
+      conn.close
+    end
+  end
+
   it "keeps arrival order for requests that arrive while the replay is running" do
     reauth_broker(lifetime_ms: 300) do |broker|
       conn = reauth_connection(broker, mechanism: :plain).connect
