@@ -1,7 +1,7 @@
 # async-kafka handoff
 
-Snapshot: 2026-11-29, `main` at `c2a92ba` (merge of PR #15) plus the pull request that brought this version of the
-file. Pull requests #1 to #10 and #12 to #15 are merged (#11 was never used) and none are open. This document is for
+Snapshot: 2026-11-29, `main` at `7f8df84` (merge of PR #17) plus the pull request that brought this version of the
+file. Pull requests #1 to #10 and #12 to #17 are merged (#11 was never used) and none are open. This document is for
 whoever picks the project up next (a person or another agent): what exists, how it was built and reviewed, what is
 still open, and what to be careful about. Read `docs/PLAN.md` for the design decisions and per-milestone notes,
 `README.md` for the user-facing documentation, and `CHANGELOG.md` for the behaviour changes; this file does not repeat
@@ -24,7 +24,8 @@ backpressure) with the runner integration; TLS and SASL (PLAIN, SCRAM, OAUTHBEAR
 Not built: compression codecs for snappy, lz4 and zstd (the plug-in registry exists), KIP-848 (new group protocol),
 cooperative-sticky rebalancing, transactions (producer side), admin API. See `docs/PLAN.md` sections 6 and 7.
 
-Size: about 100 files under `lib/` and about 75 under `test/`; 1,222 unit tests at `c2a92ba`. The version in
+Size: about 100 files under `lib/` and about 75 under `test/`; 1,222 unit tests at `7f8df84` (the last change to
+`lib/` or `test/` was #15; #16 and #17 changed docs, packaging and examples only). The version in
 `lib/async/kafka/version.rb` is still `0.0.1` and nothing has been published.
 
 Licensing: the code is MIT (`LICENSE`). The generated message codecs and the error-code table derive from Apache
@@ -82,6 +83,8 @@ by smaller pull requests on top of `main`:
 | #13 | Each Producer and consumer fetcher owns its Produce/Fetch connections on a shared Cluster |
 | #14 | Secrets kept out of YAML, `as_json` and Marshal dumps; more credential-leak coverage |
 | #15 | The public `batch_sealed` partitioner hook removed; sticky partitioning kept internally |
+| #16 | Release readiness: Apache-2.0 text shipped in the gem, `CHANGELOG.md`, handoff refreshed |
+| #17 | Runnable examples against a dockerized Kafka (`examples/`: seven numbered scripts, a README and its own `docker-compose.yml`); the owner's own work, not part of the review loop |
 
 Merge commits (not squash) were used throughout. Every PR was reviewed by the ChatGPT Codex connector first and then by
 GitHub Copilot over about twenty rounds; over a hundred real defects were found and fixed, each with a regression
@@ -142,27 +145,32 @@ test that fails without its fix. Findings judged invalid or accepted as limits g
 
 ### 5.1 Housekeeping
 
-- **Local `main`** may be behind `origin/main`; bringing it up to date is a fast-forward.
+- **Local `main`** equalled `origin/main` after the cleanup of 2026-11-29; after later merges it may be behind, and
+  bringing it up to date is a fast-forward.
 - **Branches.** Everything merged is still on GitHub as a branch: `handoff-doc`, `s2-security`, `s3-teardown`,
-  `remove-batch-sealed` and the branch of the pull request that brought this file. They can be deleted on GitHub
-  (deleting a remote branch needs the owner's say-so). The worktrees and local branches for them are throwaway and can
-  be removed with `git worktree remove` and `git branch -d` once the pull requests are merged.
+  `remove-batch-sealed`, `release-prep`, `examples` and the branch of the pull request that brought this file. They can
+  be deleted on GitHub (deleting a remote branch needs the owner's say-so). The worktrees and local branches left over
+  from the review work were removed with `git worktree remove` and `git branch -d`; the only worktree besides the
+  primary checkout at this snapshot is `.worktrees/examples`, which belongs to the owner's own work (#17).
 - **Archive.** The original gated reproduction tests from the review loop (53 files) and a git bundle of the branches
   `verify2-a..d` and `verify3-a..d` are in `/Users/antonsozontov/Work/OpenSource/async-kafka-review-archive/`
   (outside the repository, with a README). Everything of value from them is in the normal test suite.
 - **Docker.** No containers, volumes or networks from this project are left; the other Compose stacks on that machine
-  are not ours.
+  are not ours. The examples (#17) have their own broker definition, `examples/docker-compose.yml`, which also binds
+  loopback port 9092 by default (set `KAFKA_PORT` to avoid a clash with the test broker).
 - The review-loop notes and verdicts from the build session are in a temporary session scratchpad that can
   disappear; the important content is in this file, `CHANGELOG.md` and the pull-request threads.
 
 ### 5.2 Validation against a real broker
 
-Run on 2026-11-29 against `apache/kafka:4.0.0` at `main` `41357d0`, one container at a time: the main integration suite
-56 of 56, the restart suite (broker restarted mid-test) 10/10, 12/12, 9/9 and 11/11, and the TLS/SASL suite 20 of 20.
-That also validated the Compose `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000` setting and the `processed > 0` assertion in
-`test/integration/processing.rb`. **Not re-run since:** #13 (per-client Produce/Fetch connections), #14 and #15 (hook
-removal) changed producer and consumer internals after that run, and only the unit suite and fake broker cover them.
-Re-run the three suites before a release.
+Run twice on 2026-11-29 against `apache/kafka:4.0.0`, one container at a time. First at `main` `41357d0`, then again at
+`bd93529` after #13 (per-client Produce/Fetch connections), #14 and #15 (hook removal) had changed producer and consumer
+internals. Both runs gave the same result: the main integration suite 56 of 56 (835 assertions), the restart suite
+(broker restarted mid-test) 10/10, 12/12, 9/9 and 11/11, and the TLS/SASL suite 20 of 20 (3,105 assertions in the second
+run), all exiting cleanly. That also validated the Compose `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000` setting and the
+`processed > 0` assertion in `test/integration/processing.rb`. The examples added in #17 are not part of any suite and
+were not run against a broker as part of this work. Re-run the suites after any later change to producer, consumer or
+connection code.
 
 ### 5.3 Open leads from the reviews
 
@@ -198,9 +206,10 @@ Everything that became stricter during review, and the removal of the `batch_sea
 
 ### 5.6 Suggested next steps, in order
 
-1. Merge the pull request that brought this file, then delete the throwaway worktrees, local branches and (with the
-   owner's say-so) the merged remote branches.
-2. Re-run the Docker integration suites on the current `main` (5.2).
+1. Merge the pull request that brought this file, then delete the throwaway local branch and (with the owner's
+   say-so) the merged remote branches.
+2. Run the examples in `examples/` end to end against a real broker once (see `examples/README.md`); they are covered
+   by neither CI nor the integration suites, and `CHANGELOG.md` does not mention them yet.
 3. Close the two open leads in 5.3 if they matter for your use.
 4. Decide the version (`0.0.1` today, `0.1.0` is the natural first release), then prepare publishing.
 5. Add the missing compression codecs (snappy with Xerial framing, lz4, zstd), then KIP-848 (milestone 9) and
