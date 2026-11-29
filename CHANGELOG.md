@@ -27,7 +27,8 @@ All notable changes to this project are recorded here. The format follows
 
 - **Metadata.** `Cluster#metadata_tracker`: one `Cluster::MetadataTracker` per cluster that owns the age of each
   topic, `stale!` marks that return an epoch to wait for, and a single coalescing background refresher with backoff.
-  Producer, consumer and group member do not use it yet.
+  The producer uses it for all its metadata refreshing (periodic renewal, retry of failed sends, waiting for new
+  topics); consumer and group member do not use it yet.
 
 ### Removed
 

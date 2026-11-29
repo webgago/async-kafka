@@ -748,10 +748,10 @@ describe "Async::Kafka::Producer refresh requests" do
       sent_at = clock.now
       clock.now = 101.0
       before = broker.requests_for(3).size # produce fetched the metadata of a and b itself
-      producer.request_refresh(["a"])
+      producer.stale_metadata(["a"])
       expect(pt_until {broker.requests_for(3).size == before + 1}).to be == true
       expect(metadata_topics(broker).last).to be == ["a"]
-      producer.request_refresh(["b"], sent_at: sent_at) # b's request was sent before a's refresh began
+      producer.stale_metadata(["b"], sent_at: sent_at) # b's request was sent before a's refresh began
       expect(pt_until {broker.requests_for(3).size == before + 2}).to be == true
       expect(metadata_topics(broker).last).to be == ["b"]
     end
@@ -764,9 +764,9 @@ describe "Async::Kafka::Producer refresh requests" do
       sent_at = clock.now
       clock.now = 101.0
       before = broker.requests_for(3).size
-      producer.request_refresh(["a"])
+      producer.stale_metadata(["a"])
       expect(pt_until {broker.requests_for(3).size == before + 1}).to be == true
-      producer.request_refresh(["a"], sent_at: sent_at)
+      producer.stale_metadata(["a"], sent_at: sent_at)
       sleep 0.1
       expect(broker.requests_for(3).size).to be == before + 1
     end
@@ -795,11 +795,12 @@ describe "Async::Kafka::Producer refresh requests" do
       sent_at = clock.now
       clock.now = 101.0
       state = failing_refreshes(producer)
-      producer.request_refresh(["a"])
-      expect(pt_until {state[:calls] == 1 && producer.instance_variable_get(:@refresh_task).nil?}).to be == true
+      producer.stale_metadata(["a"])
+      expect(pt_until {state[:calls] == 1 && !producer.cluster.metadata_tracker.refreshing?}).to be == true
       state[:failing] = false
+      clock.now = 102.0 # the tracker's retry backoff is measured on the (frozen) clock
       before = broker.requests_for(3).size
-      producer.request_refresh(["a"], sent_at: sent_at) # sent before the failed refresh began: no metadata came of it
+      producer.stale_metadata(["a"], sent_at: sent_at) # sent before the failed refresh began: no metadata came of it
       expect(pt_until {broker.requests_for(3).size == before + 1}).to be == true
     end
   end
@@ -812,13 +813,13 @@ describe "Async::Kafka::Producer refresh requests" do
       clock.now = 101.0
       gate = Async::Condition.new
       state = failing_refreshes(producer, gate: gate)
-      producer.request_refresh(["a"])
+      producer.stale_metadata(["a"])
       expect(pt_until {state[:calls] == 1}).to be == true
-      producer.request_refresh(["a"], sent_at: sent_at) # covered by the refresh in flight, as far as anyone knows
+      producer.stale_metadata(["a"], sent_at: sent_at) # covered by the refresh in flight, as far as anyone knows
       state[:failing] = false
       before = broker.requests_for(3).size
       gate.signal # the refresh fails; its backoff is measured on the (frozen) producer clock
-      expect(pt_until {producer.instance_variable_get(:@refresh_task).nil?}).to be == true
+      expect(pt_until {!producer.cluster.metadata_tracker.refreshing?}).to be == true
       sleep 0.1
       expect(broker.requests_for(3).size).to be == before # gated by the retry backoff
       clock.now = 102.0
@@ -986,6 +987,30 @@ describe "Async::Kafka::Producer metadata refresh with a failing socket_factory"
     end
   end
 end
+end
+
+describe "Async::Kafka::Producer with old metadata" do
+  it "sends to a known topic while the periodic metadata refresh is stuck (no stall every metadata_max_age)" do
+    pt_run(topics: {"t" => 1}, idempotent: false, metadata_max_age: 0.2, metadata_min_age: 0) do |producer, broker|
+      producer.produce("t", "warm").wait(timeout: 3)
+      broker.on(3) {FakeBroker::Hang.new}
+      sleep 0.4 # the cached metadata is now older than metadata_max_age; its renewal hangs
+      started = pt_now
+      expect(producer.produce("t", "after").wait(timeout: 3)).to be_a(PK::DeliveryReport)
+      expect(pt_now - started).to be < 0.5
+    end
+  end
+
+  it "watches the topics it uses and stops when it is closed" do
+    FakeBroker.run(topics: {"t" => 1}) do |broker|
+      producer = PK::Producer.new(bootstrap_servers: broker.address, **pt_options(idempotent: false))
+      tracker = producer.cluster.metadata_tracker
+      producer.produce("t", "v").wait(timeout: 3)
+      expect(tracker.watched).to be == ["t"]
+      producer.close(flush: false)
+      expect(tracker.watched).to be == []
+    end
+  end
 end
 
 describe "Async::Kafka::Producer background metadata renewal" do

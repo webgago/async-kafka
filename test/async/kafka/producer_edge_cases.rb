@@ -244,9 +244,9 @@ describe "Async::Kafka::Producer background metadata refresh" do
         calls += 1
         raise PK::ConnectionError, "immediate failure"
       end
-      producer.request_refresh(["t"])
+      producer.stale_metadata(["t"])
       expect(pt_until {calls >= 1}).to be == true
-      producer.request_refresh(["t"])
+      producer.stale_metadata(["t"])
       expect(pt_until {calls >= 2}).to be == true # a finished task must not suppress the next refresh
     end
   end
