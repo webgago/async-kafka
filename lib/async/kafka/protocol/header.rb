@@ -117,9 +117,7 @@ module Async
         def self.prefix(size) = [size].pack("l>")
 
         def self.frame(payload)
-          # Encoder output is already binary; only other encodings need the (copying) conversion.
-          payload = payload.b unless payload.encoding == Encoding::BINARY
-          prefix(payload.bytesize) << payload
+          prefix(payload.bytesize) << payload.b
         end
 
         # Splits one complete frame off the front of `buffer`. Returns [payload, rest], or nil if

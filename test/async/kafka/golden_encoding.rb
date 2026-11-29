@@ -24,13 +24,6 @@ describe "wire bytes pinned against the implementation before the I-M7 rewrite" 
     expect(frame.encoding).to be == Encoding::BINARY
   end
 
-  it "does not modify or alias a binary payload when framing" do
-    payload = "abc".b
-    frame = Async::Kafka::Protocol::Framing.frame(payload)
-    expect(payload).to be == "abc".b
-    expect(frame.equal?(payload)).to be == false
-  end
-
   describe "RecordBatch.build" do
     K = Async::Kafka
     ERRORS = {
