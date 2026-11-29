@@ -225,7 +225,7 @@ if ENV["KAFKA_BOOTSTRAP"]
         handles = workers.flat_map(&:wait)
         reports = handles.map {|h| h.wait(timeout: 60)}
         elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-        resets = producer.idempotence.resets_total
+        resets = producer.instance_variable_get(:@idempotence).resets_total
         producer.close
       end
       total = fibers * per_fiber
@@ -303,7 +303,7 @@ if ENV["KAFKA_BOOTSTRAP"]
             sleep 0.005
           end
           reports = handles.map {|h| h.wait(timeout: 80)}
-          resets = producer.idempotence.resets_total
+          resets = producer.instance_variable_get(:@idempotence).resets_total
           producer.close
         end
         restarter.join

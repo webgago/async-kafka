@@ -267,7 +267,7 @@ describe "Async::Kafka::Producer delivery callbacks" do
       sleep 0.1
       closer.stop # e.g. an outer timeout cancels the closer
       producer.close # later close calls return at once because the shutdown is marked done
-      expect(producer.cluster.closed?).to be == true
+      expect(pt_cluster(producer).closed?).to be == true
     end
   end
 end
@@ -300,16 +300,16 @@ describe "Async::Kafka::Producer background metadata refresh" do
   it "keeps refreshing after an attempt that fails before its first suspension" do
     pt_run(topics: {"t" => 1}, idempotent: false) do |producer|
       producer.produce_sync("t", "warm", timeout: 3)
-      cluster = producer.instance_variable_get(:@cluster)
+      cluster = pt_cluster(producer)
       calls = 0
       # Raises at once: the child task ends (and runs its ensure) before Task#async returns to start_refresh.
       cluster.define_singleton_method(:refresh_metadata!) do |**|
         calls += 1
         raise PK::ConnectionError, "immediate failure"
       end
-      producer.stale_metadata(["t"])
+      pt_dispatcher(producer).stale_metadata(["t"])
       expect(pt_until {calls >= 1}).to be == true
-      producer.stale_metadata(["t"])
+      pt_dispatcher(producer).stale_metadata(["t"])
       expect(pt_until {calls >= 2}).to be == true # a finished task must not suppress the next refresh
     end
   end

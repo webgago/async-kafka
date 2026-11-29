@@ -276,22 +276,25 @@ end
 describe "Async::Kafka::Producer::Sender acknowledgements" do
   PartitionResult = Struct.new(:error_code, :base_offset, :log_append_time_ms, :error_message) unless defined?(PartitionResult)
 
+  def sender_config_options
+    {acks: -1, idempotent: true, linger: 0.01, max_batch_bytes: 1_000_000, max_message_bytes: nil,
+     max_buffered_records: 100, max_buffered_bytes: 1_000_000, max_request_bytes: 1_000_000, retries: 1000,
+     delivery_timeout: 120, request_timeout: 30, compression: :none, partitioner: nil, max_in_flight: 5,
+     retry_backoff: 0.01, retry_backoff_max: 0.01, retry_ambiguous: true, max_block: nil, metadata_wait: 1,
+     random: Random.new(1), owner_check_interval: 1.0, value_serializer: nil, key_serializer: nil,
+     logger: Console}
+  end
+
   def sender_setup
     accumulator, now = acc_build(max_batch_bytes: 300)
     identity = Async::Kafka::Producer::Idempotence.new(true).tap {|i| i.install(7, 0)}
     resets = []
-    producer = Object.new
-    producer.define_singleton_method(:accumulator) {accumulator}
-    producer.define_singleton_method(:idempotence) {identity}
-    producer.define_singleton_method(:wake) {}
-    producer.define_singleton_method(:retries) {1000}
-    producer.define_singleton_method(:backoff) do
-      Async::Kafka::Retry::Backoff.new(initial: 0.01, maximum: 0.01, random: Random.new(1))
-    end
-    producer.define_singleton_method(:clock) {-> {now[0]}}
-    producer.define_singleton_method(:reset_producer_id) {|error| resets << error}
-    producer.define_singleton_method(:stale_metadata) {|*, **| nil}
-    [accumulator, identity, Async::Kafka::Producer::Sender.new(producer, 1), resets]
+    config = Async::Kafka::Producer::Config.build(**sender_config_options, clock: -> {now[0]})
+    identity.define_singleton_method(:reset!) {|error| resets << error}
+    context = Async::Kafka::Producer::Sender::Context.new(config: config, accumulator: accumulator,
+      idempotence: identity, cluster: nil, owner: nil, on_refresh: ->(*, **) {}, on_fatal: ->(_error) {},
+      wake: -> {}, timeout_error: ->(_batch) {})
+    [accumulator, identity, Async::Kafka::Producer::Sender.new(context, 1), resets]
   end
 
   def sequenced_batches(accumulator, identity, count)

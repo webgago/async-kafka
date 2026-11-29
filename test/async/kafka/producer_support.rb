@@ -49,3 +49,8 @@ def pt_until(seconds = 2)
 end
 
 def pt_now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+# Producer internals the tests reach into.
+def pt_dispatcher(producer) = producer.instance_variable_get(:@dispatcher)
+def pt_cluster(producer) = producer.instance_variable_get(:@cluster)
+def pt_accumulator(producer) = producer.instance_variable_get(:@accumulator)
