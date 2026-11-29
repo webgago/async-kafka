@@ -409,6 +409,21 @@ describe "Async::Kafka::Producer delivery" do
   end
 
   describe "idempotence" do
+    # A real broker has no producer state for a producer id on a fresh partition and then accepts whatever base
+    # sequence arrives first (strict_first_sequence: false). If the first batch fails transiently (NOT_LEADER while
+    # the partition is still coming up) while later batches are already in flight, those would be stored first, and
+    # the failed one could never be stored again: OUT_OF_ORDER_SEQUENCE_NUMBER until its delivery_timeout.
+    it "keeps a single batch in flight per partition until the first one is acknowledged" do
+      directory = FakeBroker::Directory.new({"t" => 1}, strict_first_sequence: false)
+      pt_run(directory: directory, delivery_timeout: 3, **TINY) do |producer, broker|
+        pt_script(broker, pt_fail(6, "t", 0))
+        handles = 6.times.map {|i| producer.produce("t", pt_record(i), partition: 0)}
+        expect(pt_wait_all(handles).map {|r| r.is_a?(StandardError) ? r.class : :ok}).to be == [:ok] * 6
+        expect(pt_log(broker, "t", 0).map(&:value)).to be == 6.times.map {|i| pt_record(i)}
+        expect(broker.directory.batches[["t", 0]].map(&:base_sequence)).to be == [0, 1, 2, 3, 4, 5]
+      end
+    end
+
     it "assigns per-partition sequences that grow by the batch's record count, with one producer id" do
       pt_run(topics: {"t" => 2}, linger: 10, delivery_timeout: 60) do |producer, broker|
         [[0, 5], [1, 2], [0, 3], [1, 1], [0, 1]].each do |partition, count|

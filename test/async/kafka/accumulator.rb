@@ -112,6 +112,7 @@ describe "Async::Kafka::Producer::Accumulator" do
     identity = Struct.new(:id, :epoch).new(77, 3)
     5.times {|i| acc_add(accumulator, "t", 0, "#{i}" * 200)}
     accumulator.seal_all
+    accumulator.send(:queue_for, "t", 0).established = true # allow several batches in flight
     batches = 3.times.map {accumulator.drain(1, now: 0, max_bytes: 10_000, partition_limit: 5, identity: identity).first}
     expect(batches.map(&:base_sequence)).to be == [0, 1, 2]
     expect(batches.map(&:producer_id).uniq).to be == [77]
@@ -123,6 +124,8 @@ describe "Async::Kafka::Producer::Accumulator" do
 
     again.each {|b| accumulator.requeue(b)}
     accumulator.reset_sequences
+    expect(accumulator.send(:queue_for, "t", 0).established).to be == false
+    accumulator.send(:queue_for, "t", 0).established = true
     identity2 = Struct.new(:id, :epoch).new(88, 0)
     renumbered = 5.times.map {accumulator.drain(1, now: 0, max_bytes: 10_000, partition_limit: 5, identity: identity2).first}
     expect(renumbered.map(&:base_sequence)).to be == [0, 1, 2, 3, 4]
@@ -214,6 +217,20 @@ describe "Async::Kafka::Producer::Accumulator request size with expanding compre
     expect(accumulator.drain(1, now: 1.0, max_bytes: limit, partition_limit: 1).map(&:partition)).to be == [1] # deferred, not lost
   end
 
+  it "keeps one batch in flight per idempotent partition until one is acknowledged, then up to partition_limit" do
+    accumulator, = acc_build(max_batch_bytes: 300)
+    identity = Struct.new(:id, :epoch).new(77, 3)
+    5.times {|i| acc_add(accumulator, "t", 0, "#{i}" * 200)}
+    accumulator.seal_all
+    drain = -> {accumulator.drain(1, now: 0, max_bytes: 10_000, partition_limit: 5, identity: identity)}
+    first = drain.call
+    expect(first.map(&:base_sequence)).to be == [0]
+    expect(drain.call).to be == [] # nothing acknowledged yet: the broker may not know the producer id
+    queue = accumulator.queue_of(first.first)
+    queue.established = true # what Sender#delivered does
+    expect(4.times.flat_map {drain.call}.map(&:base_sequence)).to be == [1, 2, 3, 4]
+  end
+
   it "gives back the sequence of a deferred batch" do
     accumulator, encoded, estimate = expanding_setup
     identity = Async::Kafka::Producer::Idempotence.new(true).tap {|i| i.install(7, 0)}
@@ -297,6 +314,7 @@ describe "Async::Kafka::Producer::Sender acknowledgements" do
   def sequenced_batches(accumulator, identity, count)
     (count + 1).times {acc_add(accumulator, "t", 0, "x" * 200)} # each record seals the previous batch
     accumulator.seal_all
+    accumulator.send(:queue_for, "t", 0).established = true
     count.times.map {accumulator.drain(1, now: 1.0, max_bytes: 1_000_000, partition_limit: 50, identity: identity).first}
   end
 
