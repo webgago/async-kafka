@@ -43,6 +43,21 @@ describe "Async::Kafka::CRC32C native detection" do
     end
   RUBY
 
+  RUBY_FALLBACK = <<~RUBY
+    module Digest
+      class CRC32c
+        def self.checksum(string) = Async::Kafka::CRC32C.pure(string)
+        def update(data) = self # a Ruby method: the C extension did not load
+      end
+    end
+  RUBY
+
+  it "ignores digest-crc when its C extension is missing and it runs a Ruby loop" do
+    with_fake(RUBY_FALLBACK) do |dir|
+      expect(run_ruby("p Async::Kafka::CRC32C.implementation_name", dir: dir)).to be == ":pure"
+    end
+  end
+
   it "uses nothing when no native library is installed" do
     with_fake("raise LoadError, 'cannot load such file -- digest/crc32c'\n") do |dir|
       expect(run_ruby("p Async::Kafka::CRC32C.implementation_name", dir: dir)).to be == ":pure"

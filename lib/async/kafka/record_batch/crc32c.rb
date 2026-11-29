@@ -45,12 +45,15 @@ module Async
         attr_accessor :implementation
 
         # A callable backed by an installed native CRC-32C (the `digest-crc` gem's `digest/crc32c`), or nil when there is
-        # none. A library that answers the check value "123456789" wrongly is not used. A non-zero starting `crc`
+        # none. A library that answers the check value "123456789" wrongly, or
+        # that runs in Ruby because its C extension did not load, is not used. A non-zero starting `crc`
         # (incremental use) goes through the pure version, so the callable accepts the same arguments as `checksum`.
         def detect_native
           require "digest/crc32c"
           native = ::Digest::CRC32c
           return nil unless native.respond_to?(:checksum) && native.checksum("123456789") == 0xE3069283
+          # digest-crc falls back to a Ruby table loop when its C extension did not load: slower than ours.
+          return nil if native.method_defined?(:update) && native.instance_method(:update).source_location
           ->(string, crc) { crc.zero? ? native.checksum(string) : pure(string, crc) }
         rescue LoadError, NameError, NoMethodError, TypeError
           nil
