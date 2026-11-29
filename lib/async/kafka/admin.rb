@@ -165,10 +165,11 @@ module Async
       end
 
       def wait_for_metadata(name)
-        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @metadata_wait
+        clock = @cluster.runtime.clock
+        deadline = clock.call + @metadata_wait
         backoff = Retry::Backoff.new(initial: 0.1, maximum: 1.0)
         classify = ->(error, _attempt) {error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) ? :retry : :raise}
-        Retry.until_deadline(deadline, backoff: backoff, classify: classify,
+        Retry.until_deadline(deadline, backoff: backoff, classify: classify, clock: clock,
           timeout: ->(last_error) {last_error || Deadline::Exceeded.new("topic #{name.inspect} did not show up in the metadata within #{@metadata_wait}s")}) do
           info = @cluster.refresh_metadata!(topics: [name], force: true).topics[name]
           raise Retry::Again unless yield(info)
