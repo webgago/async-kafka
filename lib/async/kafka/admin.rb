@@ -236,7 +236,7 @@ module Async
       def close
         return self if @closed
         @closed = true
-        @coordinators.each_value(&:drop_connection!)
+        @coordinators.keys.each(&:drop_connection!)
         @cluster.close if @owns_cluster
         self
       end
@@ -285,9 +285,13 @@ module Async
 
       # Runs the block with the (looked-up) coordinator of the group. When the coordinator is not ready or has moved
       # the lookup is repeated and the block run again, up to GROUP_ATTEMPTS times.
+      #
+      # The coordinator (and its private connections, which the cluster keys by owner) lives for one call only: a
+      # coordinator kept per group would hold a socket for every group ever inspected until #close, which is unbounded
+      # when a script walks the result of #list_groups. `@coordinators` tracks the ones in use so #close can drop them.
       def with_group_coordinator(group_id)
-        coordinator = (@coordinators[group_id] ||= Consumer::Group::Coordinator.new(cluster: @cluster, group_id: group_id,
-          settings: @coordinator_settings))
+        coordinator = Consumer::Group::Coordinator.new(cluster: @cluster, group_id: group_id, settings: @coordinator_settings)
+        @coordinators[coordinator] = true
         attempts = 0
         begin
           attempts += 1
@@ -298,6 +302,9 @@ module Async
           coordinator.error_seen(e.code)
           sleep([@coordinator_settings.retry_backoff * attempts, @coordinator_settings.retry_backoff_max].min)
           retry
+        ensure
+          @coordinators.delete(coordinator)
+          coordinator.drop_connection!
         end
       end
 

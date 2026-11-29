@@ -310,6 +310,22 @@ describe "Async::Kafka::Admin" do
   end
 
   describe "#describe_group" do
+    it "does not keep a connection per group it has inspected" do
+      directory = FakeBroker::Directory.new({"orders" => 1})
+      groups = (0...6).map {|i| "g#{i}"}
+      groups.each {|g| directory.add_group(g, members: [ad_member("m", partitions: [["orders", 0]])])}
+      FakeBroker.run(directory: directory) do |broker|
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+          admin.describe_group(groups.first)
+          sleep(0.1)
+          baseline = broker.open_connections
+          groups.drop(1).each {|g| admin.describe_group(g)}
+          sleep(0.1)
+          expect(broker.open_connections).to be <= baseline
+        end
+      end
+    end
+
     it "describes a consumer group with its members and their assignments" do
       directory = FakeBroker::Directory.new({"orders" => 2})
       directory.add_group("billing", members: [
