@@ -1,6 +1,6 @@
 # Security
 
-Reference for the TLS and SASL options. The README has the short version.
+Reference for the TLS and SASL options.
 
 All four Kafka security protocols work for `Cluster`, `Producer`, `Consumer`, `Async::Kafka.consume`/`Processor` and the
 async-runner `consume`/`kafka_defaults` helpers: `:plaintext` (default), `:ssl`, `:sasl_plaintext` and `:sasl_ssl`,
