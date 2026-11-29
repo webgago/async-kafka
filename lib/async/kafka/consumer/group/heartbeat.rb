@@ -106,12 +106,9 @@ module Async
             response = @coordinator.request(message, timeout: timeout, budget: [left, MIN_BUDGET].max)
             @beats += 1
             response.error_code
-          rescue ConnectionError, NoBrokerAvailableError => e
+          rescue Error => e
+            raise unless e.transient?
             Console.debug(self, "heartbeat of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
-            :transport
-          rescue KafkaError => e
-            raise unless e.retriable?
-            Console.debug(self, "heartbeat of group #{@group.group_id.inspect}: #{e.message}")
             :transport
           end
 

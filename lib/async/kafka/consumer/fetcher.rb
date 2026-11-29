@@ -413,7 +413,7 @@ module Async
           return unless state.current?(token)
           state.error_count += 1
           state.backoff_until = clock + backoff(state)
-          if Retry.retriable_error?(error) || error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError)
+          if error.is_a?(Error) && error.transient?
             mark_stale(state, sent_at)
             Console.debug(self, "#{state}: #{error.class}: #{error.message}")
           else
@@ -549,7 +549,7 @@ module Async
         # Broker trouble is retried quietly; anything else (authentication, TLS, authorization) is handed to
         # poll through the partitions that were waiting for the metadata, and the refresh is retried with backoff.
         def surface_refresh_failure(topics, error)
-          return if error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || Retry.retriable_error?(error)
+          return if error.is_a?(Error) && error.transient?
           @positions.states.each do |state|
             state.error ||= error if topics.include?(state.topic)
           end

@@ -127,6 +127,8 @@ module Async
               connection(node)
             end
             conn.request(message, version: version, timeout: timeout, budget: limit && limit - Deadline::CLOCK.call)
+          # Not `rescue Error` + transient?: the COORDINATOR_NOT_AVAILABLE raised above (a retriable KafkaError) is not a
+          # transport failure and must not invalidate the coordinator again.
           rescue ConnectionError, NoBrokerAvailableError
             invalidate!(node)
             raise
@@ -192,6 +194,7 @@ module Async
               Deadline.within(left(limit), "refreshing the metadata for the coordinator lookup of group #{@group_id.inspect}") do
                 @cluster.refresh_metadata!(force: true)
               end
+            # Not `rescue Error` + transient?: a retriable KafkaError from the refresh must still propagate.
             rescue ConnectionError, NoBrokerAvailableError
               nil # includes Deadline::Exceeded: Retry.run sees the spent deadline and stops
             end

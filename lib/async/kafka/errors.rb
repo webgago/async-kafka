@@ -1,15 +1,11 @@
 # frozen_string_literal: true
 
+require_relative "error"
 require_relative "errors/codes"
+require_relative "protocol/errors"
 
 module Async
   module Kafka
-    # Root of every error this client raises itself (the codec has its own Protocol::Error tree).
-    class Error < StandardError
-      # Whether repeating the same operation, unchanged, may succeed.
-      def retriable? = false
-    end
-
     # An error code returned by a broker. Concrete classes live in Errors (one per code).
     class KafkaError < Error
       attr_reader :code, :error_name, :context
@@ -30,8 +26,10 @@ module Async
     # Transport-level failure on one broker connection.
     #
     # `request_sent?` tells whether bytes of the request may have reached the broker. A dial error
-    # (nothing sent) is always safe to retry; after a send the request may have been applied, so
-    # `retriable?` is false and `maybe_delivered?` is true. Retry.run(idempotent: true) retries those too.
+    # (nothing sent) is always safe to resend (`safe_to_resend?`); after a send the request may have been
+    # applied, so `safe_to_resend?` and `retriable?` are false and `maybe_delivered?` is true.
+    # Retry.run(idempotent: true) retries those too. The failure itself is always `transient?`: another
+    # attempt (a new connection, another broker) may well succeed.
     class ConnectionError < Error
       attr_reader :host, :port
 
@@ -43,7 +41,10 @@ module Async
       end
 
       def request_sent? = @request_sent
-      def retriable? = !@request_sent
+      # Nothing of the request reached the broker, so sending it again cannot apply it twice.
+      def safe_to_resend? = !@request_sent
+      def retriable? = safe_to_resend?
+      def transient? = true
       def maybe_delivered? = @request_sent
 
       # A copy of this error carrying its own `request_sent?` verdict. Used when one failure is fanned out to
@@ -125,8 +126,9 @@ module Async
       def initialize(message = nil, **) = super(message, request_sent: false, **)
     end
 
-    # Version negotiation found no version both sides support (or the broker lacks the API).
-    class UnsupportedVersionError < Error; end
+    # Version negotiation found no version both sides support (or the broker lacks the API), or a message was
+    # asked for a version outside its range. One class for both: it is Protocol::UnsupportedVersionError.
+    UnsupportedVersionError = Protocol::UnsupportedVersionError
 
     # --- Producer errors (client side; broker rejections are Errors::* KafkaErrors) ---
 

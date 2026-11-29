@@ -101,12 +101,10 @@ module Async
                 retriable, final = attempt_commit(pending, identity, stored, left, issued_over)
                 raise final if final
                 retriable
-              rescue ConnectionError, NoBrokerAvailableError => e
-                e
-              rescue KafkaError => e
-                # a retriable error from the coordinator lookup is retried; the answers of OffsetCommit are
-                # classified in attempt_commit and raised here unchanged
-                raise unless e.retriable? && !final
+              rescue Error => e
+                # a transient error from the coordinator lookup or the transport is retried; the answers of
+                # OffsetCommit are classified in attempt_commit and raised here unchanged
+                raise unless e.transient? && !final
                 e
               end
               return stored if pending.empty?
@@ -142,8 +140,8 @@ module Async
                 check_open!("the consumer was closed before the read of the committed offsets finished")
                 left = timeout - (@settings.clock.call - started) # the lookup used part of it
                 return attempt_fetch(tps, left)
-              rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
-                raise unless e.retriable? || e.is_a?(ConnectionError)
+              rescue Error => e
+                raise unless e.transient?
                 last_error = e
                 attempt += 1
                 delay = Retry.backoff(attempt, @settings.retry_backoff, @settings.retry_backoff_max, 2, 0.2, @settings.random)

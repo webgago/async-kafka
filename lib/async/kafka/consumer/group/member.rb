@@ -362,6 +362,7 @@ module Async
             topics = @snapshot_topics
             begin
               @cluster.refresh_metadata!(topics: topics, force: true)
+            # Not `rescue Error` + transient?: any broker or transport failure, retriable or not, only skips this check.
             rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
               Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
               return
@@ -466,15 +467,11 @@ module Async
                   failures += 1
                   pause(failures) if failures > 2
                 end
-              rescue ConnectionError, NoBrokerAvailableError => e
+              rescue Error => e
+                raise unless e.transient?
                 failures += 1
                 Console.debug(self, "joining group #{@group.group_id.inspect}: #{e.class}: #{e.message}")
-                @coordinator.invalidate!
-                pause(failures)
-              rescue KafkaError => e
-                raise unless e.retriable?
-                failures += 1
-                Console.debug(self, "joining group #{@group.group_id.inspect}: #{e.message}")
+                @coordinator.invalidate! unless e.is_a?(KafkaError) # transport trouble: the coordinator may have moved
                 pause(failures)
               end
             end
@@ -622,10 +619,8 @@ module Async
             start_heartbeat
             begin
               committed = @committer.fetch(partitions)
-            rescue ConnectionError, NoBrokerAvailableError => e
-              raise Rejoin.new("fetching committed offsets failed: #{e.message}", backoff: true)
-            rescue KafkaError => e
-              raise unless e.retriable?
+            rescue Error => e
+              raise unless e.transient?
               raise Rejoin.new("fetching committed offsets failed: #{e.message}", backoff: true)
             end
             stop_if_failed # the heartbeat may have ended the membership while the offsets were fetched
@@ -660,6 +655,7 @@ module Async
             @snapshot_topics = @topics
             begin
               @cluster.refresh_metadata!(topics: @topics)
+            # Not `rescue Error` + transient?: any broker or transport failure, retriable or not, is only logged.
             rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
               Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
             end
@@ -731,6 +727,7 @@ module Async
             if !code.zero? && code != Codes::UNKNOWN_MEMBER_ID
               Console.warn(self, "LeaveGroup of group #{@group.group_id.inspect} answered #{Errors.for_code(code).name}")
             end
+          # Not `rescue Error` + transient?: leaving is best effort, every broker or transport failure is only logged.
           rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
             Console.warn(self, "LeaveGroup of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
           end

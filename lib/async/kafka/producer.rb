@@ -504,6 +504,8 @@ module Async
             code = info ? info.error_code : 3
             last_error = Errors.exception_for(code.zero? ? 5 : code, "topic #{topic.inspect} is not available")
             raise last_error unless last_error.retriable?
+          # Not `rescue Error` + transient?: a KafkaError raised by the refresh (even a retriable one) must propagate,
+          # only transport failures are waited out here.
           rescue ConnectionError, NoBrokerAvailableError => e
             last_error = e
           rescue MetadataWaitExceeded
@@ -691,7 +693,7 @@ module Async
       # Errors a later refresh may get past: broker trouble and anything marked retriable. The rest
       # (authentication, TLS, authorization) would only repeat.
       def transient?(error)
-        error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) || Retry.retriable_error?(error)
+        error.is_a?(Error) && error.transient?
       end
 
       # A refresh that succeeded can still say that a topic is not usable: its batches that wait for a leader fail
@@ -756,16 +758,17 @@ module Async
               return
             end
             error = Errors.exception_for(response.error_code, "InitProducerId")
-          rescue ConnectionError, NoBrokerAvailableError => e
+          rescue UnsupportedVersionError => e
+            return fatal!(self.class.fatal_error("the broker cannot give out producer ids: #{e.message} " \
+              "(pass idempotent: false)", e))
+          rescue Error => e
+            raise unless e.transient?
             error = e
             # The cached broker list may be stale (every advertised address unreachable): nothing else asks for
             # metadata while the leaders are cached, so ask here; a refresh falls back to the bootstrap addresses.
             request_refresh(@known_topics.to_a)
-          rescue UnsupportedVersionError => e
-            return fatal!(self.class.fatal_error("the broker cannot give out producer ids: #{e.message} " \
-              "(pass idempotent: false)", e))
           end
-          unless error.retriable? || error.is_a?(ConnectionError)
+          unless error.transient?
             hint = error.respond_to?(:code) && error.code == 31 ? " (idempotence needs the IdempotentWrite permission; " \
               "pass idempotent: false to go without)" : ""
             return fatal!(self.class.fatal_error("InitProducerId failed: #{error.message}#{hint}", error))

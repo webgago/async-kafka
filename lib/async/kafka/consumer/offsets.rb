@@ -93,7 +93,8 @@ module Async
               end
               begin
                 answers = request(node_id, targets.to_h {|tp| [tp, [pending.fetch(tp), nil]]}, budget: remaining)
-              rescue ConnectionError, NoBrokerAvailableError => e
+              rescue Error => e
+                raise unless e.transient?
                 last_error = e unless e.is_a?(Deadline::Exceeded) && last_error
                 next
               end
@@ -146,6 +147,8 @@ module Async
           Deadline.within(remaining, "metadata refresh exceeded the ListOffsets deadline") do
             @cluster.refresh_metadata!(topics: topics, force: true)
           end
+        # Not `rescue Error` + transient?: the refresh can also raise a retriable KafkaError (a Metadata answer), which
+        # must keep failing the lookup as before.
         rescue ConnectionError, NoBrokerAvailableError
           nil
         end

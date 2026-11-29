@@ -80,3 +80,41 @@ describe "Async::Kafka transport errors" do
     expect(error.retriable?).to be == true
   end
 end
+
+describe "Async::Kafka error hierarchy" do
+  it "answers transient? for the whole tree" do
+    expect(AKE::Error.new.transient?).to be == false
+    expect(AKE::Errors::LeaderNotAvailable.new(5, "LEADER_NOT_AVAILABLE", "m", retriable: true).transient?).to be == true
+    expect(AKE::Errors::UnknownMemberId.new(25, "UNKNOWN_MEMBER_ID", "m").transient?).to be == false
+    expect(AKE::NoBrokerAvailableError.new([]).transient?).to be == true
+    expect(AKE::AuthenticationError.new("x").transient?).to be == false
+    expect(AKE::TlsError.new("x").transient?).to be == false
+  end
+
+  it "keeps a connection failure transient whether or not the request may have been sent" do
+    dial = AKE::ConnectFailedError.new("refused")
+    sent = AKE::ConnectionClosedError.new("closed")
+    expect(dial.transient?).to be == true
+    expect(sent.transient?).to be == true
+    expect(dial.safe_to_resend?).to be == true
+    expect(sent.safe_to_resend?).to be == false
+    expect(sent.with_request_sent(false).safe_to_resend?).to be == true
+    expect(sent.retriable?).to be == false
+  end
+
+  it "puts the protocol codec errors under Async::Kafka::Error, never retriable" do
+    [AKE::Protocol::DecodeError, AKE::Protocol::EncodeError, AKE::Protocol::CorruptBatchError,
+      AKE::Protocol::UnsupportedCompressionError, AKE::Protocol::UnsupportedVersionError].each do |klass|
+      error = klass.new("x")
+      expect(error).to be_a(AKE::Protocol::Error)
+      expect(error).to be_a(AKE::Error)
+      expect(error.retriable?).to be == false
+      expect(error.transient?).to be == false
+    end
+  end
+
+  it "has a single UnsupportedVersionError" do
+    expect(AKE::UnsupportedVersionError).to be_equal(AKE::Protocol::UnsupportedVersionError)
+    expect(AKE::UnsupportedVersionError.new("x")).to be_a(AKE::Error)
+  end
+end
