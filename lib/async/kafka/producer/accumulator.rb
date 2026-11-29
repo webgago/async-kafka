@@ -275,14 +275,23 @@ module Async
             report = error ? nil : yield(entry, index)
             settled = entry.handle.settle(report: report, error: error && copy_of(error))
             next unless settled
-            @unsettled.delete(entry.serial)
-            @buffered_records -= 1
-            @buffered_bytes -= entry.size
-            @on_settled&.call(entry)
+            entry_settled(entry)
           end
           @space.signal
           @settled.signal
         end
+
+        # Forgets a settled record. Its buffer room is freed here, unless `on_settled` returns true: the owner
+        # then keeps the room reserved and gives it back with `release` (the producer does this for a record
+        # with a delivery callback until the callback is taken off its queue: a slow callback must exert
+        # backpressure on `reserve`, not let that queue grow without bound).
+        def entry_settled(entry)
+          @unsettled.delete(entry.serial)
+          return if @on_settled&.call(entry)
+          @buffered_records -= 1
+          @buffered_bytes -= entry.size
+        end
+        private :entry_settled
 
         # Settles everything still buffered with `error` (close, fatal error).
         def fail_all(error)
@@ -296,10 +305,7 @@ module Async
           # Records appended but whose batch was already detached (e.g. a request being stopped).
           @unsettled.values.each do |entry|
             next unless entry.handle.settle(error: copy_of(error))
-            @unsettled.delete(entry.serial)
-            @buffered_records -= 1
-            @buffered_bytes -= entry.size
-            @on_settled&.call(entry)
+            entry_settled(entry)
           end
           wake_waiters
         end

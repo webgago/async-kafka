@@ -622,13 +622,19 @@ module Async
       end
 
       def entry_settled(entry)
-        # Only the callback and the handle are queued: a slow callback must not keep record payloads alive.
-        @callbacks.enqueue([entry.callback, entry.handle]) if entry.callback
+        return false unless entry.callback
+        # Only the callback, the handle and the size are queued: a slow callback must not keep record payloads
+        # alive. The record's buffer room stays reserved until the callback fiber takes the item off the queue, so
+        # a slow callback blocks `produce` (backpressure) and the queue holds at most max_buffered_records items.
+        # Never blocks: the dispatcher and sender fibers call this.
+        @callbacks.enqueue([entry.callback, entry.handle, entry.size])
+        true
       end
 
       def run_callbacks
         while (item = @callbacks.dequeue)
-          callback, handle = item
+          callback, handle, size = item
+          @accumulator.release(size)
           begin
             callback.call(handle)
           rescue StandardError => e
