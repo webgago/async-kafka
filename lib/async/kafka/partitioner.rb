@@ -7,11 +7,13 @@ module Async
     #   call(topic:, key:, value:, partition_count:, available_partitions:) -> Integer
     #
     # `partition_count` is the TOTAL number of partitions of the topic; `available_partitions` lists the
-    # partitions that currently have a leader. If the object also answers `batch_sealed(topic, partition)` it
-    # is told when a batch for that partition was sealed (sent or flushed), which sticky partitioners use to
-    # rotate. An error raised by `batch_sealed` is logged and ignored (the batch is already sealed and its
-    # records stay queued), so it never fails `produce`. An explicit `partition:` given to Producer#produce
-    # always wins and bypasses the partitioner.
+    # partitions that currently have a leader. An explicit `partition:` given to Producer#produce always wins
+    # and bypasses the partitioner.
+    #
+    # There is no "batch sealed" hook: a `batch_sealed` method defined on a custom partitioner was removed from
+    # the contract and is never called (it is ignored silently), as in the Java client, whose public
+    # Partitioner interface has none. Only the built-in Default keeps its sticky rotation, through an
+    # internal callback the producer wires to it (and to its subclasses).
     module Partitioner
       # Java-compatible murmur2 hashing of the key bytes (org.apache.kafka.common.utils.Utils.murmur2).
       module Murmur2

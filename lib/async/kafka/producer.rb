@@ -166,7 +166,7 @@ module Async
         @accumulator = Accumulator.new(max_batch_bytes: max_batch_bytes, linger: linger,
           max_records: max_buffered_records, max_bytes: max_buffered_bytes, delivery_timeout: delivery_timeout,
           compression: compression, clock: clock, wake: -> {@wakeup.set}, leader_lookup: method(:leader_of),
-          on_batch_sealed: @partitioner.respond_to?(:batch_sealed) ? @partitioner.method(:batch_sealed) : nil,
+          on_batch_sealed: (@partitioner.method(:batch_sealed) if @partitioner.is_a?(Partitioner::Default)),
           on_settled: method(:entry_settled), logger: @logger)
         @senders = {}
         @known_topics = Set.new
@@ -184,7 +184,6 @@ module Async
         @refresh_failures = 0
         @refresh_retry_at = 0
         @closing = false
-        @closer_task = nil
         @closed = false
         @close_done = false
         @close_signal = Async::Condition.new
@@ -248,9 +247,6 @@ module Async
           @accumulator.release(size)
           raise
         end
-        # Outside the rescue above: the record is registered by now, so a cancellation while a custom partitioner's
-        # batch_sealed hook is suspended must not release its reservation again (settlement does).
-        @accumulator.deliver_sealed
         handle
       end
 
@@ -263,11 +259,8 @@ module Async
       # records do not raise here: look at their handles). Raises WaitTimeoutError after `timeout` seconds;
       # the records stay in flight.
       def flush(timeout: nil)
-        # The records to wait for are those appended now: the hook delivery below may suspend this fiber while
-        # newer records (which nothing seals) arrive.
         target = @accumulator.last_serial
         @accumulator.seal_all
-        @accumulator.deliver_sealed
         @accumulator.wait_settled(timeout: timeout, upto: target)
         nil
       end
@@ -281,15 +274,10 @@ module Async
         if @closing
           # The closer waits for the callback fiber to finish (see #shutdown), so a callback must not wait for it.
           return self if @callback_task.equal?(Async::Task.current?)
-          # A reentrant call on the task that is shutting down (e.g. from a partitioner's batch_sealed hook that
-          # runs while the outer close flushes) must not wait for the shutdown it is itself suspending.
-          current = Async::Task.current?
-          return self if current && @closer_task.equal?(current)
           @close_signal.wait until @close_done
           return self
         end
         @closing = true
-        @closer_task = Async::Task.current?
         @watch&.stop unless @watch&.equal?(Async::Task.current?)
         @accumulator.wake_waiters
         begin
@@ -303,7 +291,7 @@ module Async
         ensure
           # Also when this fiber is cancelled (task stop, an outer timeout) while flushing: other closers wait
           # for the shutdown, so it must always happen once `@closing` is set.
-          run_shutdown(wait_callbacks: wait_callbacks)
+          shutdown(wait_callbacks: wait_callbacks)
         end
         self
       end
@@ -797,26 +785,6 @@ module Async
       end
 
       # ---- shutdown ----
-
-      # A closer that is one of the producer's own fibers (a batch_sealed hook runs on one) would cancel itself
-      # at `@root.stop` and leave the rest of the shutdown undone: a fiber outside the tree does it, and the
-      # closer just waits to be stopped (or to see it done).
-      def run_shutdown(wait_callbacks: true)
-        if (current = Async::Task.current?) && owned_task?(current)
-          @parent.async(annotation: "kafka producer shutdown") {shutdown(wait_callbacks: wait_callbacks)}
-          @close_signal.wait until @close_done
-        else
-          shutdown(wait_callbacks: wait_callbacks)
-        end
-      end
-
-      def owned_task?(task)
-        while task
-          return true if task.equal?(@root)
-          task = task.respond_to?(:parent) ? task.parent : nil
-        end
-        false
-      end
 
       # `wait_callbacks: false` (the owner is gone: nobody can be waiting for the callbacks) stops the callback
       # fiber instead of waiting for it, so a callback that never returns cannot keep the sockets open.
