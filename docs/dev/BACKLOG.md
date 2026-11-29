@@ -5,7 +5,7 @@ the order is by area, the ids are stable (`B-01`, ...), and nothing here says wh
 listed: the test suite is treated as stable.
 
 Status values: **NOT BUILT** (a feature that does not exist), **PARTIAL** (exists, with a stated gap), **KNOWN LIMIT**
-(behaviour that is accepted or deliberate, may be revisited), **UNVERIFIED** (a claim or behaviour nobody has checked).
+(behaviour that is accepted or deliberate, may be revisited), **RESOLVED** (fixed on this tree; the entry is kept so the id stays stable), **UNVERIFIED** (a claim or behaviour nobody has checked).
 "Evidence" is `file:line` on this tree, relative to the repository root. Where an item rests on a report of an earlier
 read-only audit that was not re-checked, it says so. Detailed findings with reproductions are in
 [`INVESTIGATIONS.md`](INVESTIGATIONS.md); the current state is in [`STATUS.md`](STATUS.md).
@@ -26,9 +26,9 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-10 | OUT_OF_ORDER_SEQUENCE_NUMBER retry loop | PARTIAL | Producer |
 | B-11 | acks=0 records are lost when the broker rejects the request | KNOWN LIMIT | Producer |
 | B-12 | Producer transactions | NOT BUILT | Producer |
-| B-13 | Broker-side MESSAGE_TOO_LARGE batch splitting | NOT BUILT | Producer |
+| B-13 | Broker-side MESSAGE_TOO_LARGE batch splitting | RESOLVED | Producer |
 | B-14 | Produce response leader hints and adaptive partitioning | NOT BUILT | Producer |
-| B-15 | Retired senders are never removed | PARTIAL | Producer |
+| B-15 | Retired senders are never removed | RESOLVED | Producer |
 | B-16 | `Partitioner::RoundRobin` cursor never shrinks and is not wired in | KNOWN LIMIT | Producer |
 | B-17 | Stale-leader handling was never audited | UNVERIFIED | Producer |
 | B-18 | KIP-848 (new group protocol) | NOT BUILT | Consumer/Groups |
@@ -211,12 +211,16 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-13. Broker-side MESSAGE_TOO_LARGE batch splitting
 
-- **Status:** NOT BUILT
-- **What:** When the broker answers `MESSAGE_TOO_LARGE` (non-retriable) the batch fails with it. The producer only splits
-  a batch on its own when its compressed encoding exceeds `max_batch_bytes` (client side), like Java does for its own
-  estimate, but does not split and resend after the broker's rejection.
-- **Evidence:** `producer/sender.rb:236-257` (no special case for code 10), `errors/codes.rb:27,162`,
-  `producer/accumulator.rb:525-548` (the client-side split).
+- **Status:** RESOLVED (producer-hardening)
+- **What:** When the broker answers `MESSAGE_TOO_LARGE` (non-retriable) for a batch of two or more records,
+  `Sender#handle_partition` now calls `Accumulator#split_rejected`: the batch is split in half and both halves go back to
+  the head of the partition's queue (a half that is still too large is split again on its next rejection). The rejection
+  does not count as a retry. With idempotence the halves take over the rejected batch's sequence numbers (first half its
+  base sequence, second half the rest), so `next_sequence` and later in-flight batches stay valid. A batch of one record
+  still fails with the broker's error. The client-side split of an oversized compressed batch (`Accumulator#prepare`)
+  is unchanged.
+- **Evidence:** `producer/sender.rb` (`handle_partition`), `producer/accumulator.rb` (`split_rejected`, `halve`); tests in
+  `test/async/kafka/producer_hardening.rb`.
 - **Origin:** PLAN milestone 5 notes ("Not done").
 - **Known / not known:** Not known: how often a real broker rejects a batch the client considered within limits.
 - **Repro:** n/a.
@@ -233,14 +237,15 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-15. Retired senders are never removed
 
-- **Status:** PARTIAL
-- **What:** `Dispatcher#ensure_senders` creates one sender (one fiber) per leader node id and only stops them when the
-  producer stops; a long-running producer on a cluster that keeps replacing broker ids slowly accumulates idle sender
-  fibers. The earlier handoff suggested removing empty leader buckets and stopping senders without partitions or in-flight
-  requests.
-- **Evidence:** `producer/dispatcher.rb:45,95,107,128-131` (`@senders` is only added to at 130).
+- **Status:** RESOLVED (producer-hardening)
+- **What:** `Dispatcher#retire_senders` (run on every scheduling round) stops and forgets a sender whose broker leads no
+  partition any more and that has no request in flight. `Accumulator` drops a leader's bucket when its last queue leaves
+  it, so `Accumulator#leaders` lists only brokers that lead something. A broker that leads again gets a new sender. The
+  sender's throttle deadline is not carried over to the new one.
+- **Evidence:** `producer/dispatcher.rb` (`retire_senders`), `producer/accumulator.rb` (`retire_from_leader`),
+  `producer/sender.rb` (`idle?`); test in `test/async/kafka/producer_hardening.rb`.
 - **Origin:** the 2026-11 handoff (section 5.3) (a bot comment on PR #5 that was merged unfixed).
-- **Known / not known:** Known: no code removes an entry. Not known: the real-world growth rate.
+- **Known / not known:** n/a.
 - **Repro:** n/a.
 
 ### B-16. `Partitioner::RoundRobin` cursor never shrinks and is not wired in

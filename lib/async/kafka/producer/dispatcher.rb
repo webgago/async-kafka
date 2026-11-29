@@ -104,6 +104,7 @@ module Async
           deadline = refresh_leaderless(now)
           @idempotence.start(@root)
           ensure_senders
+          retire_senders
           @senders.each_value(&:wake)
           [@accumulator.next_deadline(now), deadline, idle_check(now)].compact.min
         end
@@ -128,6 +129,17 @@ module Async
         def ensure_senders
           @accumulator.leaders.each do |node_id|
             @senders[node_id] ||= Sender.new(sender_context, node_id).start(@root)
+          end
+        end
+
+        # Stops the senders of brokers that lead no partition any more (the cluster replaced them) once their last
+        # request is answered; a request that ends wakes the dispatcher, so this is reached again.
+        def retire_senders
+          leaders = @accumulator.leaders
+          @senders.delete_if do |node_id, sender|
+            next false if leaders.include?(node_id) || !sender.idle?
+            sender.stop
+            true
           end
         end
 

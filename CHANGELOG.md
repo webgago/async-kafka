@@ -7,6 +7,10 @@ to earlier unpublished drafts, not to a released version.
 
 ## Unreleased
 
+- Producer: a batch the broker rejects with `MESSAGE_TOO_LARGE` is split in half and resent (keeping idempotent
+  sequence numbers); a single record that is too large still fails with the error.
+- Producer: the sender fiber of a broker that no longer leads any partition is stopped once its requests finish.
+
 ## 0.2.0 (not yet released)
 
 The first release. In short:

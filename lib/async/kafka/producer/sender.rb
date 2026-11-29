@@ -29,6 +29,7 @@ module Async
         # idempotence can duplicate it.
         AMBIGUOUS_CODES = [Code::NOT_ENOUGH_REPLICAS_AFTER_APPEND, Code::REQUEST_TIMED_OUT].freeze
         UNKNOWN_SERVER_ERROR = Code::UNKNOWN_SERVER_ERROR
+        MESSAGE_TOO_LARGE = Code::MESSAGE_TOO_LARGE
         PRODUCE = Protocol::Messages::ProduceRequest
 
         # What a Sender may use of its producer, and nothing else.
@@ -65,6 +66,7 @@ module Async
         def wake = @wakeup.set
         def stop = @task&.stop
         def inflight_requests = @requests
+        def idle? = @requests.zero?
 
         private
 
@@ -244,6 +246,8 @@ module Async
             else
               retry_or_fail(batch, error)
             end
+          elsif code == MESSAGE_TOO_LARGE && @accumulator.split_rejected(batch)
+            @context.wake.call # the halves are sent as soon as the sender looks again
           elsif AMBIGUOUS_CODES.include?(code) && !idempotent? && !@config.retry_ambiguous
             fail_batch(batch, error, applied: :unknown) # at most once: do not resend what may be stored
           elsif Errors.for_code(code).retriable?
