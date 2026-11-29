@@ -113,8 +113,8 @@ module Async
         @pool.close_where {|key| key.size == 3 && key[2].equal?(owner)}
       end
 
-      def request(node_id, message, purpose: :normal, version: nil, timeout: nil)
-        connection(node_id, purpose: purpose).request(message, version: version, timeout: timeout)
+      def request(node_id, message, purpose: :normal, version: nil, timeout: nil, owner: nil)
+        connection(node_id, purpose: purpose, owner: owner).request(message, version: version, timeout: timeout)
       end
 
       # Cached metadata; fetched on first use and again once the last full (all topics) refresh is older than

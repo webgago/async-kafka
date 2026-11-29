@@ -137,7 +137,7 @@ module Async
         # outcome: the batches are retried (or failed) as not sent. Returns nil after handling a failure.
         def connect_for(batches)
           within_delivery_budget(batches) do
-            connection = @producer.cluster.connection(@node_id, purpose: :produce)
+            connection = @producer.cluster.connection(@node_id, purpose: :produce, owner: @producer)
             [connection, connection.version_for(PRODUCE)]
           end
         rescue DeliveryBudgetExceeded

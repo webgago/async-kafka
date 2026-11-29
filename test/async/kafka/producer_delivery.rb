@@ -701,7 +701,7 @@ describe "Async::Kafka::Producer delivery_timeout for batches in flight" do
       delivery_timeout: 0.6, request_timeout_overhead: 5) do |producer, broker, task|
       producer.produce("t", "warm", partition: 0)
       producer.flush(timeout: 3)
-      conn = producer.cluster.connection(broker.node_id, purpose: :produce)
+      conn = producer.cluster.connection(broker.node_id, purpose: :produce, owner: producer)
       mutex = conn.instance_variable_get(:@write_mutex)
       held = Thread::Queue.new
       holder = task.async {mutex.synchronize {held << 1; sleep 5}}

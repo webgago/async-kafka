@@ -793,7 +793,7 @@ module Async
         node = brokers[attempt % brokers.size]
         request = Protocol::Messages::InitProducerIdRequest.new(transactional_id: nil,
           transaction_timeout_ms: INT32_MAX, producer_id: -1, producer_epoch: -1)
-        @cluster.request(node.node_id, request, purpose: :normal)
+        @cluster.request(node.node_id, request, purpose: :normal, owner: self)
       end
 
       # ---- shutdown ----
@@ -832,6 +832,9 @@ module Async
         # The owned connections are released even when the closer was cancelled while the callback fiber was
         # still draining (otherwise the sockets would leak: later close calls return as soon as @close_done is set).
         begin
+          # Produce (and InitProducerId) connections are the producer's own: cancelling a request closes its
+          # connection, which must never take down another client's request on a shared cluster.
+          @cluster.close_owner_connections(self)
           @cluster.close if @owns_cluster
         ensure
           @close_done = true
