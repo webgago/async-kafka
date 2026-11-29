@@ -132,8 +132,11 @@ module Async
 
     # --- Producer errors (client side; broker rejections are Errors::* KafkaErrors) ---
 
-    # Conflicting or invalid producer settings (an ArgumentError, so `rescue ArgumentError` still works).
-    class ConfigError < ArgumentError; end
+    # Conflicting or invalid settings of the producer, consumer, processor or security options. Raised from the
+    # constructor, never later. It is not an ArgumentError (that class cannot be mixed in), so `rescue
+    # Async::Kafka::Error` catches it but `rescue ArgumentError` does not. Per-call bad arguments (a malformed
+    # topic name, header or offset) stay plain ArgumentErrors.
+    class ConfigError < Error; end
 
     # The producer was used outside an Async reactor.
     class ReactorRequiredError < Error; end

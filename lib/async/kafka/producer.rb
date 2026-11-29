@@ -104,8 +104,8 @@ module Async
         **cluster_options)
         raise ReactorRequiredError, "Async::Kafka::Producer must be created inside an Async reactor (Sync { ... })" unless
           Async::Task.current?
-        raise ArgumentError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
-        raise ArgumentError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
+        raise ConfigError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
+        raise ConfigError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
 
         @logger = logger
         acks_given = !ACKS_UNSET.equal?(acks)
@@ -123,7 +123,7 @@ module Async
         positive!(:retry_backoff_max, retry_backoff_max)
         positive!(:metadata_wait, metadata_wait, allow_zero: true)
         unless owner_check_interval.is_a?(Numeric) && owner_check_interval.positive?
-          raise ArgumentError, "owner_check_interval must be a positive number (got #{owner_check_interval.inspect})"
+          raise ConfigError, "owner_check_interval must be a positive number (got #{owner_check_interval.inspect})"
         end
         positive!(:retries, retries, allow_zero: true)
         positive!(:max_block, max_block, allow_zero: true) unless max_block.nil?
@@ -131,13 +131,13 @@ module Async
         @max_buffered_bytes = max_buffered_bytes
         positive!(:max_message_bytes, @max_message_bytes)
         if delivery_timeout < linger + request_timeout
-          raise ArgumentError, "delivery_timeout (#{delivery_timeout}) must be at least linger + request_timeout " \
+          raise ConfigError, "delivery_timeout (#{delivery_timeout}) must be at least linger + request_timeout " \
             "(#{linger + request_timeout})"
         end
         begin
           Compression.default.id_for(compression)
         rescue ArgumentError, KeyError, Protocol::Error => e
-          raise ArgumentError, "unknown compression #{compression.inspect}: #{e.message}"
+          raise ConfigError, "unknown compression #{compression.inspect}: #{e.message}"
         end
         @idempotent = resolve_idempotence(idempotent, retries, max_in_flight, acks_given)
 
@@ -155,7 +155,7 @@ module Async
         @clock = clock
         @random = random
         @partitioner = partitioner || Partitioner::Default.new
-        raise ArgumentError, "partitioner must respond to call" unless @partitioner.respond_to?(:call)
+        raise ConfigError, "partitioner must respond to call" unless @partitioner.respond_to?(:call)
 
         @parent = Async::Task.current
         @owns_cluster = cluster.nil?
@@ -356,7 +356,7 @@ module Async
 
       def positive!(name, value, allow_zero: false)
         ok = value.is_a?(Numeric) && (allow_zero ? value >= 0 : value.positive?)
-        raise ArgumentError, "#{name} must be #{allow_zero ? "zero or " : ""}a positive number (got #{value.inspect})" unless ok
+        raise ConfigError, "#{name} must be #{allow_zero ? "zero or " : ""}a positive number (got #{value.inspect})" unless ok
       end
 
       # Mirrors ProducerConfig of Apache Kafka 4.0.0. `idempotent: false` is never checked. Otherwise, in this

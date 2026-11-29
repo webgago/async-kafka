@@ -44,9 +44,9 @@ describe "Async::Kafka::Consumer" do
 
     it "needs bootstrap servers or a cluster, not both" do
       Sync do
-        expect {CK::Consumer.new}.to raise_exception(ArgumentError, message: be(:include?, "bootstrap_servers"))
+        expect {CK::Consumer.new}.to raise_exception(CK::ConfigError, message: be(:include?, "bootstrap_servers"))
         cluster = CK::Cluster.new(bootstrap_servers: "127.0.0.1:1")
-        expect {CK::Consumer.new(bootstrap_servers: "a:1", cluster: cluster)}.to raise_exception(ArgumentError)
+        expect {CK::Consumer.new(bootstrap_servers: "a:1", cluster: cluster)}.to raise_exception(CK::ConfigError)
         cluster.close
       end
     end
@@ -61,7 +61,7 @@ describe "Async::Kafka::Consumer" do
         ]
         bad.each do |options|
           error = ct_outcome {CK::Consumer.new(bootstrap_servers: "127.0.0.1:1", **options)}
-          expect(error).to be_a(ArgumentError)
+          expect(error).to be_a(CK::ConfigError)
         end
         [:read_committed, "read_committed", :read_uncommitted].each do |level|
           consumer = CK::Consumer.new(bootstrap_servers: "127.0.0.1:1", isolation_level: level)
