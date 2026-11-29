@@ -161,7 +161,7 @@ module Async
         @parent = Async::Task.current
         @owns_cluster = cluster.nil?
         @cluster = cluster || Cluster.new(bootstrap_servers: bootstrap_servers, client_id: client_id,
-          max_in_flight: max_in_flight, **cluster_options)
+          max_in_flight: max_in_flight, clock: clock, **cluster_options)
         @idempotence = Idempotence.new(@idempotent)
         @wakeup = Wakeup.new
         @accumulator = Accumulator.new(max_batch_bytes: max_batch_bytes, linger: linger,
@@ -171,25 +171,19 @@ module Async
           on_settled: method(:entry_settled), logger: @logger)
         @senders = {}
         @known_topics = Set.new
-        @refresh_topics = Set.new
         @partition_cache = {}
         @snapshot = nil
-        @refresh_task = nil
         @init_task = nil
-        @refresh_started = {} # topic => when the latest refresh that covered it began
-        @refresh_inflight = Set.new # topics of the refresh being fetched right now
-        @refresh_coalesced = Set.new # of those, the topics whose failures were left to that refresh
-        @refresh_deferred = Set.new # topics to ask for again once the failed refresh's retry backoff is over
         @leaderless_attempts = 0
         @leaderless_refresh_at = 0
-        @refresh_failures = 0
-        @refresh_retry_at = 0
         @closing = false
         @closed = false
         @close_done = false
         @close_signal = Async::Condition.new
         @fatal = nil
         @callbacks = Async::Queue.new
+        @tracker = @cluster.metadata_tracker
+        @tracker_round = @tracker.subscribe {|topics, error| metadata_round(topics, error)}
         @callback_task = @parent.async(transient: true, annotation: "kafka producer callbacks") {run_callbacks}
         @root = @parent.async(transient: true, annotation: "kafka producer") {dispatch_loop}
         # The task that created the producer ended or was stopped without close: stop everything (async would
@@ -302,19 +296,12 @@ module Async
       # @api private
       def wake = @wakeup.set
 
-      # @api private -- the metadata of `topics` should be fetched again soon. A failure of a request sent
-      # before a refresh that covered the topic started is covered by that refresh (per topic: a refresh of
-      # another topic does not count).
-      def request_refresh(topics, sent_at: nil)
-        stale = topics.reject do |topic|
-          covered = sent_at && (started = @refresh_started[topic]) && sent_at < started
-          # Remembered while that refresh is in flight: if it fails, nothing covered this request after all.
-          @refresh_coalesced << topic if covered && @refresh_inflight.include?(topic)
-          covered
-        end
-        return if stale.empty?
-        stale.each {|topic| @refresh_topics << topic}
-        @wakeup.set
+      # @api private -- the metadata of `topics` is out of date (a request to them failed). A failure of a request sent
+      # before a refresh that covered the topic began is covered by that refresh; see MetadataTracker#stale!.
+      def stale_metadata(topics, sent_at: nil)
+        @tracker.stale!(topics, sent_at: sent_at)
+      rescue ClosedError
+        nil # the cluster was closed under us: nothing to refresh
       end
 
       # @api private -- the error for a batch that used up its delivery_timeout.
@@ -479,16 +466,20 @@ module Async
       def topic_info(topic)
         info = @cluster.cached_metadata&.topics&.[](topic)
         if usable?(info)
-          @known_topics << topic # also topics served from (shared) cached metadata get renewed periodically
+          known(topic)
           return info
         end
         wait_for_topic(topic)
       end
 
+      # Also topics served from (shared) cached metadata get renewed periodically.
+      def known(topic)
+        @tracker.watch([topic]) if @known_topics.add?(topic)
+      end
+
       # Auto-creation is off, so a topic that does not exist yet may appear (created by someone else): keep
-      # asking, with backoff, for up to `metadata_wait` seconds. The wait covers the refresh itself too: it
-      # runs in its own task (other callers may share the cluster's refresh, so it is not cancelled) and we
-      # stop waiting for it when the budget is gone.
+      # asking, with backoff, for up to `metadata_wait` seconds. The tracker's refresher does the fetching (the wait
+      # is cancellable without cancelling the request, which other clients of the cluster may share).
       def wait_for_topic(topic)
         deadline = @clock.call + @metadata_wait
         # Not `rescue Error` + transient?: a KafkaError raised by the refresh (even a retriable one) must propagate,
@@ -501,12 +492,12 @@ module Async
           end
         end
         Retry.until_deadline(deadline, backoff: @backoff, classify: classify, clock: @clock,
-          timeout: ->(last_error) {unavailable_error(topic, last_error)}) do |attempt|
+          timeout: ->(last_error) {unavailable_error(topic, @tracker.last_error || last_error)}) do |attempt|
           check_open!
-          snapshot = refresh_topic(topic, deadline, first: attempt == 1)
-          info = snapshot.topics[topic]
+          await_fetch(topic, deadline, first: attempt == 1)
+          info = @cluster.cached_metadata&.topics&.[](topic)
           if usable?(info)
-            @known_topics << topic
+            known(topic)
             next info
           end
           code = info ? info.error_code : Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
@@ -519,21 +510,15 @@ module Async
       class MetadataWaitExceeded < StandardError; end
       private_constant :MetadataWaitExceeded
 
-      # Refreshes the metadata of `topic`, giving up (MetadataWaitExceeded) when `deadline` passes. The first
-      # attempt always runs, even with `metadata_wait: 0`, bounded by the request timeout only.
-      def refresh_topic(topic, deadline, first:)
+      # Has the tracker fetch `topic`, giving up (MetadataWaitExceeded) when `deadline` passes. The first attempt
+      # always runs, even with `metadata_wait: 0`: then one round is awaited, bounded by the request timeout only.
+      def await_fetch(topic, deadline, first:)
         remaining = deadline - @clock.call
-        refresh = -> {@cluster.refresh_metadata!(topics: [topic], force: true)}
-        return refresh.call if first && remaining <= 0
-        task = @root.async(annotation: "kafka metadata wait") do
-          [:ok, refresh.call]
-        rescue StandardError => e
-          [:error, e] # nobody may be waiting any more when it fails
-        end
-        kind, value = Async::Task.current.with_timeout(remaining, MetadataWaitExceeded) {task.wait}
-        check_open! if kind.nil? # the task was stopped: the producer is shutting down
-        raise value if kind == :error
-        value
+        once = first && remaining <= 0
+        reached = @tracker.wait(@tracker.stale!([topic]), timeout: once ? nil : remaining, until_failure: once)
+        return if reached
+        check_open!
+        raise(once && @tracker.last_error || MetadataWaitExceeded)
       end
 
       def unavailable_error(topic, last_error)
@@ -594,7 +579,7 @@ module Async
         now = @clock.call
         refresh_leaders
         expire_batches(now)
-        deadline = start_refresh(now)
+        deadline = refresh_leaderless(now)
         start_init_producer_id
         ensure_senders
         @senders.each_value(&:wake)
@@ -622,75 +607,35 @@ module Async
         end
       end
 
-      # Starts at most one background metadata refresh for the topics that asked for one. Returns the time the
-      # dispatcher should look again (leaderless partitions are polled with backoff, old metadata is renewed).
-      def start_refresh(now)
-        deadline = nil
+      # Asks the tracker to refresh the topics that have batches waiting for a leader, paced with backoff. Returns the
+      # time the dispatcher should look again (nil when nothing is leaderless).
+      def refresh_leaderless(now)
         leaderless = @accumulator.leaderless_topics
         if leaderless.empty?
           @leaderless_attempts = 0
-        elsif now >= @leaderless_refresh_at
-          leaderless.each {|topic| @refresh_topics << topic}
+          return nil
+        end
+        if now >= @leaderless_refresh_at
+          stale_metadata(leaderless)
           @leaderless_attempts += 1
           @leaderless_refresh_at = now + @backoff.delay(@leaderless_attempts)
         end
-        deadline = @leaderless_refresh_at unless leaderless.empty?
-
-        age = @known_topics.filter_map {|topic| @cluster.topic_age(topic)}.max # the oldest known topic
-        if age && age >= @cluster.metadata_max_age
-          # A failed refresh leaves the metadata old, so without a gate the next pass would redial at once: wait
-          # for the (jittered) retry backoff before an age-triggered refresh is allowed again.
-          if now >= @refresh_retry_at
-            @known_topics.each {|topic| @refresh_topics << topic}
-          elsif !@known_topics.empty?
-            deadline = [deadline, @refresh_retry_at].compact.min
-          end
-        elsif age && !@known_topics.empty?
-          renew = now + (@cluster.metadata_max_age - age)
-          deadline = [deadline, renew].compact.min
-        end
-
-        unless @refresh_deferred.empty?
-          # Requests a failed refresh had swallowed: asked for again, but not before its retry backoff is over.
-          if now >= @refresh_retry_at
-            @refresh_topics.merge(@refresh_deferred)
-            @refresh_deferred.clear
-          else
-            deadline = [deadline, @refresh_retry_at].compact.min
-          end
-        end
-
-        return deadline if @refresh_task || @refresh_topics.empty?
-        topics = @refresh_topics.to_a
-        @refresh_topics.clear
-        previous = topics.to_h {|topic| [topic, @refresh_started[topic]]}
-        topics.each {|topic| @refresh_started[topic] = now}
-        @refresh_inflight.replace(topics)
-        task = @root.async(annotation: "kafka metadata refresh") do
-          fail_topics_with_errors(@cluster.refresh_metadata!(topics: topics, force: true), topics)
-          @refresh_failures = 0
-          @refresh_retry_at = 0
-        rescue StandardError => e
-          # No metadata came of this attempt, so it covers no failure: the topics are as they were before it
-          # started, and the requests that were folded into it are made again once the backoff has passed.
-          previous.each {|topic, started| started ? @refresh_started[topic] = started : @refresh_started.delete(topic)}
-          @refresh_deferred.merge(@refresh_coalesced)
-          @refresh_failures += 1
-          @refresh_retry_at = @clock.call + @backoff.delay(@refresh_failures)
-          Console.debug(self, "metadata refresh failed", e)
-          fail_leaderless(topics, e) unless transient?(e)
-        ensure
-          @refresh_inflight.clear
-          @refresh_coalesced.clear
-          @refresh_task = nil
-          @wakeup.set
-        end
-        @refresh_task = task if task.alive? # it may be over already (see the consumer's fetcher)
-        deadline
+        @leaderless_refresh_at
       end
 
-      # Errors a later refresh may get past: broker trouble and anything marked retriable. The rest
-      # (authentication, TLS, authorization) would only repeat.
+      # Called by the tracker after every round of the cluster. Errors a later round may get past are left to the
+      # tracker's retries; the rest (authentication, TLS, authorization) would only repeat, so batches that wait for a
+      # leader fail with them.
+      def metadata_round(topics, error)
+        if error
+          fail_leaderless(topics, error) unless transient?(error)
+        else
+          fail_topics_with_errors(@cluster.cached_metadata, topics)
+        end
+        wake
+      end
+
+      # Errors a later refresh may get past: broker trouble and anything marked retriable.
       def transient?(error)
         error.is_a?(Error) && error.transient?
       end
@@ -765,7 +710,7 @@ module Async
             raise unless e.transient?
             # The cached broker list may be stale (every advertised address unreachable): nothing else asks for
             # metadata while the leaders are cached, so ask here; a refresh falls back to the bootstrap addresses.
-            request_refresh(@known_topics.to_a)
+            stale_metadata(@known_topics.to_a)
             raise # transient: the loop sleeps and asks again
           end
           unless error.transient?
@@ -792,6 +737,9 @@ module Async
       # fiber instead of waiting for it, so a callback that never returns cannot keep the sockets open.
       def shutdown(wait_callbacks: true)
         @closed = true
+        @tracker.unsubscribe(@tracker_round)
+        @tracker.unwatch(@known_topics.to_a) # one release per watch: other clients of the cluster keep theirs
+        @known_topics.clear
         @root.stop
         @accumulator.fail_all(@fatal || ProducerClosedError.new("the producer was closed before the record was delivered"))
         @callbacks.close

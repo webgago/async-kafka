@@ -34,8 +34,16 @@ All notable changes to this project are recorded here. The format follows
   Ctrl-C there stops the consumer gracefully (running handlers finish, offsets are committed, the group is left) and
   `consume` returns nil instead of raising `Interrupt`. Inside a reactor nothing changes.
 
+- **Metadata.** `Cluster#metadata_tracker`: one `Cluster::MetadataTracker` per cluster that owns the age of each
+  topic, `stale!` marks that return an epoch to wait for, and a single coalescing background refresher with backoff.
+  Watches are reference-counted per topic, so clients that share a `Cluster` never stop each other's renewals.
+  The producer, the consumer's fetcher, `Offsets` lookups and the group member (`check_topics`, `record_snapshot`)
+  all use it for their metadata refreshing; no client keeps a refresh algorithm of its own any more.
+  `MetadataTracker#ensure_fresh(topics, max_age:)` fetches only the topics older than `max_age`.
+
 ### Removed
 
+- **`Cluster#metadata_age`.** Nothing uses it; use `Cluster#topic_age(name)` (per topic) instead.
 - **Producer: the `batch_sealed(topic, partition)` partitioner hook.** A custom partitioner that defines it is no
   longer called, and nothing warns about it. The built-in partitioner keeps its sticky behaviour (keyless records
   stay on one partition until its batch is sealed, then move), now wired internally. An explicit `partition:` still
@@ -93,6 +101,19 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- **Consumer: metadata freshness is per topic.** The fetcher used the age of the whole cluster snapshot, so on a
+  shared `Cluster` a refresh of another topic made the consumer's topics look fresh and they were not renewed.
+- **No 300 s stall in offset lookups.** `beginning_offsets`, `end_offsets`, `offsets_for_times` and `position`
+  resolved leaders through `Cluster#metadata`, which fetched every topic of the cluster whenever the last full
+  refresh was `metadata_max_age` old. `Cluster#leader_for` now reads the cache, and only a topic that is itself old is
+  fetched.
+- A stall every `metadata_max_age` (300 s by default): once the last full refresh was that old, the next
+  `Cluster#connection` or `#broker` (a sender connecting, a fetch) blocked on a Metadata request for every topic in the
+  cluster, which can be megabytes on a large cluster. Both now read the cached broker list and refresh it, for the
+  brokers only, when the node is missing. `Cluster#brokers` no longer refreshes an old cache either.
+- A refresh of some topics no longer makes the rest of the cached snapshot look fresh: `ClusterMetadata` keeps the
+  fetch time of each topic (`topic_fetched_at`) and `merge_topics` leaves `fetched_at` (the time of the full refresh)
+  alone; the `metadata_min_age` floor is applied per topic.
 - Closing one `Producer` or consumer on a `Cluster` shared with other clients no longer fails their in-flight
   Produce or Fetch requests (for a non-idempotent producer that also removes a duplicate write).
 - Secrets no longer appear in YAML, `as_json` or Marshal dumps of configuration objects.

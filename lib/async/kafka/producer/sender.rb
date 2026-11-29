@@ -294,7 +294,7 @@ module Async
           end
           batch.retry_at = clock + @producer.backoff.delay(batch.attempts)
           accumulator.requeue(batch)
-          @producer.request_refresh([batch.topic], sent_at: batch.sent_at) if refresh
+          @producer.stale_metadata([batch.topic], sent_at: batch.sent_at) if refresh
           @producer.wake
         end
 
@@ -310,7 +310,7 @@ module Async
         # `sent: false` means the failure happened before any Produce byte was written (connection setup), so
         # it is safe to retry whatever the delivery settings say.
         def connection_failed(batches, error, sent: true)
-          @producer.request_refresh(batches.map(&:topic).uniq, sent_at: batches.map(&:sent_at).min)
+          @producer.stale_metadata(batches.map(&:topic).uniq, sent_at: batches.map(&:sent_at).min)
           batches.each do |batch|
             if !sent || !error.request_sent? || idempotent? || @producer.retry_ambiguous
               retry_or_fail(batch, error)

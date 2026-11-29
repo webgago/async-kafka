@@ -9,6 +9,7 @@ require_relative "connection"
 require_relative "connection_pool"
 require_relative "security"
 require_relative "single_flight"
+require_relative "cluster/metadata_tracker"
 
 module Async
   module Kafka
@@ -24,7 +25,7 @@ module Async
       # First Metadata version with allow_auto_topic_creation; older ones cannot ask the broker not to create topics.
       MIN_METADATA_VERSION = 4
 
-      attr_reader :bootstrap_servers, :client_id, :metadata_max_age, :security
+      attr_reader :bootstrap_servers, :client_id, :metadata_min_age, :metadata_max_age, :security
 
       # `parent` is the task that owns connection reader fibers (default: the task constructing the cluster).
       #
@@ -46,8 +47,9 @@ module Async
         @metadata = nil
         @full = false
         @full_fetched_at = nil
-        @topic_fetched_at = {}
+        @refreshed_at = nil
         @flight = nil
+        @metadata_tracker = nil
         @parent = parent
         @pool = ConnectionPool.new do |host, port, node_id|
           Connection.new(host, port, node_id: node_id, client_id: client_id, socket_factory: socket_factory,
@@ -79,6 +81,15 @@ module Async
         @pool.checkout(key, broker.host, broker.port, node_id: node_id)
       end
 
+      # The one MetadataTracker of this cluster: per-topic freshness, stale marks and a background refresher shared
+      # by every client of the cluster. Created on first use; closed with the cluster.
+      def metadata_tracker
+        @metadata_tracker ||= MetadataTracker.new(
+          fetch: ->(topics) {refresh_metadata!(topics: topics, force: true)},
+          max_age: @metadata_max_age, clock: @clock, seed: ->(topic) {@metadata&.topic_fetched_at&.[](topic)},
+          parent: -> {@parent&.alive? ? @parent : Async::Task.current})
+      end
+
       # Closes and forgets the connections that were opened with `owner: owner`.
       def close_owner_connections(owner)
         @pool.close_where {|key| key.size == 3 && key[2].equal?(owner)}
@@ -90,19 +101,20 @@ module Async
 
       # Cached metadata; fetched on first use and again once the last full (all topics) refresh is older than
       # `metadata_max_age`. A partial refresh updates its topics but does not reset that age for the others.
+      # Callers that need only the broker list (`broker`, `brokers`, `connection`) do not go through here: they
+      # read the cache and never block on a full refresh just because it is old.
       def metadata
         refresh_metadata!(force: true) if @metadata.nil? || @clock.call - @full_fetched_at >= @metadata_max_age
         @metadata
       end
 
-      # The last snapshot without any network I/O (nil before the first refresh), and its age in seconds.
+      # The last snapshot without any network I/O (nil before the first refresh); see #topic_age for the age of a topic.
       def cached_metadata = @metadata
-      def metadata_age = @metadata ? age(@metadata) : nil
 
       # Seconds since `name` was last fetched (by a full or a partial refresh), nil when it never was. A partial
       # refresh of other topics does not make it younger.
       def topic_age(name)
-        fetched = @topic_fetched_at[name]
+        fetched = @metadata&.topic_fetched_at&.[](name)
         fetched && @clock.call - fetched
       end
 
@@ -118,20 +130,30 @@ module Async
         run_refresh(topics)
       end
 
-      def brokers = metadata.brokers.values
+      # The brokers of the cached metadata (loaded on first use; never refreshed for being old).
+      def brokers = (@metadata || metadata).brokers.values
       def topics = metadata.topics.values
       def topic(name) = metadata.topics[name]
 
+      # The Broker with this node id, from the cached broker list. Only when the node is not in it, the broker list
+      # is refreshed (a Metadata request for no topics, single-flight, and subject to `metadata_min_age`), once; a
+      # node that is still missing raises BROKER_NOT_AVAILABLE. Age alone never triggers a refresh here.
       def broker(node_id)
-        metadata.brokers.fetch(node_id) do
+        found = @metadata&.brokers&.[](node_id)
+        return found if found
+        snapshot = @metadata ? refresh_metadata!(topics: []) : metadata # the very first load is a full one
+        snapshot.brokers.fetch(node_id) do
           raise Errors.exception_for(Errors::Code::BROKER_NOT_AVAILABLE, "node #{node_id} is not in the cluster metadata")
         end
       end
 
       # The leader Broker of a partition. Raises a (retriable) Errors:: error when the topic or partition is
       # unknown or has no leader; the caller should refresh metadata and retry.
+      # Reads the cached snapshot (fetching it only when there is none yet): it never blocks on the full refresh that
+      # `metadata` runs once the last one is `metadata_max_age` old. Keeping a topic young is the caller's business
+      # (`metadata_tracker.ensure_fresh` / `stale!`).
       def leader_for(topic_name, partition)
-        snapshot = metadata
+        snapshot = @metadata || metadata
         what = "#{topic_name}-#{partition}"
         topic = snapshot.topics[topic_name] or
           raise Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "topic #{topic_name.inspect} is not in the cached metadata")
@@ -146,6 +168,7 @@ module Async
       end
 
       def close
+        @metadata_tracker&.close
         @pool.close
         self
       end
@@ -162,11 +185,18 @@ module Async
         fetched.nil? || (!topics.nil? && (topics - fetched).empty?)
       end
 
-      def age(snapshot) = @clock.call - snapshot.fetched_at
-
+      # Whether the cache is younger than `metadata_min_age` for what a caller asking for `topics` needs: every
+      # named topic fetched within the floor (a refresh of other topics does not count); all topics (nil) fetched
+      # by a full refresh within it; no topics ([], brokers only) a refresh of any kind within it.
       def fresh?(topics)
-        covered = topics.nil? ? @full : topics.all? {|name| @metadata.topics.key?(name)}
-        covered && age(@metadata) < @metadata_min_age
+        now = @clock.call
+        if topics.nil?
+          @full && now - @full_fetched_at < @metadata_min_age
+        elsif topics.empty?
+          now - @refreshed_at < @metadata_min_age
+        else
+          topics.all? {|name| (fetched = @metadata.topic_fetched_at[name]) && now - fetched < @metadata_min_age}
+        end
       end
 
       # The fetch runs in a task of its own, not in the caller's fiber: a refresh holds the shared :normal
@@ -189,11 +219,10 @@ module Async
             @metadata = update
             @full = topics.nil?
             @full_fetched_at = update.fetched_at
-            @topic_fetched_at = update.topics.keys.to_h {|name| [name, update.fetched_at]} if topics.nil?
           else
             @metadata = @metadata.merge_topics(update)
           end
-          update.topics.each_key {|name| @topic_fetched_at[name] = update.fetched_at}
+          @refreshed_at = update.fetched_at
           drop_moved_brokers(previous, @metadata)
           completed = true
           flight.finish(value: @metadata)

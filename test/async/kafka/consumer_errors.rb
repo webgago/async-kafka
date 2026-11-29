@@ -270,7 +270,7 @@ describe "Async::Kafka::Consumer error handling" do
     it "classifies a Protocol::DecodeError without NoMethodError" do
       ct_run(topics: {"t" => 1}) do |consumer|
         fetcher = consumer.instance_variable_get(:@fetcher)
-        error = ct_outcome {fetcher.send(:surface_refresh_failure, ["t"], CK::Protocol::DecodeError.new("bad metadata"))}
+        error = ct_outcome {fetcher.send(:metadata_round, ["t"], CK::Protocol::DecodeError.new("bad metadata"))}
         expect(error).not.to be_a(NoMethodError)
       end
     end

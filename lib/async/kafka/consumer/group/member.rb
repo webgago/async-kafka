@@ -362,9 +362,11 @@ module Async
             return unless @snapshot
             topics = @snapshot_topics
             begin
-              @cluster.refresh_metadata!(topics: topics, force: true)
+              # One attempt, through the cluster's tracker: it shares the request with whoever else needs these topics.
+              tracker = @cluster.metadata_tracker
+              return unless tracker.wait(tracker.stale!(topics), until_failure: true)
             # Not `rescue Error` + transient?: any broker or transport failure, retriable or not, only skips this check.
-            rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
+            rescue ConnectionError, NoBrokerAvailableError, KafkaError, ClosedError => e
               Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
               return
             end
@@ -648,9 +650,10 @@ module Async
             return if @leader && @snapshot
             @snapshot_topics = @topics
             begin
-              @cluster.refresh_metadata!(topics: @topics)
+              # The cached metadata of these topics is good when none is older than the cluster's metadata_min_age.
+              @cluster.metadata_tracker.ensure_fresh(@topics, max_age: @cluster.metadata_min_age, until_failure: true)
             # Not `rescue Error` + transient?: any broker or transport failure, retriable or not, is only logged.
-            rescue ConnectionError, NoBrokerAvailableError, KafkaError => e
+            rescue ConnectionError, NoBrokerAvailableError, KafkaError, ClosedError => e
               Console.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
             end
             report_topic_errors(@topics)

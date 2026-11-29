@@ -290,7 +290,7 @@ describe "Async::Kafka::Producer::Sender acknowledgements" do
     end
     producer.define_singleton_method(:clock) {-> {now[0]}}
     producer.define_singleton_method(:reset_producer_id) {|error| resets << error}
-    producer.define_singleton_method(:request_refresh) {|*, **| nil}
+    producer.define_singleton_method(:stale_metadata) {|*, **| nil}
     [accumulator, identity, Async::Kafka::Producer::Sender.new(producer, 1), resets]
   end
 
