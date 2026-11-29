@@ -129,27 +129,15 @@ module Async
           # UNSTABLE_OFFSET_COMMIT: a transaction has pending offsets) for up to `timeout` seconds.
           def fetch(tps, timeout: @settings.api_timeout)
             return {} if tps.empty?
-            started = @settings.clock.call
-            attempt = 0
-            last_error = nil
-            loop do
-              left = timeout - (@settings.clock.call - started)
-              raise last_error if left <= 0 && last_error # the backoff sleep overran the deadline
-              begin
-                check_open!("the consumer was closed before the read of the committed offsets finished")
-                @coordinator.ensure!(deadline: [left, 0].max)
-                check_open!("the consumer was closed before the read of the committed offsets finished")
-                left = timeout - (@settings.clock.call - started) # the lookup used part of it
-                return attempt_fetch(tps, left)
-              rescue Error => e
-                raise unless e.transient?
-                last_error = e
-                attempt += 1
-                delay = @backoff.delay(attempt)
-                raise e if @settings.clock.call - started + delay > timeout
-                sleep(delay)
-                check_open!("the consumer was closed before the read of the committed offsets finished")
-              end
+            clock = @settings.clock
+            started = clock.call
+            left = -> {timeout - (clock.call - started)}
+            closed = "the consumer was closed before the read of the committed offsets finished"
+            Retry.until_deadline(started + timeout, backoff: @backoff, classify: Retry::TRANSIENT, clock: clock) do
+              check_open!(closed)
+              @coordinator.ensure!(deadline: [left.call, 0].max)
+              check_open!(closed)
+              attempt_fetch(tps, left.call) # the lookup used part of the budget
             end
           end
 

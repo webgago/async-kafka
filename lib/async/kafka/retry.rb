@@ -135,6 +135,10 @@ module Async
         end
       end
 
+      # The usual `classify` of `until_deadline`: retry the library's transient errors (see Error#transient?),
+      # raise everything else.
+      TRANSIENT = ->(error, _attempt) {error.is_a?(Error) && error.transient? ? :retry : :raise}
+
       # Whether `error` says it is worth another attempt. Only the library's own errors answer `retriable?`; any
       # other StandardError (a custom socket_factory raising RuntimeError, ...) is not retriable and never raises
       # NoMethodError when asked.
