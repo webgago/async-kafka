@@ -73,7 +73,7 @@ module Async
           # [next_sequence, acked_sequence] of evicted queues: the broker still expects the next sequence after
           # them. Forgotten when the producer id changes.
           @retained_sequences = {}
-          @next_eviction = 0
+          @topic_queues = Hash.new(0) # topic => number of queues
           @by_leader = Hash.new {|hash, node| hash[node] = []}
           @buffered_records = 0
           @buffered_bytes = 0
@@ -298,11 +298,9 @@ module Async
         # Drops the queues that have been idle (nothing open, queued or in flight) since `ttl` seconds before `now`,
         # so a producer that wrote to many partitions once does not keep their state forever; a partition written
         # again gets a fresh queue. The sequence numbers of an idempotent producer are kept (two integers per
-        # partition): the broker still expects the next one. Looks at the queues at most every ttl / 4 seconds.
+        # partition): the broker still expects the next one. Walks all queues: the caller paces it.
         # Returns the evicted [topic, partition] keys.
         def evict_idle(now, ttl)
-          return [] if now < @next_eviction
-          @next_eviction = now + ttl / 4.0
           evicted = []
           @queues.delete_if do |key, queue|
             next false unless queue.idle? && now - queue.last_active >= ttl
@@ -312,6 +310,7 @@ module Async
             move_to_leader(queue, nil)
             @unled.delete(queue)
             queue.expiry_key = queue.timer_key = nil
+            @topic_queues.delete(key[0]) if (@topic_queues[key[0]] -= 1) <= 0
             evicted << key
             true
           end
@@ -320,7 +319,8 @@ module Async
         end
 
         def queue_count = @queues.size
-        def topics = @queues.each_key.map(&:first).uniq
+        # Does `topic` have a queue (whatever is in it)?
+        def topic_queued?(topic) = @topic_queues.key?(topic)
 
         # ---- settling ----
 
@@ -398,6 +398,7 @@ module Async
         def queue_for(topic, partition)
           @queues[[topic, partition]] ||= Queue.new(topic, partition).tap do |queue|
             queue.last_active = @clock.call
+            @topic_queues[topic] += 1
             if (sequences = @retained_sequences.delete([topic, partition]))
               queue.next_sequence, queue.acked_sequence = sequences
             end

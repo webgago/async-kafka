@@ -96,7 +96,7 @@ module Async
         @logger = resolved[:logger]
         @tracker = @cluster.metadata_tracker
         @lifecycle = Lifecycle.new(close_latch)
-        @known_topics = Set.new
+        @known_topics = {} # topic => when this producer first needed it (it is watched in the tracker until forgotten)
         @partition_cache = {}
         partitioner = @config.partitioner
         @accumulator = Accumulator.new(max_batch_bytes: @config.max_batch_bytes, linger: @config.linger,
@@ -106,10 +106,10 @@ module Async
           on_settled: method(:entry_settled), logger: @logger)
         @idempotence = Idempotence.new(@config.idempotent).bind(accumulator: @accumulator, cluster: @cluster,
           owner: self, backoff: @config.backoff, on_refresh: ->(topics) {@dispatcher.stale_metadata(topics)},
-          known_topics: -> {@known_topics.to_a}, on_fatal: method(:fatal!), wake: -> {@dispatcher.wake})
+          known_topics: -> {@known_topics.keys}, on_fatal: method(:fatal!), wake: -> {@dispatcher.wake})
         @dispatcher = Dispatcher.new(config: @config, cluster: @cluster, tracker: @tracker,
           accumulator: @accumulator, idempotence: @idempotence, owner: self, fatal: -> {@lifecycle.error},
-          on_fatal: method(:fatal!), on_stop: method(:stopped_from_outside))
+          on_fatal: method(:fatal!), on_stop: method(:stopped_from_outside), on_idle: method(:forget_idle))
         @callbacks = Async::Queue.new
         @callback_task = @parent.async(transient: true, annotation: "kafka producer callbacks") {run_callbacks}
         @dispatcher.start(@parent)
@@ -324,7 +324,27 @@ module Async
 
       # Also topics served from (shared) cached metadata get renewed periodically.
       def known(topic)
-        @tracker.watch([topic]) if @known_topics.add?(topic)
+        return if @known_topics.key?(topic)
+        @known_topics[topic] = @config.clock.call
+        @tracker.watch([topic])
+      end
+
+      # Housekeeping, run by the dispatcher: drops the queues that were idle for metadata_max_idle and forgets the
+      # topics that have none left and were first needed that long ago: their metadata watch is released (the
+      # tracker stops renewing them) and the cached partition lists go. Producing to such a topic again simply
+      # starts over (`known`). Returns whether anything is left that may age out later.
+      def forget_idle(now)
+        ttl = @config.metadata_max_idle
+        @accumulator.evict_idle(now, ttl)
+        forgotten = @known_topics.select {|topic, since| now - since >= ttl && !@accumulator.topic_queued?(topic)}.keys
+        unless forgotten.empty?
+          forgotten.each do |topic|
+            @known_topics.delete(topic)
+            @partition_cache.delete(topic)
+          end
+          @tracker.unwatch(forgotten)
+        end
+        !@known_topics.empty? || @accumulator.queue_count.positive?
       end
 
       # Auto-creation is off, so a topic that does not exist yet may appear (created by someone else): keep
@@ -415,7 +435,7 @@ module Async
       # fiber instead of waiting for it, so a callback that never returns cannot keep the sockets open.
       def shutdown(wait_callbacks: true)
         @lifecycle.transition!(:closed)
-        @tracker.unwatch(@known_topics.to_a) # one release per watch: other clients of the cluster keep theirs
+        @tracker.unwatch(@known_topics.keys) # one release per watch: other clients of the cluster keep theirs
         @known_topics.clear
         @dispatcher.stop
         @accumulator.fail_all(@lifecycle.error || ProducerClosedError.new("the producer was closed before the record was delivered"))

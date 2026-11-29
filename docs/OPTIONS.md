@@ -39,6 +39,7 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 | `max_in_flight` | 5 | requests | max.in.flight.requests.per.connection | requests in flight per broker (and, with idempotence, batches per partition) |
 | `retry_ambiguous` | true | true/false |  | retry a request whose outcome is unknown (at least once); false fails those records instead (at most once) |
 | `max_block` | nil (forever) | seconds | max.block.ms | how long `produce` waits for buffer room before BufferFullError |
+| `metadata_max_idle` | 300 | seconds | metadata.max.idle.ms | a topic nothing was produced to for this long is forgotten (its buffer state and metadata renewal are dropped); producing to it again works as for a new topic |
 | `client_id` | "async-kafka-producer" | string | client.id | sent to the brokers in every request |
 | `request_timeout` | 30 | seconds | request.timeout.ms | how long the broker may take to answer a request |
 | `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay between retries (jittered, exponential up to retry_backoff_max) |

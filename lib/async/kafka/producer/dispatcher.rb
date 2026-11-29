@@ -25,7 +25,11 @@ module Async
         # on_fatal::     ->(error)
         # on_stop::      -> the fiber ended without close or a fatal error (the reactor ended): the producer is
         #                dead, refuse new records
-        def initialize(config:, cluster:, tracker:, accumulator:, idempotence:, owner:, fatal:, on_fatal:, on_stop:)
+        # on_idle::      ->(now) housekeeping, called every metadata_max_idle / 4 seconds while it says there is
+        #                something left to age out: forget what has been idle for metadata_max_idle; returns whether
+        #                anything remains
+        def initialize(config:, cluster:, tracker:, accumulator:, idempotence:, owner:, fatal:, on_fatal:, on_stop:,
+          on_idle: ->(_now) {false})
           @config = config
           @cluster = cluster
           @tracker = tracker
@@ -35,6 +39,8 @@ module Async
           @fatal = fatal
           @on_fatal = on_fatal
           @on_stop = on_stop
+          @on_idle = on_idle
+          @idle_check_at = nil
           @wakeup = Wakeup.new
           @senders = {}
           @snapshot = nil
@@ -99,7 +105,17 @@ module Async
           @idempotence.start(@root)
           ensure_senders
           @senders.each_value(&:wake)
-          [@accumulator.next_deadline(now), deadline].compact.min
+          [@accumulator.next_deadline(now), deadline, idle_check(now)].compact.min
+        end
+
+        # Runs the idle housekeeping when it is due and returns when it is due next (nil: nothing to age out, the
+        # next produce wakes the dispatcher and arms it again).
+        def idle_check(now)
+          if @idle_check_at && now >= @idle_check_at
+            @idle_check_at = nil
+            return nil unless @on_idle.call(now)
+          end
+          @idle_check_at ||= now + @config.metadata_max_idle / 4.0
         end
 
         def refresh_leaders
