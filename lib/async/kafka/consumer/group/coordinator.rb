@@ -6,6 +6,7 @@ require "async/condition"
 require_relative "../../errors"
 require_relative "../../retry"
 require_relative "../../deadline"
+require_relative "../../single_flight"
 
 module Async
   module Kafka
@@ -46,31 +47,6 @@ module Async
         class Coordinator
           FIND = Protocol::Messages::FindCoordinatorRequest
           GROUP_KEY = 0
-
-          # One lookup in progress; waiters block in #wait.
-          class Flight
-            class Expired < StandardError; end
-
-            def initialize
-              @condition = Async::Condition.new
-              @done = false
-            end
-
-            def wait
-              @condition.wait until @done
-              raise @error if @error
-              @value
-            end
-
-            def finish(value: nil, error: nil)
-              return if @done
-              @value = value
-              @error = error
-              @done = true
-              @condition.signal
-            end
-          end
-          private_constant :Flight
 
           attr_reader :group_id, :node_id
 
@@ -144,13 +120,10 @@ module Async
 
           # Joins a lookup another fiber started (which may retry for much longer than `deadline` allows).
           def wait_for(flight, deadline)
-            return flight.wait if deadline.nil?
-            expired = Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE,
-              "still looking up the coordinator of group #{@group_id.inspect} after #{deadline}s")
-            raise expired if deadline <= 0
-            Async::Task.current.with_timeout(deadline, Flight::Expired) {flight.wait}
-          rescue Flight::Expired
-            raise expired
+            flight.wait(deadline) do
+              raise Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE,
+                "still looking up the coordinator of group #{@group_id.inspect} after #{deadline}s")
+            end
           end
 
           def connection(node = @node_id)
@@ -164,7 +137,7 @@ module Async
           end
 
           def lookup(attempts, deadline)
-            flight = @flight = Flight.new
+            flight = @flight = SingleFlight.new
             done = false
             limit = deadline && Deadline::CLOCK.call + deadline
             begin

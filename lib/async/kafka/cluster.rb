@@ -8,6 +8,7 @@ require_relative "metadata"
 require_relative "connection"
 require_relative "connection_pool"
 require_relative "security"
+require_relative "single_flight"
 
 module Async
   module Kafka
@@ -22,36 +23,6 @@ module Async
       MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
       # First Metadata version with allow_auto_topic_creation; older ones cannot ask the broker not to create topics.
       MIN_METADATA_VERSION = 4
-
-      # One refresh in progress for `topics` (nil = all topics); waiters block in #wait and get its result (or error).
-      class Flight
-        def initialize(topics)
-          @topics = topics
-          @condition = Async::Condition.new
-          @done = false
-        end
-
-        def done? = @done
-
-        # Whether this refresh fetches everything a caller asking for `topics` needs.
-        def covers?(topics)
-          @topics.nil? || (!topics.nil? && (topics - @topics).empty?)
-        end
-
-        def wait
-          @condition.wait until @done
-          raise @error if @error
-          @value
-        end
-
-        def finish(value: nil, error: nil)
-          @value = value
-          @error = error
-          @done = true
-          @condition.signal
-        end
-      end
-      private_constant :Flight
 
       attr_reader :bootstrap_servers, :client_id, :metadata_max_age, :security
 
@@ -141,7 +112,7 @@ module Async
         topics = topics&.map(&:to_s)&.uniq
         while (flight = @flight) && !flight.done?
           snapshot = flight.wait
-          return snapshot if flight.covers?(topics)
+          return snapshot if covers?(flight.key, topics)
         end
         return @metadata if !force && @metadata && fresh?(topics)
         run_refresh(topics)
@@ -186,6 +157,11 @@ module Async
 
       private
 
+      # Whether a refresh of `fetched` (nil = all topics) fetches everything a caller asking for `topics` needs.
+      def covers?(fetched, topics)
+        fetched.nil? || (!topics.nil? && (topics - fetched).empty?)
+      end
+
       def age(snapshot) = @clock.call - snapshot.fetched_at
 
       def fresh?(topics)
@@ -198,7 +174,7 @@ module Async
       # would terminate that connection and fail every unrelated request in flight on it. The caller only waits
       # for the flight, so cancelling it merely stops the waiting; the refresh finishes and caches its answer.
       def run_refresh(topics)
-        flight = @flight = Flight.new(topics)
+        flight = @flight = SingleFlight.new(topics)
         owner = @parent&.alive? ? @parent : Async::Task.current
         owner.async(annotation: "kafka metadata refresh") {fly(flight, topics)}
         flight.wait
