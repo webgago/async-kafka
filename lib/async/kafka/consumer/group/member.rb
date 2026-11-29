@@ -452,34 +452,28 @@ module Async
             @leader = false
           end
 
+          # Joins and syncs until it works: no deadline of its own (the caller closes or cancels it). The backoff counts
+          # every failed round, the quiet ones (a Rejoin without `backoff`) included, and the first two of those are
+          # retried at once.
           def join_and_sync
-            failures = 0
-            loop do
-              check_closing!
-              begin
-                join = join_group
-                sync = sync_group(join)
-                return finish_join(sync)
-              rescue Rejoin => e
-                if e.backoff
-                  failures += 1
-                  pause(failures)
-                else
-                  failures += 1
-                  pause(failures) if failures > 2
-                end
-              rescue Error => e
-                raise unless e.transient?
-                failures += 1
-                Console.debug(self, "joining group #{@group.group_id.inspect}: #{e.class}: #{e.message}")
-                @coordinator.invalidate! unless e.is_a?(KafkaError) # transport trouble: the coordinator may have moved
-                pause(failures)
+            classify = lambda do |error, failures|
+              case error
+              when Rejoin then error.backoff || failures > 2 ? :retry : :retry_now
+              when Error then error.transient? ? :retry : :raise
+              else :raise
               end
             end
-          end
-
-          def pause(failures)
-            sleep(@backoff.delay(failures))
+            on_retry = lambda do |error, _failures, _delay|
+              next if error.is_a?(Rejoin)
+              Console.debug(self, "joining group #{@group.group_id.inspect}: #{error.class}: #{error.message}")
+              @coordinator.invalidate! unless error.is_a?(KafkaError) # transport trouble: the coordinator may have moved
+            end
+            Retry.until_deadline(nil, backoff: @backoff, classify: classify, on_retry: on_retry) do
+              check_closing!
+              join = join_group
+              sync = sync_group(join)
+              finish_join(sync)
+            end
           end
 
           def join_group
