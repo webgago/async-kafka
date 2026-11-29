@@ -43,7 +43,7 @@ class FakeBroker
   # State shared by the brokers of one fake cluster: who leads which partition, the partition logs (with a
   # broker-like idempotence check) and producer ids.
   class Directory
-    attr_reader :brokers, :topics, :logs, :batches, :init_requests, :fetch_logs
+    attr_reader :brokers, :topics, :logs, :batches, :init_requests, :fetch_logs, :internal_topics, :topic_configs
 
     # topics: {"name" => partition_count | [leader_node_id, ...]} (-1 = no leader). Counts are led by the
     # first broker that joins.
@@ -57,6 +57,8 @@ class FakeBroker
       @next_pid = 1000
       @init_requests = []
       @fetch_logs = Hash.new {|h, k| h[k] = FakeLog.new}
+      @internal_topics = []
+      @topic_configs = {}
     end
 
     # The log Fetch and ListOffsets serve for a partition (see FakeLog).
@@ -271,6 +273,8 @@ class FakeBroker
     when 1 then fetch(request, hook: hook)
     when 2 then list_offsets(request)
     when 22 then init_producer_id(request)
+    when 19 then create_topics(request)
+    when 20 then delete_topics(request)
     when 17, 36 then raise "SASL request without a FakeSasl on the broker"
     else raise "FakeBroker has no handler for api_key #{request.api_key}"
     end
@@ -335,13 +339,43 @@ class FakeBroker
             error_code: leader.negative? ? 5 : 0, leader_epoch: @directory.log(name, i).leader_epoch, replica_nodes: [leader], isr_nodes: [leader])
         end
         Messages::MetadataResponse::MetadataResponseTopic.new(name: name, topic_id: ("\x01" * 16).b,
-          partitions: partitions)
+          is_internal: @directory.internal_topics.include?(name), partitions: partitions)
       end
     end
     brokers = @directory.brokers.map do |b|
       Messages::MetadataResponse::MetadataResponseBroker.new(node_id: b.node_id, host: "127.0.0.1", port: b.port)
     end
     Messages::MetadataResponse.new(brokers: brokers, cluster_id: "fake", controller_id: @node_id, topics: topics)
+  end
+
+  # Creates topics led by this broker (a topic that exists answers TOPIC_ALREADY_EXISTS, a bad count or replication
+  # factor the broker's own codes) and remembers the requested configs in directory.topic_configs.
+  def create_topics(request)
+    results = request.message.topics.map do |topic|
+      code = if @directory.topics.key?(topic.name) then 36
+      elsif topic.num_partitions < 1 then 37
+      elsif topic.replication_factor < 1 || topic.replication_factor > @directory.brokers.size then 38
+      else 0
+      end
+      if code.zero?
+        @directory.topics[topic.name] = Array.new(topic.num_partitions) {@node_id}
+        @directory.topic_configs[topic.name] = topic.configs.to_h {|c| [c.name, c.value]}
+      end
+      Messages::CreateTopicsResponse::CreatableTopicResult.new(name: topic.name, error_code: code,
+        error_message: (code.zero? ? nil : "fake broker says no"), num_partitions: topic.num_partitions,
+        replication_factor: topic.replication_factor)
+    end
+    Messages::CreateTopicsResponse.new(topics: results)
+  end
+
+  def delete_topics(request)
+    message = request.message
+    names = message.topics.empty? ? message.topic_names : message.topics.map(&:name)
+    results = names.map do |name|
+      code = @directory.topics.delete(name) ? 0 : 3
+      Messages::DeleteTopicsResponse::DeletableTopicResult.new(name: name, error_code: code)
+    end
+    Messages::DeleteTopicsResponse.new(responses: results)
   end
 
   def init_producer_id(request)
