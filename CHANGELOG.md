@@ -27,11 +27,14 @@ All notable changes to this project are recorded here. The format follows
 
 - **Metadata.** `Cluster#metadata_tracker`: one `Cluster::MetadataTracker` per cluster that owns the age of each
   topic, `stale!` marks that return an epoch to wait for, and a single coalescing background refresher with backoff.
-  The producer uses it for all its metadata refreshing (periodic renewal, retry of failed sends, waiting for new
-  topics); consumer and group member do not use it yet.
+  Watches are reference-counted per topic, so clients that share a `Cluster` never stop each other's renewals.
+  The producer, the consumer's fetcher, `Offsets` lookups and the group member (`check_topics`, `record_snapshot`)
+  all use it for their metadata refreshing; no client keeps a refresh algorithm of its own any more.
+  `MetadataTracker#ensure_fresh(topics, max_age:)` fetches only the topics older than `max_age`.
 
 ### Removed
 
+- **`Cluster#metadata_age`.** Nothing uses it; use `Cluster#topic_age(name)` (per topic) instead.
 - **Producer: the `batch_sealed(topic, partition)` partitioner hook.** A custom partitioner that defines it is no
   longer called, and nothing warns about it. The built-in partitioner keeps its sticky behaviour (keyless records
   stay on one partition until its batch is sealed, then move), now wired internally. An explicit `partition:` still
@@ -83,6 +86,12 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- **Consumer: metadata freshness is per topic.** The fetcher used the age of the whole cluster snapshot, so on a
+  shared `Cluster` a refresh of another topic made the consumer's topics look fresh and they were not renewed.
+- **No 300 s stall in offset lookups.** `beginning_offsets`, `end_offsets`, `offsets_for_times` and `position`
+  resolved leaders through `Cluster#metadata`, which fetched every topic of the cluster whenever the last full
+  refresh was `metadata_max_age` old. `Cluster#leader_for` now reads the cache, and only a topic that is itself old is
+  fetched.
 - A stall every `metadata_max_age` (300 s by default): once the last full refresh was that old, the next
   `Cluster#connection` or `#broker` (a sender connecting, a fetch) blocked on a Metadata request for every topic in the
   cluster, which can be megabytes on a large cluster. Both now read the cached broker list and refresh it, for the

@@ -108,10 +108,8 @@ module Async
         @metadata
       end
 
-      # The last snapshot without any network I/O (nil before the first refresh), and its age in seconds.
+      # The last snapshot without any network I/O (nil before the first refresh); see #topic_age for the age of a topic.
       def cached_metadata = @metadata
-      # Seconds since the last refresh of any kind (full or partial); see #topic_age for the age of one topic.
-      def metadata_age = @refreshed_at && @clock.call - @refreshed_at
 
       # Seconds since `name` was last fetched (by a full or a partial refresh), nil when it never was. A partial
       # refresh of other topics does not make it younger.
