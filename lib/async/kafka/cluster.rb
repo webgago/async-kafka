@@ -9,6 +9,7 @@ require_relative "connection"
 require_relative "connection_pool"
 require_relative "security"
 require_relative "single_flight"
+require_relative "cluster/metadata_tracker"
 
 module Async
   module Kafka
@@ -48,6 +49,7 @@ module Async
         @full_fetched_at = nil
         @refreshed_at = nil
         @flight = nil
+        @metadata_tracker = nil
         @parent = parent
         @pool = ConnectionPool.new do |host, port, node_id|
           Connection.new(host, port, node_id: node_id, client_id: client_id, socket_factory: socket_factory,
@@ -77,6 +79,15 @@ module Async
         broker = broker(node_id)
         key = owner ? [node_id, purpose, owner] : [node_id, purpose]
         @pool.checkout(key, broker.host, broker.port, node_id: node_id)
+      end
+
+      # The one MetadataTracker of this cluster: per-topic freshness, stale marks and a background refresher shared
+      # by every client of the cluster. Created on first use; closed with the cluster.
+      def metadata_tracker
+        @metadata_tracker ||= MetadataTracker.new(
+          fetch: ->(topics) {refresh_metadata!(topics: topics, force: true)},
+          max_age: @metadata_max_age, clock: @clock, seed: ->(topic) {@metadata&.topic_fetched_at&.[](topic)},
+          parent: -> {@parent&.alive? ? @parent : Async::Task.current})
       end
 
       # Closes and forgets the connections that were opened with `owner: owner`.
@@ -156,6 +167,7 @@ module Async
       end
 
       def close
+        @metadata_tracker&.close
         @pool.close
         self
       end

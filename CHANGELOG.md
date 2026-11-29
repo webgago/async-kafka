@@ -25,6 +25,10 @@ All notable changes to this project are recorded here. The format follows
 - **Security.** TLS (including mutual TLS), SASL PLAIN, SCRAM-SHA-256/512 and OAUTHBEARER, re-authentication
   (KIP-368), and configuration objects that mask secrets.
 
+- **Metadata.** `Cluster#metadata_tracker`: one `Cluster::MetadataTracker` per cluster that owns the age of each
+  topic, `stale!` marks that return an epoch to wait for, and a single coalescing background refresher with backoff.
+  Producer, consumer and group member do not use it yet.
+
 ### Removed
 
 - **Producer: the `batch_sealed(topic, partition)` partitioner hook.** A custom partitioner that defines it is no
@@ -78,6 +82,13 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- A stall every `metadata_max_age` (300 s by default): once the last full refresh was that old, the next
+  `Cluster#connection` or `#broker` (a sender connecting, a fetch) blocked on a Metadata request for every topic in the
+  cluster, which can be megabytes on a large cluster. Both now read the cached broker list and refresh it, for the
+  brokers only, when the node is missing. `Cluster#brokers` no longer refreshes an old cache either.
+- A refresh of some topics no longer makes the rest of the cached snapshot look fresh: `ClusterMetadata` keeps the
+  fetch time of each topic (`topic_fetched_at`) and `merge_topics` leaves `fetched_at` (the time of the full refresh)
+  alone; the `metadata_min_age` floor is applied per topic.
 - Closing one `Producer` or consumer on a `Cluster` shared with other clients no longer fails their in-flight
   Produce or Fetch requests (for a non-idempotent producer that also removes a duplicate write).
 - Secrets no longer appear in YAML, `as_json` or Marshal dumps of configuration objects.
