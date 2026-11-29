@@ -251,7 +251,7 @@ space reserved until its callback has been taken off the queue.
 changed; keep a set of partitions that have buffered data; give the Accumulator a deadline heap and a
 leaderless set; drop idle queues and topics after a TTL.
 
-#### I-M7. Each produced byte is copied 5-6 times
+#### I-M7. Each produced byte is copied 5-6 times (done except two items measured without gain; see docs/PERFORMANCE.md)
 
 - `RecordBatch.build` wraps every record again even when it already is a `Record`
   (`record_batch.rb:109-113`), builds a fresh `Encoder` and calls `to_s` per record (172-188), copies the
@@ -267,7 +267,18 @@ leaderless set; drop idle queues and topics after a TTL.
 `bytesplice`); skip the re-wrap for real `Record`s; write with `io.write(prefix, header, body)` instead of
 concatenating; add a one-byte fast path for varints below 128.
 
-#### I-M8. Decoding runs a pure-Ruby CRC on every batch and builds two objects per record
+**Status:** done, with the measurements in docs/PERFORMANCE.md. `RecordBatch.build` writes one buffer and patches the
+length and CRC afterwards (`bytesplice`), does not re-wrap `Record`s, and computes each record's length from its
+field sizes instead of encoding it twice (-46% without the CRC); `Connection#write_request` writes
+`io.write(prefix, header, body)`; `write_varint` no longer allocates a String per byte (-15% to -30%); `Encoder#raw`
+skips the `ascii_only?` check and copy on Ruby 3.4+ (-30% to -50%). Two items were measured and left out:
+`pack(..., buffer:)` for the fixed-width ints (no gain) and skipping the `.b` in `Framing.frame` (no gain; the claim
+above that `.b` always copies is wrong: it shares the buffer copy-on-write, the real copies were `<<` and
+`header + body`). A separate one-byte varint branch was not needed: the loop already takes it. Also note what the
+numbers showed: the pure-Ruby CRC is 62-93% of `build`, so the copies together were about 1.3 ms of a 3.3-19 ms
+batch of 500 records; see I-M8.
+
+#### I-M8. Decoding runs a pure-Ruby CRC on every batch and builds two objects per record (done; the retained-slice concern is narrower than written; see docs/PERFORMANCE.md)
 
 - `CRC32C.pure` runs on every batch built and every batch fetched (`record_batch/crc32c.rb:41-70`;
   `record_batch.rb:138`, `213`). An `implementation=` hook exists, but nothing plugs in a native implementation
@@ -282,6 +293,15 @@ concatenating; add a one-byte fast path for varints below 128.
 **Refactor:** detect a native CRC-32C behind the existing hook (as an optional dependency); let
 `decode_records` take a record factory so `FetchParser` builds `ConsumerRecord`s directly; possibly `dup`
 values that are much smaller than their buffer.
+
+**Status:** done. `CRC32C` picks up an installed `digest-crc` (`digest/crc32c`) automatically, inside a rescue of
+`LoadError`, with no gemspec dependency, and `ASYNC_KAFKA_PURE_CRC32C=1` forces pure Ruby (a native CRC makes the CRC
+step 14x faster: 500 KB in 1.25 ms instead of 17.9 ms, and consume/produce of 1 KB records 4x in the macro run).
+`RecordBatch.decode` / `decode_all` take `record_factory:` and `FetchParser` builds `ConsumerRecord`s directly (-12%
+per record). **The retained-slice claim was wrong as written:** on Ruby 3.4.7 only a slice that reaches the end of its
+parent shares it (200 mid-buffer slices of 100 B hold 31 KB, tail slices 195 MB). In the decoder that can only be the
+last header value of the last record of a batch; that one value is now copied (13.2 MB retained by 50 kept values
+before, 14 KB now). No other value is copied. Also added: a one-byte fast path in `Decoder#uvarint`/`#varint`.
 
 ### Low
 
@@ -596,6 +616,6 @@ is a good feature that is only mentioned inside a code comment; document it.
    record helpers, `commit(record)`, keyword `wait`.
 5. **Split the big classes (I-H3, I-H4, I-M1, I-M2).** A state table for `Member`, splitting `Producer`, a
    shared client lifecycle and option schemas.
-6. **Performance (I-M5, I-M6, I-M7, I-M8).** Bound the callback queue first (it is a memory-safety issue), then
+6. **Performance (I-M5, I-M6, I-M7, I-M8; I-M6 to I-M8 done).** Bound the callback queue first (it is a memory-safety issue), then
    measure with `examples/07_benchmark.rb` before and after each hot-path change.
 7. **Cleanup (I-L*, A-L*).**

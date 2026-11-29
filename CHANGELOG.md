@@ -6,6 +6,20 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+### Performance (I-M7, I-M8)
+
+- Building and decoding record batches is faster: batches are encoded in one buffer, requests are written without
+  concatenating the body, the consumer builds its records in one step. Producing 100-byte records is about 15%
+  faster in the example benchmark (docs/PERFORMANCE.md).
+- The CRC-32C of record batches uses the `digest-crc` gem (its C extension) when it is installed, which makes
+  producing and consuming 1 KB records about 4 times faster. Nothing new is required: add `gem "digest-crc"` to your
+  own Gemfile to opt in; without it the built-in pure Ruby version is used as before. Set
+  `ASYNC_KAFKA_PURE_CRC32C=1` to keep the pure Ruby version. New `CRC32C.implementation_name` and
+  `CRC32C.detect_native`.
+- `RecordBatch.decode` and `decode_all` accept `record_factory:` to build their own record objects.
+- A header value you keep from a fetched batch no longer keeps the whole fetch response in memory.
+- New example `examples/08_codec_benchmark.rb` (no broker needed).
+
 ### Performance and memory (I-M6)
 
 - The Accumulator keeps deadline heaps and a set of leaderless queues instead of scanning every queue on each
