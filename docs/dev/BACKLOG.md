@@ -4,8 +4,9 @@ One register of everything that is open or unverified, as of version 0.2.0 (`07c
 the order is by area, the ids are stable (`B-01`, ...), and nothing here says what to do first. Flaky tests are not
 listed: the test suite is treated as stable.
 
-Status values: **NOT BUILT** (a feature that does not exist), **PARTIAL** (exists, with a stated gap), **KNOWN LIMIT**
-(behaviour that is accepted or deliberate, may be revisited), **RESOLVED** (fixed on this tree; the entry is kept so the id stays stable), **UNVERIFIED** (a claim or behaviour nobody has checked).
+Status values: **DONE** (was open, now built or fixed; the entry stays so that its id and history do not move),
+**NOT BUILT** (a feature that does not exist), **PARTIAL** (exists, with a stated gap), **KNOWN LIMIT**
+(behaviour that is accepted or deliberate, may be revisited), **UNVERIFIED** (a claim or behaviour nobody has checked).
 "Evidence" is `file:line` on this tree, relative to the repository root. Where an item rests on a report of an earlier
 read-only audit that was not re-checked, it says so. Detailed findings with reproductions are in
 [`INVESTIGATIONS.md`](INVESTIGATIONS.md); the current state is in [`STATUS.md`](STATUS.md).
@@ -26,9 +27,9 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-10 | OUT_OF_ORDER_SEQUENCE_NUMBER retry loop | PARTIAL | Producer |
 | B-11 | acks=0 records are lost when the broker rejects the request | KNOWN LIMIT | Producer |
 | B-12 | Producer transactions | NOT BUILT | Producer |
-| B-13 | Broker-side MESSAGE_TOO_LARGE batch splitting | RESOLVED | Producer |
+| B-13 | Broker-side MESSAGE_TOO_LARGE batch splitting | DONE | Producer |
 | B-14 | Produce response leader hints and adaptive partitioning | NOT BUILT | Producer |
-| B-15 | Retired senders are never removed | RESOLVED | Producer |
+| B-15 | Retired senders are never removed | DONE | Producer |
 | B-16 | `Partitioner::RoundRobin` cursor never shrinks and is not wired in | KNOWN LIMIT | Producer |
 | B-17 | Stale-leader handling was never audited | UNVERIFIED | Producer |
 | B-18 | KIP-848 (new group protocol) | NOT BUILT | Consumer/Groups |
@@ -211,7 +212,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-13. Broker-side MESSAGE_TOO_LARGE batch splitting
 
-- **Status:** RESOLVED (producer-hardening)
+- **Status:** DONE
 - **What:** When the broker answers `MESSAGE_TOO_LARGE` (non-retriable) for a batch of two or more records,
   `Sender#handle_partition` now calls `Accumulator#split_rejected`: the batch is split in half and both halves go back to
   the head of the partition's queue (a half that is still too large is split again on its next rejection). The rejection
@@ -237,7 +238,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-15. Retired senders are never removed
 
-- **Status:** RESOLVED (producer-hardening)
+- **Status:** DONE
 - **What:** `Dispatcher#retire_senders` (run on every scheduling round) stops and forgets a sender whose broker leads no
   partition any more and that has no request in flight. `Accumulator` drops a leader's bucket when its last queue leaves
   it, so `Accumulator#leaders` lists only brokers that lead something. A broker that leads again gets a new sender. The
