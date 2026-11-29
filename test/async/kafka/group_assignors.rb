@@ -7,7 +7,7 @@ describe "Async::Kafka::Consumer::Assignors" do
   GAssignors = Async::Kafka::Consumer::Assignors unless defined?(A)
 
   def member(id, topics, instance: nil) = GAssignors::Member.new(member_id: id, topics: topics, group_instance_id: instance)
-  def tps(topic, *parts) = parts.map {|p| [topic, p]}
+  def tps(topic, *parts) = parts.map {|p| Async::Kafka::TopicPartition[topic, p]}
 
   describe GAssignors::Range do
     let(:range) {GAssignors::Range.new}

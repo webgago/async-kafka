@@ -2,9 +2,11 @@
 
 require "async/kafka"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 describe "Async::Kafka::Processing::OffsetTracker" do
   def tracker(offsets = [])
-    Async::Kafka::Processing::OffsetTracker.new(["t", 0]).tap {|t| offsets.each {|o| t.delivered(o)}}
+    Async::Kafka::Processing::OffsetTracker.new(TP["t", 0]).tap {|t| offsets.each {|o| t.delivered(o)}}
   end
 
   # The contiguous-prefix model: the lowest delivered offset that is not done, else last delivered + 1.

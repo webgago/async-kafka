@@ -66,7 +66,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
     end
   end
 
-  # [{consumer_id:, instance:, client:, assignment: [[topic, partition], ...]}, ...] from the group tool.
+  # [{consumer_id:, instance:, client:, assignment: [TopicPartition, ...]}, ...] from the group tool.
   def ig_members(group)
     out = ig_cli("kafka-consumer-groups.sh", "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
       "--members", "--verbose", allow_failure: true)
@@ -76,14 +76,14 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
       row = header.zip(line.split).to_h
       assignment = row["CURRENT-ASSIGNMENT"].to_s.split(";").flat_map do |entry|
         topic, parts = entry.split(":")
-        parts.to_s.split(",").map {|p| [topic, p.to_i]}
+        parts.to_s.split(",").map {|p| IT::TopicPartition[topic, p.to_i]}
       end
       {consumer_id: row["CONSUMER-ID"], instance: row["GROUP-INSTANCE-ID"], client: row["CLIENT-ID"],
        assignment: assignment}
     end
   end
 
-  # {[topic, partition] => {current:, end:, lag:}} from the group tool.
+  # {TopicPartition => {current:, end:, lag:}} from the group tool.
   def ig_offsets(group)
     out = ig_cli("kafka-consumer-groups.sh", "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
       allow_failure: true)
@@ -91,7 +91,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
     header = lines.shift&.split || []
     lines.to_h do |line|
       row = header.zip(line.split).to_h
-      [[row["TOPIC"], row["PARTITION"].to_i], {current: row["CURRENT-OFFSET"].to_i, end: row["LOG-END-OFFSET"].to_i,
+      [IT::TopicPartition[row["TOPIC"], row["PARTITION"].to_i], {current: row["CURRENT-OFFSET"].to_i, end: row["LOG-END-OFFSET"].to_i,
         lag: row["LAG"].to_i}]
     end
   end
@@ -143,11 +143,11 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
         expect(ig_until(60) {seen.size == 600}).to be == true
         expect(ig_stable(consumers, 6)).to be == true
         all = consumers.flat_map(&:assignment)
-        expect(all.sort).to be == Array.new(6) {|i| [topic, i]}
+        expect(all.sort).to be == Array.new(6) {|i| IT::TopicPartition[topic, i]}
         expect(consumers.map {|c| c.assignment.size}).to be == [2, 2, 2]
         expect(consumers.count(&:group_leader?)).to be == 1
         expect(seen.values.uniq).to be == [1]
-        consumers.each {|c| c.commit(sync: true)}
+        consumers.each {|c| c.commit}
         # the group tool agrees on who owns what
         members = ig_members(group)
         expect(members.size).to be == 3
@@ -189,7 +189,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
         everyone = consumers + [fourth]
         expect(ig_stable(everyone, 6)).to be == true
         expect(everyone.first.generation).to be > generation
-        expect(everyone.flat_map(&:assignment).sort).to be == Array.new(6) {|i| [topic, i]}
+        expect(everyone.flat_map(&:assignment).sort).to be == Array.new(6) {|i| IT::TopicPartition[topic, i]}
         expect(everyone.map {|c| c.assignment.size}.sort).to be == [1, 1, 2, 2]
         ig_produce(topic, 300, from: 300)
 
@@ -197,7 +197,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
         leaving.close
         remaining = everyone - [leaving]
         expect(ig_stable(remaining, 6)).to be == true
-        expect(remaining.flat_map(&:assignment).sort).to be == Array.new(6) {|i| [topic, i]}
+        expect(remaining.flat_map(&:assignment).sort).to be == Array.new(6) {|i| IT::TopicPartition[topic, i]}
         ig_produce(topic, 300, from: 600)
 
         expect(ig_until(60) {seen.size == 900}).to be == true
@@ -237,7 +237,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
           ig_run_consumer(task, ours, seen, -> {false}) if order == :java_first
           expect(ig_until(40) {ours.group_state == :stable && ig_members(group).size == 2 && ours.assignment.size.between?(1, 5)}).to be == true
           members = ig_members(group)
-          expect(members.flat_map {|m| m[:assignment]}.sort).to be == Array.new(6) {|i| [topic, i]}
+          expect(members.flat_map {|m| m[:assignment]}.sort).to be == Array.new(6) {|i| IT::TopicPartition[topic, i]}
           expect(members.flat_map {|m| m[:assignment]}.uniq.size).to be == 6
           mine = members.find {|m| m[:consumer_id] == ours.member_id}
           expect(mine[:assignment].sort).to be == ours.assignment.sort
@@ -281,7 +281,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
         expect(stored).to be == positions.select {|tp, offset| offset.positive?}
         offsets = ig_offsets(group)
         positions.each {|tp, offset| expect(offsets.dig(tp, :current)).to be == offset}
-        expect(consumer.committed(Array.new(3) {|i| [topic, i]})).to be == positions.to_h {|tp, o| [tp, o]}.transform_values {|o| o.zero? ? nil : o}.then {|h| Array.new(3) {|i| [[topic, i], h[[topic, i]]]}.to_h}
+        expect(consumer.committed(Array.new(3) {|i| IT::TopicPartition[topic, i]})).to be == positions.to_h {|tp, o| [tp, o]}.transform_values {|o| o.zero? ? nil : o}.then {|h| Array.new(3) {|i| [IT::TopicPartition[topic, i], h[IT::TopicPartition[topic, i]]]}.to_h}
         # an explicit (older) offset is stored as given: "next offset to read"
         first_tp = positions.keys.first
         consumer.commit({first_tp => 1})
@@ -295,7 +295,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
         deadline = ig_clock + 30
         resumed.concat(again.poll(timeout: 1.0)) while resumed.size < 90 - positions.values.sum && ig_clock < deadline
         expect(resumed.size).to be == 90 - positions.values.sum
-        resumed.group_by(&:partition).each {|p, rs| expect(rs.first.offset).to be == positions.fetch([topic, p], 0)}
+        resumed.group_by(&:partition).each {|p, rs| expect(rs.first.offset).to be == positions.fetch(IT::TopicPartition[topic, p], 0)}
         again.close
       end
     end
@@ -306,13 +306,13 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
       ig_produce(topic, 10)
       Sync do
         consumer = ig_consumer(group, "m6b-m", enable_auto_commit: false)
-        consumer.assign([[topic, 0]])
+        consumer.assign([IT::TopicPartition[topic, 0]])
         records = []
         records.concat(consumer.poll(timeout: 1.0)) while records.size < 10
         expect(consumer.generation).to be == -1
-        expect(consumer.commit).to be == {[topic, 0] => 10}
-        expect(consumer.committed([[topic, 0]])).to be == {[topic, 0] => 10}
-        expect(ig_offsets(group).dig([topic, 0], :current)).to be == 10
+        expect(consumer.commit).to be == {IT::TopicPartition[topic, 0] => 10}
+        expect(consumer.committed([IT::TopicPartition[topic, 0]])).to be == {IT::TopicPartition[topic, 0] => 10}
+        expect(ig_offsets(group).dig(IT::TopicPartition[topic, 0], :current)).to be == 10
         consumer.close
       end
     end

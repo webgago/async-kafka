@@ -3,6 +3,8 @@
 require_relative "producer_support"
 require_relative "consumer_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 # Several clients on one injected Cluster: closing (or cancelling) one of them must not fail or duplicate the
 # in-flight requests of the others. Cancelling a request closes its connection, so a Produce or Fetch connection
 # that two clients shared would take the other client's in-flight request down with it.
@@ -89,9 +91,9 @@ describe "Async::Kafka clients sharing one Cluster" do
           end
           b = PK::Consumer.new(cluster: cluster, **ct_options)
           a = PK::Consumer.new(cluster: cluster, **ct_options)
-          b.assign([["b", 0]])
+          b.assign([TP["b", 0]])
           expect(ct_until {calls.size == 1}).to be == true
-          a.assign([["a", 0]])
+          a.assign([TP["a", 0]])
           sleep 0.1
           closer.call(a)
           gate.enqueue(:go)
@@ -111,7 +113,7 @@ describe "Async::Kafka clients sharing one Cluster" do
         gate, calls = sct_hold_first_produce(broker)
         producer = PK::Producer.new(cluster: cluster, **pt_options(idempotent: false))
         consumer = CK::Consumer.new(cluster: cluster, **ct_options)
-        consumer.assign([["a", 0]])
+        consumer.assign([TP["a", 0]])
         handle = producer.produce("b", "vb")
         expect(pt_until {calls.size == 1}).to be == true
         sleep 0.1
@@ -137,7 +139,7 @@ describe "Async::Kafka clients sharing one Cluster" do
         end
         consumer = CK::Consumer.new(cluster: cluster, **ct_options)
         producer = PK::Producer.new(cluster: cluster, **pt_options(idempotent: false))
-        consumer.assign([["b", 0]])
+        consumer.assign([TP["b", 0]])
         expect(ct_until {calls.size == 1}).to be == true
         producer.produce("a", "va")
         sleep 0.1
@@ -154,7 +156,7 @@ describe "Async::Kafka clients sharing one Cluster" do
       producer = PK::Producer.new(cluster: cluster, **pt_options)
       consumer = CK::Consumer.new(cluster: cluster, **ct_options)
       broker.directory.log("t", 0).append(%w[v])
-      consumer.assign([["t", 0]])
+      consumer.assign([TP["t", 0]])
       producer.produce_sync("t", "p", timeout: 3)
       expect(ct_values(ct_collect(consumer, 1))).to be == %w[v]
       before = cluster.connections.size

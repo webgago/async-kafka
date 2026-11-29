@@ -253,6 +253,22 @@ module Async
     # `cause` holds the codec error.
     class RecordDecodeError < FetchError; end
 
+    # A `key_deserializer:` / `value_deserializer:` raised for a record (`cause` is its error). `record` is the
+    # undeserialized record (`raw_value` / `raw_key` hold the bytes), `field` is :key or :value. `Consumer#poll`
+    # raises it without consuming the record (see Consumer); a Processor passes it to `on_error`.
+    class DeserializationError < Error
+      attr_reader :record, :field, :topic, :partition, :offset
+
+      def initialize(message, record:, field:)
+        @record = record
+        @field = field
+        @topic = record.topic
+        @partition = record.partition
+        @offset = record.offset
+        super("#{topic}-#{partition} at offset #{offset}: #{message}")
+      end
+    end
+
     # A single record batch is larger than the largest fetch size the consumer is willing to use.
     class RecordTooLargeError < FetchError; end
 

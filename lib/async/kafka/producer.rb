@@ -7,6 +7,7 @@ require "async/queue"
 require "console"
 
 require_relative "errors"
+require_relative "topic_partition"
 require_relative "owner_watch"
 require_relative "cluster"
 require_relative "partitioner"
@@ -56,7 +57,7 @@ module Async
       MONOTONIC_CLOCK = -> {Process.clock_gettime(Process::CLOCK_MONOTONIC)}
       INT32_MAX = 0x7fff_ffff
       INT64_MAX = 2**63 - 1
-      TOPIC_NAME = /\A[a-zA-Z0-9._-]{1,249}\z/
+      TOPIC_NAME = TopicPartition::TOPIC_NAME
       ACKS = {all: -1, "all" => -1, -1 => -1, 1 => 1, 0 => 0}.freeze
       MAX_IDEMPOTENT_IN_FLIGHT = 5
       # Default of `acks:`, so an explicit `acks: :all` and an omitted one can be told apart.
@@ -93,6 +94,10 @@ module Async
       # compression::        :none, :gzip or any codec registered in Async::Kafka::Compression
       # partitioner::        see Async::Kafka::Partitioner (default Partitioner::Default.new)
       # max_in_flight::      requests in flight per broker (and, with idempotence, batches per partition)
+      # value_serializer, key_serializer::  callables turning the `value:` / `key:` given to `produce` into a String
+      #                      (e.g. `->(v) {JSON.generate(v)}`); not called for nil (a tombstone stays nil). Default
+      #                      none: values and keys must already be Strings (or nil). An error from the serializer
+      #                      or a non-String result raises ArgumentError naming the serializer.
       # metadata_wait::      seconds `produce` waits for the metadata of a topic it has not seen yet (the refresh
       #                      included; the first attempt always runs, so 0 means a single attempt)
       def initialize(bootstrap_servers: nil, cluster: nil, client_id: "async-kafka-producer", acks: ACKS_UNSET,
@@ -101,12 +106,17 @@ module Async
         retries: INT32_MAX, delivery_timeout: 120, request_timeout: 30, compression: :none, partitioner: nil,
         max_in_flight: 5, retry_backoff: 0.1, retry_backoff_max: 1.0, retry_ambiguous: true, max_block: nil,
         metadata_wait: 60, clock: MONOTONIC_CLOCK, random: Random, logger: Console, owner_check_interval: 1.0,
-        **cluster_options)
+        value_serializer: nil, key_serializer: nil, **cluster_options)
         raise ReactorRequiredError, "Async::Kafka::Producer must be created inside an Async reactor (Sync { ... })" unless
           Async::Task.current?
         raise ConfigError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
         raise ConfigError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
 
+        {value_serializer: value_serializer, key_serializer: key_serializer}.each do |name, callable|
+          raise ConfigError, "#{name} must respond to #call (got #{callable.inspect})" unless callable.nil? || callable.respond_to?(:call)
+        end
+        @value_serializer = value_serializer
+        @key_serializer = key_serializer
         @logger = logger
         acks_given = !ACKS_UNSET.equal?(acks)
         acks = :all unless acks_given
@@ -198,7 +208,8 @@ module Async
       def buffered_records = @accumulator.buffered_records
       def buffered_bytes = @accumulator.buffered_bytes
 
-      # Buffers one record and returns its DeliveryHandle. `value` and `key` are Strings or nil; `headers` is a
+      # Buffers one record and returns its DeliveryHandle. `value` and `key` are Strings or nil (or
+      # whatever the serializers accept, see `value_serializer:`); `headers` is a
       # Hash or an Array of [key, value] pairs; `timestamp` is milliseconds since the epoch or a Time
       # (default: now; between 0 and 2**63 - 1); `partition` bypasses the partitioner. A block, if given, is called with the handle
       # once the record is delivered or failed (in a separate fiber, so it may call `close`).
@@ -212,37 +223,44 @@ module Async
         check_open!
         validate_topic!(topic)
         topic = topic.dup.freeze unless topic.frozen? # the caller may mutate its String after produce returns
-        key = bytes_arg(:key, key)
-        value = bytes_arg(:value, value)
-        pairs = normalize_headers(headers)
-        timestamp = normalize_timestamp(timestamp)
-        partition = validate_partition_arg(partition)
-        size = Accumulator.record_size(key, value, pairs)
-        if size + Batch::OVERHEAD > @max_message_bytes
-          raise MessageTooLargeError, "record for topic #{topic.inspect} needs up to #{size + Batch::OVERHEAD} bytes " \
-            "in a batch, more than the limit of #{@max_message_bytes} (max_message_bytes)"
-        end
+        prepared = prepare_record(topic, value, key: key, partition: partition, headers: headers, timestamp: timestamp)
+        enqueue(topic, prepared, callback)
+      end
 
-        if size > @max_buffered_bytes
-          raise MessageTooLargeError, "record for topic #{topic.inspect} needs up to #{size} bytes, more than " \
-            "max_buffered_bytes (#{@max_buffered_bytes})"
-        end
+      RECORD_KEYS = %i[value key headers timestamp partition].freeze
+      private_constant :RECORD_KEYS
 
-        info = topic_info(topic)
-        @accumulator.reserve(size, max_block: @max_block) {check_open!}
-        begin
-          partition = choose_partition(topic, key, value, info, partition)
-          # A partitioner may suspend this fiber while the producer is closed and its buffer failed: appending
-          # now would leave a handle that never settles. Nothing suspends between this check and the append.
-          check_open!
-          handle = DeliveryHandle.new(topic, partition)
-          record = Record.new(key: key, value: value, headers: pairs, timestamp: timestamp)
-          @accumulator.append(Entry.new(nil, topic, partition, record, size, handle, callback))
-        rescue Exception # rubocop:disable Lint/RescueException
-          @accumulator.release(size)
-          raise
+      # Buffers several records for one topic and returns their DeliveryHandles, in order. Each record is a Hash
+      # with `value:` (required, may be nil) and optionally `key:`, `headers:`, `timestamp:` and `partition:`, with
+      # the meaning they have in `produce`; the serializers apply. Everything that can be checked without the
+      # broker is checked before the first record is buffered: a bad record (an unknown or missing key, a bad
+      # value, an oversized record, a bad partition or timestamp, a partition that does not exist in the topic)
+      # raises ArgumentError / MessageTooLargeError and nothing is buffered. After that the records are buffered one
+      # by one, waiting for room like `produce` does (backpressure), so a failure that depends on the state of the
+      # producer (it was closed meanwhile, BufferFullError with `max_block:`) can still leave the earlier records
+      # buffered; look at the handles of `flush`ed records or close the producer. A block is called with each
+      # record's handle once it is delivered or failed, like in `produce`.
+      def produce_many(topic, records, &callback)
+        raise ReactorRequiredError, "Producer#produce_many must be called inside an Async reactor" unless Async::Task.current?
+        check_open!
+        validate_topic!(topic)
+        unless records.is_a?(Array) && records.all?(Hash)
+          raise ArgumentError, "records must be an Array of Hashes with value:, key:, headers:, timestamp:, partition:"
         end
-        handle
+        topic = topic.dup.freeze unless topic.frozen?
+        prepared = records.each_with_index.map do |record, index|
+          unknown = record.keys - RECORD_KEYS
+          raise ArgumentError, "record #{index}: unknown key #{unknown.first.inspect} (expected #{RECORD_KEYS.join(", ")})" unless unknown.empty?
+          raise ArgumentError, "record #{index}: value: is required (pass value: nil for a tombstone)" unless record.key?(:value)
+          begin
+            prepare_record(topic, record[:value], key: record[:key], partition: record[:partition],
+              headers: record[:headers], timestamp: record[:timestamp])
+          rescue ArgumentError, MessageTooLargeError => e
+            raise e.class, "record #{index}: #{e.message}"
+          end
+        end
+        check_partitions!(topic, prepared)
+        prepared.map {|record| enqueue(topic, record, callback)}
       end
 
       # produce + wait: returns the DeliveryReport or raises the delivery error.
@@ -374,6 +392,62 @@ module Async
 
       # ---- produce helpers ----
 
+      Prepared = Struct.new(:key, :value, :pairs, :timestamp, :partition, :size)
+      private_constant :Prepared
+
+      # Validates and serializes one record's arguments; touches neither the buffer nor the broker.
+      def prepare_record(topic, value, key:, partition:, headers:, timestamp:)
+        key = bytes_arg(:key, serialize(:key, @key_serializer, key))
+        value = bytes_arg(:value, serialize(:value, @value_serializer, value))
+        pairs = normalize_headers(headers)
+        timestamp = normalize_timestamp(timestamp)
+        partition = validate_partition_arg(partition)
+        size = Accumulator.record_size(key, value, pairs)
+        if size + Batch::OVERHEAD > @max_message_bytes
+          raise MessageTooLargeError, "record for topic #{topic.inspect} needs up to #{size + Batch::OVERHEAD} bytes " \
+            "in a batch, more than the limit of #{@max_message_bytes} (max_message_bytes)"
+        end
+
+        if size > @max_buffered_bytes
+          raise MessageTooLargeError, "record for topic #{topic.inspect} needs up to #{size} bytes, more than " \
+            "max_buffered_bytes (#{@max_buffered_bytes})"
+        end
+        Prepared.new(key, value, pairs, timestamp, partition, size)
+      end
+
+      # Up-front check of the explicit partitions of produce_many against the topic's partition count.
+      def check_partitions!(topic, prepared)
+        explicit = prepared.each_with_index.select {|record, _| record.partition}
+        return if explicit.empty?
+        count, = partitions_of(topic_info(topic))
+        explicit.each do |record, index|
+          next if record.partition < count
+          raise ArgumentError, "record #{index}: partition #{record.partition} is out of range for topic " \
+            "#{topic.inspect} (it has #{count}: 0...#{count})"
+        end
+      end
+
+      # Reserves buffer room (waiting while it is full), picks the partition and appends; returns the handle.
+      def enqueue(topic, prepared, callback)
+        size = prepared.size
+        info = topic_info(topic)
+        @accumulator.reserve(size, max_block: @max_block) {check_open!}
+        begin
+          partition = choose_partition(topic, prepared.key, prepared.value, info, prepared.partition)
+          # A partitioner may suspend this fiber while the producer is closed and its buffer failed: appending
+          # now would leave a handle that never settles. Nothing suspends between this check and the append.
+          check_open!
+          handle = DeliveryHandle.new(topic, partition)
+          record = Record.new(key: prepared.key, value: prepared.value, headers: prepared.pairs,
+            timestamp: prepared.timestamp)
+          @accumulator.append(Entry.new(nil, topic, partition, record, size, handle, callback))
+        rescue Exception # rubocop:disable Lint/RescueException
+          @accumulator.release(size)
+          raise
+        end
+        handle
+      end
+
       def check_open!
         raise ProducerClosedError, "the producer is #{@closed ? "closed" : "closing"}" if @closing || @closed
         raise @fatal if @fatal
@@ -385,9 +459,19 @@ module Async
         end
       end
 
+      def serialize(name, serializer, value)
+        return value if serializer.nil? || value.nil?
+        serializer.call(value)
+      rescue StandardError => e
+        raise ArgumentError, "#{name}_serializer raised #{e.class}: #{e.message}"
+      end
+
       def bytes_arg(name, value)
         return nil if value.nil?
-        raise ArgumentError, "#{name} must be a String or nil (got #{value.class})" unless value.is_a?(String)
+        unless value.is_a?(String)
+          hint = name == :key || name == :value ? "; pass #{name}_serializer: to produce other objects" : ""
+          raise ArgumentError, "#{name} must be a String or nil (got #{value.class})#{hint}"
+        end
         value.frozen? ? value : value.dup.freeze
       end
 

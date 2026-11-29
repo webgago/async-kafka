@@ -98,11 +98,22 @@ Sync do
     handle = producer.produce("orders", "payload", key: "order-1", headers: {"trace" => "abc"})
     report = handle.wait             # => DeliveryReport(topic:, partition:, offset:, timestamp:) or raises
     producer.produce_sync("orders", "another", key: "order-2")   # produce + wait
+    handles = producer.produce_many("orders", [{value: "a", key: "k1"}, {value: "b", headers: {"h" => "1"}}])
+    reports = Async::Kafka::DeliveryHandle.wait_all(handles, timeout: 10)   # reports in order, or raises
     producer.flush                   # everything buffered so far is delivered or failed
   end                                # close: flush, stop the fibers, close the connections (idempotent)
 end
 ```
 
+* The signature is `produce(topic, value, key: nil, ...)`: the value is positional and the key a keyword, unlike
+  ruby-kafka, WaterDrop or the Java client (`produce("orders", "k", "v")` raises `ArgumentError` on the extra
+  argument). `produce_many(topic, records)` takes Hashes with `value:` (required, may be nil), `key:`, `headers:`,
+  `timestamp:`, `partition:` and returns the handles in order; everything that does not need the broker is
+  validated before the first record is buffered (a bad record raises, naming its index, and nothing is
+  buffered), then the records are buffered with the same backpressure as `produce`.
+  `DeliveryHandle.wait_all(handles, timeout: nil)` waits for all handles within one shared timeout and returns the
+  reports in order; it waits until every handle settled and then raises the error of the first failed one
+  (`WaitTimeoutError` if time ran out first). `DeliveryHandle#wait` and `CommitHandle#wait` both take `timeout:` as a keyword.
 * `produce` only appends to a bounded in-memory buffer; it waits (the calling fiber, never the reactor) while
   `max_buffered_records`/`max_buffered_bytes` are reached (`max_block:` turns that into `BufferFullError`).
   A record larger than `max_buffered_bytes` or `max_message_bytes` raises `MessageTooLargeError`; a timestamp
@@ -146,8 +157,16 @@ end
 * `close(flush: false)` (or a stopped reactor) fails what is pending with `ProducerClosedError`; a handle always
   settles. The producer's fibers are transient children of the task that created it.
 
-The signature is `produce(topic, value, key: nil, headers: nil, ...)`: the key is a keyword, so
-`produce("orders", "k", "v")` raises `ArgumentError`.
+**Serializers.** By default `value` and `key` must be Strings (or nil); anything else raises `ArgumentError` that
+names the serializer option. `value_serializer:` and `key_serializer:` take a callable that turns your object into a
+String before the check (nil is not serialized, so a tombstone stays nil; an error from the serializer is raised as
+`ArgumentError`, with the original as `cause`):
+
+```ruby
+producer = Async::Kafka::Producer.new(bootstrap_servers: "localhost:9092",
+  value_serializer: ->(value) {JSON.generate(value)}, key_serializer: :to_s.to_proc)
+producer.produce_sync("orders", {id: 1, total: 9.5}, key: 1)
+```
 
 Topics are not auto-created: producing to an unknown topic waits up to `metadata_wait` seconds (default 60) for
 it to appear (the metadata request itself counts against that time; the first attempt always runs), then raises
@@ -167,24 +186,56 @@ Sync do
     auto_offset_reset: :earliest,        # :earliest, :latest (default) or :none
     isolation_level: :read_committed     # :read_uncommitted (default)
   ) do |consumer|
-    consumer.assign([["orders", 0], ["orders", 1]])                 # replaces the assignment, any time
-    consumer.assign([["orders", 0]], offsets: {["orders", 0] => 42})  # with starting offsets
+    tp = Async::Kafka::TopicPartition["orders", 0]                  # every partition is a TopicPartition
+    consumer.assign([tp, Async::Kafka::TopicPartition["orders", 1]])  # replaces the assignment, any time
+    consumer.assign([tp], offsets: {tp => 42})                      # with starting offsets
 
     records = consumer.poll(timeout: 1.0, max_records: 500)         # => Array<ConsumerRecord>, [] on timeout
     records.each {|r| puts "#{r.topic}-#{r.partition}@#{r.offset} #{r.key.inspect} => #{r.value.inspect} #{r.headers}"}
 
-    consumer.seek("orders", 0, 100)
-    consumer.seek_to_beginning(["orders", 0])    # lazy, like seek_to_end: resolved by the next fetch / position
-    consumer.position("orders", 0)               # offset of the next record poll will return
-    consumer.pause(["orders", 0]); consumer.resume(["orders", 0])
-    consumer.beginning_offsets([["orders", 0]])  # => {["orders", 0] => 0}
-    consumer.end_offsets([["orders", 0]])
-    consumer.offsets_for_times({["orders", 0] => 1_700_000_000_000})  # => {tp => OffsetAndTimestamp or nil}
+    consumer.seek(tp, 100)
+    consumer.seek_to_beginning(tp)               # lazy, like seek_to_end: resolved by the next fetch / position
+    consumer.seek_to_end                         # no arguments: every assigned partition
+    consumer.position(tp)                        # offset of the next record poll will return
+    consumer.pause(tp); consumer.resume(tp)
+    consumer.assignment                          # => [TopicPartition["orders", 0], ...]
+    consumer.beginning_offsets([tp])             # => {TopicPartition["orders", 0] => 0}
+    consumer.end_offsets([tp])
+    consumer.offsets_for_times({tp => 1_700_000_000_000})  # => {tp => OffsetAndTimestamp or nil}
 
     consumer.each_record {|record| consumer.close if record.value == "stop"}  # also each_batch; ends on close
   end                                          # close: idempotent, also callable from any fiber, even inside a loop
 end
 ```
+
+**Records.** `poll` returns `ConsumerRecord`s, also named `Async::Kafka::Message`: `topic`, `partition`, `offset`,
+`key`, `value`, `headers` (`[[key, value], ...]` pairs), `timestamp` (ms), `timestamp_type`, `leader_epoch`, plus
+helpers `record.headers_hash` (`{"trace" => "abc"}`, the last value of a repeated key wins), `record.topic_partition`
+(a `TopicPartition`) and `record.time` (a `Time`; `nil` when the record has no timestamp). `offsets_for_times` takes a
+`Time` or Integer milliseconds. `key_deserializer:` and `value_deserializer:` (callables taking the bytes of a non-nil
+key or value) make `record.key` / `record.value` the deserialized objects; the bytes stay in `record.raw_key` /
+`record.raw_value`. When a deserializer raises, `poll` returns the records before the failing one, then raises
+`Async::Kafka::DeserializationError` (`topic`, `partition`, `offset`, `field`, `record`, the original error as `cause`)
+without consuming the record: the partition is rewound to it, so the error repeats until you `seek` past it. The
+Processor, which has no such loop, fails just that message through `on_error` (see Processing).
+
+```ruby
+consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", value_deserializer: ->(bytes) {JSON.parse(bytes)})
+```
+
+**Partitions are `TopicPartition`s.** `Async::Kafka::TopicPartition["orders", 0]` (a `Data` with `topic` and
+`partition`) is what every method that names a partition takes and returns: `seek(tp, offset)`, `position(tp)`,
+`pause(*tps)`, `resume(*tps)`, `seek_to_beginning(*tps)`, `seek_to_end(*tps)`, `assign`, `assignment`, `positions`,
+`committed`, the callbacks' arguments, the Hash keys of `commit(offsets)`, `committed`, `beginning_offsets`,
+`end_offsets`, `offsets_for_times`, and `Processor#stats` / `committed_offsets` / `watermarks`. Input also accepts a
+plain `["orders", 0]` pair (`TopicPartition.wrap`), but results are always `TopicPartition`s, and they are values:
+`tp == TopicPartition["orders", 0]` and a Hash keyed by `TopicPartition` is found with one. A plain Array is **not**
+equal to a `TopicPartition`, so `consumer.positions[["orders", 0]]` is `nil`: look results up with
+`TopicPartition["orders", 0]`. A `TopicPartition` destructures like the pair (`topic, partition = tp`, `to_ary`,
+pattern matching), prints as `orders-0` (`to_s`) and sorts by topic, then partition. Beware that `to_ary` makes
+`Array#flatten` and `Array#join` treat it as a pair; use `map(&:to_s)` to print a list. The topic name must be 1-249
+characters of `a-z A-Z 0-9 . _ -` and not `.` or `..`, the partition a non-negative Integer; anything else raises
+`ArgumentError`. The old `seek(topic, partition, offset)` and `position(topic, partition)` forms are gone.
 
 `ConsumerRecord(topic:, partition:, offset:, timestamp:, timestamp_type:, key:, value:, headers:, leader_epoch:)`:
 keys and values are binary Strings or nil, headers `[[key, value], ...]`, timestamps milliseconds.
@@ -233,18 +284,20 @@ Sync do
     enable_auto_commit: true, auto_commit_interval: 5,
     auto_offset_reset: :earliest         # applies to partitions without a committed offset
   ) do |consumer|
+    tp = Async::Kafka::TopicPartition["orders", 0]
     consumer.subscribe(["orders", "refunds"],
-      on_assigned: ->(partitions) { puts "got #{partitions.inspect}" },    # positions known, fetching not started
+      on_assigned: ->(partitions) { puts "got #{partitions.map(&:to_s)}" },    # positions known, fetching not started
       on_revoked: ->(partitions) { flush(partitions) },                    # before the partitions go; commit follows
-      on_lost: ->(partitions) { puts "lost #{partitions.inspect}" })       # membership gone: nothing is committed
+      on_lost: ->(partitions) { puts "lost #{partitions.map(&:to_s)}" })       # membership gone: nothing is committed
 
     consumer.each_record do |record|       # poll returns [] early whenever the assignment changes
       handle(record)
-      consumer.commit({[record.topic, record.partition] => record.offset + 1}) # explicit: next offset to read
+      consumer.commit(record)              # explicit: stores record.offset + 1 for the record's partition
     end
     consumer.generation; consumer.member_id; consumer.group_state   # introspection (:stable, :rebalancing, ...)
-    consumer.committed([["orders", 0]])    # => {["orders", 0] => 42 or nil}, via OffsetFetch
-    consumer.commit(sync: false).wait      # asynchronous commit: a CommitHandle, never raises into the caller
+    consumer.committed([tp])               # => {TopicPartition["orders", 0] => 42 or nil}, via OffsetFetch
+    consumer.commit([rec_a, rec_b])        # several records: the highest offset per partition wins
+    consumer.commit_async(record).wait(timeout: 5)  # asynchronous commit: a CommitHandle, never raises into the caller
     consumer.unsubscribe                   # on_revoked, commit (auto-commit), LeaveGroup, drop the assignment; reusable
   end                                    # close: on_revoked, commit (auto-commit), LeaveGroup; idempotent, any fiber
 end
@@ -278,14 +331,14 @@ end
 * **Commits** store "the next offset to read". Automatic commits store the positions the application has been
   handed (polled records, or a seek), every `auto_commit_interval`, on every rebalance and on close, so a record
   returned by `poll` counts as consumed while it is still being processed; commit what is really done yourself
-  with `commit(offsets)` (also from `on_revoked`, including the one that `close` runs: `commit` is the only call
+  with `commit(record)` or `commit(offsets)` (also from `on_revoked`, including the one that `close` runs: `commit` is the only call
   that still works while `close` is revoking). Unchanged offsets are never sent again. A commit from a member
   that is not in the current generation raises `CommitFailedError`: the partitions belong to someone else now, and
   records returned by earlier polls that were not committed are processed again there. Retriable coordinator
   errors are retried for `api_timeout` seconds, always under the member id and generation the commit was issued
   with (a rebalance meanwhile fails it with `CommitFailedError`), and a retry never overwrites a newer commit of the
   same partition. `api_timeout` is one deadline per `commit` and `committed` call (every request included). `close`
-  waits up to `close_timeout` for asynchronous commits (`sync: false`) that are still running and cancels the rest
+  waits up to `close_timeout` for asynchronous commits (`commit_async`) that are still running and cancels the rest
   (their handles fail with `ConsumerClosedError`). `commit` and `committed` also work with `assign` (no membership,
   generation -1, like Java), and `assign` and `subscribe` exclude each other (`StateError`).
 * **Static membership** (`group_instance_id`): a member that restarts with the same id within `session_timeout`
@@ -318,10 +371,32 @@ Sync do
     commit: :batch,          # or :message
     ordering: :partition,    # or :key, :none
     concurrency: 100) do |message|
-    handle(message)          # a ConsumerRecord; add a second block parameter to also get the Processor (#stop, #stats)
+    handle(message)          # a ConsumerRecord (alias Async::Kafka::Message)
   end
 end
 ```
+
+**Handler contract.** The handler is always called as `handler.call(message)` with exactly one argument, the
+`ConsumerRecord`; there is no second "processor" argument (earlier versions guessed it from the block's parameters). A
+handler that needs the processor (`stop`, `stats`, `commit_now`) owns it: create it with `Async::Kafka::Processor.new(topics, **options)`
+and call `processor.run {|message| ... processor.stop ...}`. `Async::Kafka.consume(topics, **options) {|message| ...}` is
+the same in one call for handlers that never need it: it runs until the surrounding task is stopped. With
+async-runner, the running processor is `kafka_processor` on the job.
+
+**Deserializers.** `value_deserializer:` and `key_deserializer:` work as on the Consumer (`message.value` is what the
+callable returned, `message.raw_value` the bytes), but are applied in the handler's task right before the handler: a
+failing deserializer fails only that message, with `DeserializationError` going to `on_error` (with the raw message), so
+it can be skipped or dead-lettered like any handler error.
+
+**Testing a handler.** Build the records yourself, no broker needed:
+
+```ruby
+record = Async::Kafka::ConsumerRecord.build(topic: "orders", value: '{"id":1}', key: "k", partition: 2, offset: 7,
+  headers: {"trace" => "abc"}, timestamp: Time.now)   # timestamp: a Time or ms; headers: a Hash or pairs
+handler.call(record)
+```
+
+`build` takes `topic:` and `value:` and defaults to `partition: 0, offset: 0, key: nil, headers: [], timestamp: Time.now`.
 
 **Commit mode: one option, `commit:`.** The committed offset is always last finished message + 1.
 

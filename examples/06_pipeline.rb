@@ -25,12 +25,13 @@ handled = 0
 begin
   Sync do
     Async::Kafka::Producer.open(bootstrap_servers: Examples::BOOTSTRAP) do |producer|
-      Async::Kafka.consume([Examples::ORDERS],
+      processor = Async::Kafka::Processor.new([Examples::ORDERS],
         bootstrap_servers: Examples::BOOTSTRAP,
         group_id: ENV.fetch("GROUP", "examples-pipeline"),
         auto_offset_reset: :earliest,
         ordering: :key,  # one customer's orders in order, so its running total is too
-        concurrency: 10) do |message, processor|
+        concurrency: 10)
+      processor.run do |message|
         order = JSON.parse(message.value)
         customer = order.fetch("customer")
         total = (totals[customer] += order.fetch("amount").to_f).round(2)

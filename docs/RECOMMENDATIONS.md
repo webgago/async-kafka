@@ -359,9 +359,11 @@ first".
 
 #### A-H3. A topic-partition is a bare `["orders", 0]` Array, used inconsistently (breaking unless both forms stay)
 
+**Done** (consumer and processor): `Async::Kafka::TopicPartition`; the three-argument `seek`/`position` forms were removed, not deprecated.
+
 - `seek(topic, partition, offset)` (`consumer.rb:351`) and `position(topic, partition)` (363) take separate
   arguments. `pause(*partitions)`, `resume` and `seek_to_*` take Arrays, and a heuristic tells one pair from a
-  list of pairs (`normalize_args`, `consumer.rb:617`). `assign`, `beginning_offsets` and `commit` take Arrays,
+  list of pairs (a private helper, since removed). `assign`, `beginning_offsets` and `commit` take Arrays,
   or Hashes keyed by Arrays.
 - An invalid pair raises "expected [\"topic\", partition]" without saying anything about the topic-name rule
   enforced by `normalize_tp` (`consumer.rb:629`).
@@ -402,6 +404,8 @@ Async::Kafka::Error
 
 #### A-H5. The processor is passed by guessing the handler's arity
 
+**Done:** `|message|` is the only form (`takes_processor?` is gone, no shim). A handler that needs the processor creates it (`Processor.new(...)` + `run`); the runner keeps `kafka_processor`.
+
 `processor.rb:737-751` checks the handler's parameters (`takes_processor?`) to decide whether to call it with
 `(message, processor)`. That has edge cases the code has to handle specially (`proc {|m, p = nil|}`,
 `|*args|`, `&:sym`). It also behaves differently from the runner's `consume`, which passes the block straight
@@ -412,6 +416,8 @@ accessor. Either way, document it in the README; today it is only a code comment
 ### Medium
 
 #### A-M1. No serialization helpers; the record shape is raw
+
+**Done** (`headers_hash`, `topic_partition`, `time`, `raw_key`/`raw_value`, `Message` alias, producer serializers, consumer/processor deserializers). The `Record` vs `ConsumerRecord` split is only documented, not merged.
 
 `ConsumerRecord` (`consumer/record.rb:11`) gives binary Strings and headers as `[[key, value], ...]`, so every
 user writes `JSON.parse(record.value)` and `record.headers.to_h`. `Producer#produce` requires a String value
@@ -441,6 +447,8 @@ consumer.commit([record_a, record_b])
 consumer.commit_async(offsets)        # => CommitHandle; commit(sync: false) stays
 ```
 
+**Done:** `commit(what = nil)` takes a record, an Array of records, a Hash or nil and always returns the offsets; `commit_async(what = nil)` replaces `commit(sync: false)` (the `sync:` flag is removed, no shim). The "`commit(sync: false)` stays" line above was wrong for the final design: keeping it would have kept the two return types.
+
 #### A-M3. Small inconsistencies in the produce and handle API
 
 - `CommitHandle#wait(timeout = nil)` is positional (`consumer/group/commit_handle.rb:33`), while
@@ -449,6 +457,8 @@ consumer.commit_async(offsets)        # => CommitHandle; commit(sync: false) sta
   client users are used to; `produce("orders", "k", "v")` raises `ArgumentError`. The current form is fine;
   document it and consider a `produce_many(topic, records)`.
 - Add a helper to wait on many handles: `DeliveryHandle.wait_all(handles)`.
+
+**Done:** `CommitHandle#wait(timeout: nil)`, `DeliveryHandle.wait_all(handles, timeout: nil)` (waits for all, then raises the first failure in order), `Producer#produce_many(topic, records)` (up-front validation). The `produce(topic, value, key:)` form is documented in the README. Line numbers quoted above were off (`produce` is at `producer.rb:221`).
 
 #### A-M4. The option lists are huge and flat
 
@@ -478,6 +488,8 @@ block); use `.open` in every README example; document the `Interrupt` pattern, o
 
 #### A-M6. Handlers are hard to test
 
+**Partly done:** `ConsumerRecord.build` and the README stats list. Still open: an `async/kafka/testing` module exposing the fake broker, and a `Processor` that accepts a ready-made record source.
+
 `Processor.new` always builds a real `Consumer` (`processor.rb:180`), and the in-process fake broker
 (`test/async/kafka/fake_broker.rb`) is not shipped. A user testing a handler has to build a `ConsumerRecord`
 with nine required fields by hand. Proposal: a documented
@@ -503,6 +515,8 @@ State that next to the runner docs.
 
 #### A-L1. Seconds and milliseconds are mixed in the record API
 
+**Done:** `offsets_for_times` accepts a `Time`, `record.time` exists.
+
 Durations are seconds, but timestamps are milliseconds. `produce(timestamp:)` accepts a `Time`, while
 `offsets_for_times` accepts only Integer milliseconds (`consumer.rb:438-441`). Accept `Time` there too, and add
 `record.time`.
@@ -524,6 +538,8 @@ Durations are seconds, but timestamps are milliseconds. `produce(timestamp:)` ac
 - `each_record(**options)` forwards only `timeout:` and `max_records:`; spell them out in the signature.
 - Check whether `seek_to_beginning` with no arguments means "every assigned partition", as in Java (not
   verified).
+
+**Done:** `each_record(timeout:, max_records:)` spells the keywords out (`each_batch` already did; unknown keywords now raise `ArgumentError` for both). The `Message` alias exists. `seek_to_beginning` without arguments already means every assigned partition (verified in `consumer.rb`, `reset`).
 
 #### A-L4. Mark `Cluster` and `Retry` as advanced
 

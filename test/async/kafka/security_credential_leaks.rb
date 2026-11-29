@@ -7,6 +7,8 @@ require "json"
 require_relative "security_support"
 require_relative "consumer_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 # A password/token callable (or the TLS key_password callable) that raises an error holding the secret must not leak it
 # anywhere: Ruby sets the exception being handled as `cause` of the one raised from a rescue, and Exception#full_message,
 # #detailed_message, #inspect and loggers that print "Caused by ..." (Console does) all expose that cause.
@@ -138,7 +140,7 @@ describe "Async::Kafka credential callable failures" do
         consumer = AKS::Consumer.new(bootstrap_servers: broker.address, client_id: "leaks", security_protocol: :sasl_plaintext,
           sasl: failing_sasl(:plain, secret), **ct_options(metadata_wait: 0.5))
         begin
-          consumer.assign([["a", 0]])
+          consumer.assign([TP["a", 0]])
           consumer.poll(timeout: 0.5)
         rescue StandardError => e
           chains << e

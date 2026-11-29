@@ -2,6 +2,8 @@
 
 require_relative "consumer_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 # The consumer's metadata freshness comes from the cluster's MetadataTracker: per topic, shared with the other clients.
 describe "Async::Kafka::Consumer metadata freshness" do
   def asked_topics(broker) = broker.requests_for(3).map {|r| (r.message.topics || []).map(&:name).sort}
@@ -12,7 +14,7 @@ describe "Async::Kafka::Consumer metadata freshness" do
         request_timeout_overhead: 1)
       consumer = CK::Consumer.new(cluster: cluster, **ct_options)
       begin
-        consumer.assign([["a", 0]])
+        consumer.assign([TP["a", 0]])
         expect(ct_until {asked_topics(broker).any? {|t| t == ["a"]}}).to be == true
         # Something else on the cluster refreshes "b" all the time: with one age for the whole snapshot "a" would
         # look young for ever and never be renewed.
@@ -39,8 +41,8 @@ describe "Async::Kafka::Consumer metadata freshness" do
       first = CK::Consumer.new(cluster: cluster, **ct_options)
       second = CK::Consumer.new(cluster: cluster, **ct_options)
       begin
-        first.assign([["a", 0], ["b", 0]])
-        second.assign([["a", 0]])
+        first.assign([TP["a", 0], TP["b", 0]])
+        second.assign([TP["a", 0]])
         tracker = cluster.metadata_tracker
         expect(ct_until {tracker.watchers("a") == 2 && tracker.watchers("b") == 1}).to be == true
         first.close
@@ -75,8 +77,8 @@ describe "Async::Kafka::Consumer metadata freshness" do
           cluster.refresh_metadata!(topics: ["t"], force: true) # "t" is 1 s old; the full snapshot is 299 s old
           clock.now = 401 # the full snapshot is 301 s old: `metadata` would run a full refresh
           before = broker.requests_for(3).size
-          result = offsets.lookup({["t", 0] => CK::Consumer::Offsets::EARLIEST})
-          expect(result.keys).to be == [["t", 0]]
+          result = offsets.lookup({TP["t", 0] => CK::Consumer::Offsets::EARLIEST})
+          expect(result.keys).to be == [TP["t", 0]]
           expect(broker.requests_for(3).size).to be == before # no Metadata request at all
         ensure
           offsets.close
@@ -95,7 +97,7 @@ describe "Async::Kafka::Consumer metadata freshness" do
           cluster.metadata
           clock.now = 500
           before = broker.requests_for(3).size
-          offsets.lookup({["t", 0] => CK::Consumer::Offsets::LATEST})
+          offsets.lookup({TP["t", 0] => CK::Consumer::Offsets::LATEST})
           requests = broker.requests_for(3).drop(before)
           expect(requests.map {|r| r.message.topics&.map(&:name)}).to be == [["t"]]
         ensure

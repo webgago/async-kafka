@@ -55,6 +55,68 @@ All notable changes to this project are recorded here. The format follows
   that does not exist now says that topics are not auto-created and to create it first (with
   `Async::Kafka::Admin#create_topic`). The error class is unchanged.
 
+### Changed (public types, breaking)
+
+- **`Async::Kafka::TopicPartition`** (`Data.define(:topic, :partition)`) replaces the bare `["orders", 0]` Array
+  everywhere the consumer and the processor name a partition. It validates the topic name (the producer's rule, so
+  `.` and `..` are refused) and a non-negative Integer partition with `ArgumentError`, destructures like the pair
+  (`to_ary`, `deconstruct`), prints as `orders-0`, is `Comparable` (topic, then partition), and
+  `TopicPartition.wrap` normalizes a `TopicPartition` or a two-element Array.
+- Input stays flexible: `seek`, `position`, `pause`, `resume`, `seek_to_beginning`, `seek_to_end`, `assign`,
+  `committed`, `commit(offsets)`, `beginning_offsets`, `end_offsets` and `offsets_for_times` accept `TopicPartition`s
+  or `["orders", 0]` pairs. The return values are always `TopicPartition`s: `assignment`, `positions`, `paused`,
+  `buffered_partitions`, the keys of `committed`, `commit`, `beginning_offsets`, `end_offsets`,
+  `offsets_for_times`, `Processor#committed_offsets`, `#watermarks`, `ProcessorStats#committed_offsets`,
+  `#watermarks`, `#paused`, `#assigned`, and the arguments of `on_assigned`, `on_revoked` and `on_lost`. Built-in
+  assignors return `TopicPartition`s too (custom ones may still return pairs).
+- **Breaking:** the Hashes above are keyed by `TopicPartition`, and a plain Array no longer finds an entry
+  (`consumer.positions[["t", 0]]` is `nil`; use `TopicPartition["t", 0]`). `seek(topic, partition, offset)` and
+  `position(topic, partition)` are gone (use `seek(tp, offset)` and `position(tp)`), and so is the heuristic that told
+  one pair from a list of pairs in `pause`/`resume`/`seek_to_*`: they take one partition per argument, so
+  `pause([tp1, tp2])` is an error, use `pause(tp1, tp2)` or `pause(*list)`. Invalid input now raises
+  `ArgumentError` that names the `TopicPartition` form and the topic-name rule.
+- `seek_to_beginning` and `seek_to_end` without arguments now move every assigned partition (as in Java); they used
+  to do nothing. `subscribe` refuses the topic names `.` and `..` like the producer does.
+
+### Changed (handler contract and records, breaking)
+
+- **A handler is always called with one argument.** `Async::Kafka.consume` no longer inspects the block's parameters
+  to pass the `Processor` as a second argument (`takes_processor?` is gone; `|message, processor|` now raises
+  `ArgumentError` on a lambda or gets `nil` on a proc). A handler that needs `stop` or `stats` creates the processor
+  itself: `processor = Async::Kafka::Processor.new(...)`, `processor.run {|message| ...}`. `consume` runs until the
+  surrounding task is stopped and no longer returns stats; use the `Processor` for that. With the runner it stays
+  `kafka_processor`.
+- `ConsumerRecord` gains `headers_hash`, `topic_partition`, `time`, `raw_key`, `raw_value` (two new members,
+  defaulting to `key` and `value`) and `ConsumerRecord.build(topic:, value:, ...)` for testing handlers;
+  `Async::Kafka::Message` is an alias of it.
+- `Consumer#offsets_for_times` accepts a `Time` as well as Integer milliseconds.
+- The `ArgumentError` for a non-String key or value now mentions `value_serializer:` / `key_serializer:`.
+
+### Added (serializers)
+
+- `Producer.new(value_serializer:, key_serializer:)`, `Consumer.new(value_deserializer:, key_deserializer:)` and the
+  same deserializers on `Processor` / `Async::Kafka.consume` (callables; the default stays raw bytes). A failing
+  deserializer raises `Async::Kafka::DeserializationError` from `Consumer#poll` (the record is not consumed) and
+  goes to `on_error` in a `Processor`.
+
+### Changed (commit and handle API, breaking)
+
+- **`Consumer#commit(what = nil)`** takes a `ConsumerRecord` or an Array of them (stores `record.offset + 1` per
+  partition, the highest offset winning), a Hash `{TopicPartition => next_offset}`, or nil (current positions). It
+  always waits and returns the stored offsets: the `sync:` keyword is removed.
+- **`Consumer#commit_async(what = nil)`** replaces `commit(sync: false)` and returns a `CommitHandle`.
+- **`CommitHandle#wait(timeout: nil)`** takes a keyword, like `DeliveryHandle#wait` (it was positional).
+- **`each_record`** spells out `timeout:` and `max_records:` instead of `**options`; unknown keywords raise
+  `ArgumentError` at the call (also without a block).
+
+### Added (batch producing)
+
+- **`Producer#produce_many(topic, records)`**: Hashes with `value:`, `key:`, `headers:`, `timestamp:`, `partition:`;
+  returns the `DeliveryHandle`s in order. Everything that needs no broker is validated before the first record is
+  buffered, so a bad record buffers nothing. Serializers and backpressure work as in `produce`.
+- **`DeliveryHandle.wait_all(handles, timeout: nil)`**: one shared timeout; waits until every handle settled, then
+  returns the reports in order or raises the first failure (in the order given); `WaitTimeoutError` when time runs out.
+
 ### Changed (error hierarchy, breaking)
 
 - `Error#transient?` (defaults to `retriable?`; always true for `ConnectionError` and `NoBrokerAvailableError`) is the

@@ -2,6 +2,8 @@
 
 require_relative "processing_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 describe "Async::Kafka::Processor: handler errors" do
   def committed(coordinator, partition = 0) = pt_offsets(coordinator)[["t", partition]]
 
@@ -225,7 +227,7 @@ describe "Async::Kafka::Processor: handler errors" do
         processor = pt_processor(broker, commit: :batch, commit_interval: 60, on_error: on_error)
         task = pt_start(processor) {|_m| raise "boom"}
         expect(ct_until {entered}).to be == true
-        processor.send(:on_lost, [["t", 0]])
+        processor.send(:on_lost, [TP["t", 0]])
         expect(ct_until {processor.stats.in_flight.zero?}).to be == true
         expect(processor.stats.skipped).to be == 0
         processor.stop
@@ -293,7 +295,7 @@ describe "Async::Kafka::Processor: handler errors" do
         processor = pt_processor(broker, commit: :batch, commit_interval: 60, on_error: on_error)
         task = pt_start(processor) {|_m| raise "boom"}
         expect(ct_until {entered}).to be == true
-        processor.send(:on_lost, [["t", 0]])
+        processor.send(:on_lost, [TP["t", 0]])
         expect(ct_until {processor.stats.in_flight.zero?}).to be == true
         expect(processor.stats.failed).to be == 0
         expect(processor.stopped?).to be == false # a lost partition's failure must not stop the healthy ones

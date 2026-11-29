@@ -9,7 +9,7 @@ module Async
   module Kafka
     class Consumer
       module Group
-        # The result of an asynchronous commit (`commit(sync: false)`). Never raises by itself; `wait` does.
+        # The result of an asynchronous commit (`Consumer#commit_async`). Never raises by itself; `wait` does.
         class CommitHandle
           def initialize
             @condition = Async::Condition.new
@@ -29,7 +29,7 @@ module Async
 
           # Blocks the calling fiber until the commit finished (or `timeout` seconds passed: WaitTimeoutError), then
           # returns the stored offsets or raises the commit's error.
-          def wait(timeout = nil)
+          def wait(timeout: nil)
             Waiting.wait(@condition, timeout) {@done} or
               raise WaitTimeoutError, "the commit did not finish within #{timeout}s"
             raise @error if @error
