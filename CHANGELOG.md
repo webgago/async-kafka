@@ -84,6 +84,24 @@ All notable changes to this project are recorded here. The format follows
   deserializer raises `Async::Kafka::DeserializationError` from `Consumer#poll` (the record is not consumed) and
   goes to `on_error` in a `Processor`.
 
+### Changed (commit and handle API, breaking)
+
+- **`Consumer#commit(what = nil)`** takes a `ConsumerRecord` or an Array of them (stores `record.offset + 1` per
+  partition, the highest offset winning), a Hash `{TopicPartition => next_offset}`, or nil (current positions). It
+  always waits and returns the stored offsets: the `sync:` keyword is removed.
+- **`Consumer#commit_async(what = nil)`** replaces `commit(sync: false)` and returns a `CommitHandle`.
+- **`CommitHandle#wait(timeout: nil)`** takes a keyword, like `DeliveryHandle#wait` (it was positional).
+- **`each_record`** spells out `timeout:` and `max_records:` instead of `**options`; unknown keywords raise
+  `ArgumentError` at the call (also without a block).
+
+### Added (batch producing)
+
+- **`Producer#produce_many(topic, records)`**: Hashes with `value:`, `key:`, `headers:`, `timestamp:`, `partition:`;
+  returns the `DeliveryHandle`s in order. Everything that needs no broker is validated before the first record is
+  buffered, so a bad record buffers nothing. Serializers and backpressure work as in `produce`.
+- **`DeliveryHandle.wait_all(handles, timeout: nil)`**: one shared timeout; waits until every handle settled, then
+  returns the reports in order or raises the first failure (in the order given); `WaitTimeoutError` when time runs out.
+
 ### Changed (error hierarchy, breaking)
 
 - `Error#transient?` (defaults to `retriable?`; always true for `ConnectionError` and `NoBrokerAvailableError`) is the

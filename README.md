@@ -203,11 +203,22 @@ Sync do
   handle = producer.produce("orders", "payload", key: "order-1", headers: {"trace" => "abc"})
   report = handle.wait             # => DeliveryReport(topic:, partition:, offset:, timestamp:) or raises
   producer.produce_sync("orders", "another", key: "order-2")   # produce + wait
+  handles = producer.produce_many("orders", [{value: "a", key: "k1"}, {value: "b", headers: {"h" => "1"}}])
+  reports = Async::Kafka::DeliveryHandle.wait_all(handles, timeout: 10)   # reports in order, or raises
   producer.flush                   # everything buffered so far is delivered or failed
   producer.close                   # flush, stop the fibers, close the connections (idempotent)
 end
 ```
 
+* The signature is `produce(topic, value, key: nil, ...)`: the value is positional and the key a keyword, unlike
+  ruby-kafka, WaterDrop or the Java client (`produce("orders", "k", "v")` raises `ArgumentError` on the extra
+  argument). `produce_many(topic, records)` takes Hashes with `value:` (required, may be nil), `key:`, `headers:`,
+  `timestamp:`, `partition:` and returns the handles in order; everything that does not need the broker is
+  validated before the first record is buffered (a bad record raises, naming its index, and nothing is
+  buffered), then the records are buffered with the same backpressure as `produce`.
+  `DeliveryHandle.wait_all(handles, timeout: nil)` waits for all handles within one shared timeout and returns the
+  reports in order; it waits until every handle settled and then raises the error of the first failed one
+  (`WaitTimeoutError` if time ran out first). `DeliveryHandle#wait` and `CommitHandle#wait` both take `timeout:` as a keyword.
 * `produce` only appends to a bounded in-memory buffer; it waits (the calling fiber, never the reactor) while
   `max_buffered_records`/`max_buffered_bytes` are reached (`max_block:` turns that into `BufferFullError`).
   A record larger than `max_buffered_bytes` or `max_message_bytes` raises `MessageTooLargeError`; a timestamp
@@ -385,11 +396,12 @@ Sync do
 
   consumer.each_record do |record|       # poll returns [] early whenever the assignment changes
     handle(record)
-    consumer.commit({Async::Kafka::TopicPartition[record.topic, record.partition] => record.offset + 1}) # explicit: next offset to read
+    consumer.commit(record)              # explicit: stores record.offset + 1 for the record's partition
   end
   consumer.generation; consumer.member_id; consumer.group_state   # introspection (:stable, :rebalancing, ...)
   consumer.committed([tp])               # => {TopicPartition["orders", 0] => 42 or nil}, via OffsetFetch
-  consumer.commit(sync: false).wait      # asynchronous commit: a CommitHandle, never raises into the caller
+  consumer.commit([rec_a, rec_b])        # several records: the highest offset per partition wins
+  consumer.commit_async(record).wait(timeout: 5)  # asynchronous commit: a CommitHandle, never raises into the caller
   consumer.unsubscribe                   # on_revoked, commit (auto-commit), LeaveGroup, drop the assignment; reusable
   consumer.close                         # on_revoked, commit (auto-commit), LeaveGroup; idempotent, any fiber
 end
@@ -423,14 +435,14 @@ end
 * **Commits** store "the next offset to read". Automatic commits store the positions the application has been
   handed (polled records, or a seek), every `auto_commit_interval`, on every rebalance and on close, so a record
   returned by `poll` counts as consumed while it is still being processed; commit what is really done yourself
-  with `commit(offsets)` (also from `on_revoked`, including the one that `close` runs: `commit` is the only call
+  with `commit(record)` or `commit(offsets)` (also from `on_revoked`, including the one that `close` runs: `commit` is the only call
   that still works while `close` is revoking). Unchanged offsets are never sent again. A commit from a member
   that is not in the current generation raises `CommitFailedError`: the partitions belong to someone else now, and
   records returned by earlier polls that were not committed are processed again there. Retriable coordinator
   errors are retried for `api_timeout` seconds, always under the member id and generation the commit was issued
   with (a rebalance meanwhile fails it with `CommitFailedError`), and a retry never overwrites a newer commit of the
   same partition. `api_timeout` is one deadline per `commit` and `committed` call (every request included). `close`
-  waits up to `close_timeout` for asynchronous commits (`sync: false`) that are still running and cancels the rest
+  waits up to `close_timeout` for asynchronous commits (`commit_async`) that are still running and cancels the rest
   (their handles fail with `ConsumerClosedError`). `commit` and `committed` also work with `assign` (no membership,
   generation -1, like Java), and `assign` and `subscribe` exclude each other (`StateError`).
 * **Static membership** (`group_instance_id`): a member that restarts with the same id within `session_timeout`

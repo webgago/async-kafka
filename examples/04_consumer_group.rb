@@ -27,8 +27,8 @@ begin
       consumer.each_record do |record|
         order = JSON.parse(record.value)
         puts "#{record.topic}-#{record.partition}@#{record.offset}: order #{order["id"]} for #{order["customer"]}"
-        # The committed offset is the *next* one to read.
-        consumer.commit({Async::Kafka::TopicPartition[record.topic, record.partition] => record.offset + 1})
+        # commit(record) stores record.offset + 1, the next offset to read.
+        consumer.commit(record)
       end
     end
   end

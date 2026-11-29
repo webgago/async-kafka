@@ -447,6 +447,8 @@ consumer.commit([record_a, record_b])
 consumer.commit_async(offsets)        # => CommitHandle; commit(sync: false) stays
 ```
 
+**Done:** `commit(what = nil)` takes a record, an Array of records, a Hash or nil and always returns the offsets; `commit_async(what = nil)` replaces `commit(sync: false)` (the `sync:` flag is removed, no shim). The "`commit(sync: false)` stays" line above was wrong for the final design: keeping it would have kept the two return types.
+
 #### A-M3. Small inconsistencies in the produce and handle API
 
 - `CommitHandle#wait(timeout = nil)` is positional (`consumer/group/commit_handle.rb:33`), while
@@ -455,6 +457,8 @@ consumer.commit_async(offsets)        # => CommitHandle; commit(sync: false) sta
   client users are used to; `produce("orders", "k", "v")` raises `ArgumentError`. The current form is fine;
   document it and consider a `produce_many(topic, records)`.
 - Add a helper to wait on many handles: `DeliveryHandle.wait_all(handles)`.
+
+**Done:** `CommitHandle#wait(timeout: nil)`, `DeliveryHandle.wait_all(handles, timeout: nil)` (waits for all, then raises the first failure in order), `Producer#produce_many(topic, records)` (up-front validation). The `produce(topic, value, key:)` form is documented in the README. Line numbers quoted above were off (`produce` is at `producer.rb:221`).
 
 #### A-M4. The option lists are huge and flat
 
@@ -534,6 +538,8 @@ Durations are seconds, but timestamps are milliseconds. `produce(timestamp:)` ac
 - `each_record(**options)` forwards only `timeout:` and `max_records:`; spell them out in the signature.
 - Check whether `seek_to_beginning` with no arguments means "every assigned partition", as in Java (not
   verified).
+
+**Done:** `each_record(timeout:, max_records:)` spells the keywords out (`each_batch` already did; unknown keywords now raise `ArgumentError` for both). The `Message` alias exists. `seek_to_beginning` without arguments already means every assigned partition (verified in `consumer.rb`, `reset`).
 
 #### A-L4. Mark `Cluster` and `Retry` as advanced
 
