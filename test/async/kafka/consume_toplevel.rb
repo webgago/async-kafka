@@ -24,15 +24,19 @@ def ctl_with_broker(counts)
 end
 
 describe "Async::Kafka.consume outside a reactor" do
-  it "runs the consumer in a reactor of its own and returns the stats" do
+  it "runs the consumer in a reactor of its own and calls the handler with the message only" do
     ctl_with_broker({0 => 3}) do |address, coordinator|
       expect(Async::Task.current?).to be == nil
+      main = Thread.current
       seen = []
-      stats = Async::Kafka.consume(["t"], bootstrap_servers: address, **gt_options(client_id: "c"), commit: :message) do |m, processor|
+      killer = nil
+      # the handler gets one argument (a processor to stop would be created by the caller); Ctrl-C ends the run
+      result = Async::Kafka.consume(["t"], bootstrap_servers: address, **gt_options(client_id: "c"), commit: :message) do |m|
         seen << m.value
-        processor.stop if seen.size == 3
+        killer ||= Thread.new {sleep 0.1; main.raise(Interrupt)} if seen.size == 3
       end
-      expect(stats.processed).to be == 3
+      killer.join
+      expect(result).to be == nil
       expect(seen).to be == %w[0:0 0:1 0:2]
       expect(coordinator.group("g").offsets).to be == {["t", 0] => 3}
     end
