@@ -2,6 +2,8 @@
 
 require_relative "processing_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
   def committed(coordinator, partition = 0) = pt_offsets(coordinator)[["t", partition]]
 
@@ -45,7 +47,7 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
       seen_paused = false
       task = pt_start(processor) {|m| sleep(m.partition.zero? ? 0.1 : 0)}
       done = ct_until(8) do
-        seen_paused ||= processor.stats.paused.include?(["t", 0])
+        seen_paused ||= processor.stats.paused.include?(TP["t", 0])
         committed(coordinator, 1) == 60 && committed(coordinator, 2) == 60
       end
       expect(done).to be == true
@@ -211,9 +213,9 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
       expect(ct_until {processor.stats.processed == 4}).to be == true
       stats = processor.stats
       expect(stats.delivered).to be == 4
-      expect(stats.assigned).to be == [["t", 0]]
-      expect(ct_until {processor.committed_offsets == {["t", 0] => 4}}).to be == true
-      expect(processor.watermarks).to be == {["t", 0] => 4}
+      expect(stats.assigned).to be == [TP["t", 0]]
+      expect(ct_until {processor.committed_offsets == {TP["t", 0] => 4}}).to be == true
+      expect(processor.watermarks).to be == {TP["t", 0] => 4}
       processor.stop
       task.wait
     end
@@ -309,11 +311,11 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
       end
       expect(ct_until(5) {started.size == 3}).to be == true
       began = PT_NOW.call
-      processor.send(:on_lost, [["t", 0], ["t", 1], ["t", 2]])
+      processor.send(:on_lost, [TP["t", 0], TP["t", 1], TP["t", 2]])
       elapsed = PT_NOW.call - began
       expect(elapsed).to be < CK::Processor::CANCEL_GRACE / 2.0
       expect(processor.stats.in_flight).to be == 0
-      expect(lost).to be == [[["t", 0], ["t", 1], ["t", 2]]]
+      expect(lost).to be == [[TP["t", 0], TP["t", 1], TP["t", 2]]]
       processor.stop
       task.wait
     end
@@ -330,7 +332,7 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
       end
       expect(ct_until(5) {started.size == 3}).to be == true
       began = PT_NOW.call
-      processor.send(:on_lost, [["t", 0]])
+      processor.send(:on_lost, [TP["t", 0]])
       elapsed = PT_NOW.call - began
       expect(elapsed).to be < CK::Processor::CANCEL_GRACE / 2.0
       expect(processor.stats.in_flight).to be == 2 # the healthy partitions keep running
@@ -360,7 +362,7 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
           end
         end
         expect(ct_until(5) {started.size == 2}).to be == true
-        processor.send(:on_lost, [["t", 0]])
+        processor.send(:on_lost, [TP["t", 0]])
         expect(ct_until(2) {processor.stats.in_flight == 1}).to be == true
         expect(errors).to be == []
         expect(processor.stopped?).to be == false
@@ -392,7 +394,7 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
           end
         end
         expect(ct_until(5) {started.size == 2}).to be == true
-        processor.send(:on_lost, [["t", 0]])
+        processor.send(:on_lost, [TP["t", 0]])
         released = true
         gate.signal
         expect(ct_until(2) {processor.stats.in_flight == 1}).to be == true
@@ -423,7 +425,7 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
           end
         end
         expect(ct_until(5) {started.size == 2}).to be == true
-        processor.send(:on_lost, [["t", 0]])
+        processor.send(:on_lost, [TP["t", 0]])
         released = true
         gate.signal
         expect(ct_until(2) {processor.stats.in_flight == 1}).to be == true
@@ -447,7 +449,7 @@ describe "Async::Kafka::Processor: backpressure, spawn hook, consume" do
         expect(ct_until {processor.stats.in_flight == 1}).to be == true
         timeout_class = Class.new(StandardError)
         begin
-          Async::Task.current.with_timeout(0.2, timeout_class) {processor.send(:on_revoked, [["t", 0]])}
+          Async::Task.current.with_timeout(0.2, timeout_class) {processor.send(:on_revoked, [TP["t", 0]])}
         rescue timeout_class
           nil
         end

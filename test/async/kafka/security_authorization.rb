@@ -4,6 +4,8 @@ require_relative "producer_support"
 require_relative "processing_support"
 require_relative "security_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 # Authorization and authentication failures must surface as clear, non-retriable errors and must not be retried
 # forever or hidden.
 describe "Async::Kafka authorization failures" do
@@ -82,7 +84,7 @@ describe "Async::Kafka authorization failures" do
     ct_run(topics: {"t" => 1}) do |consumer, broker|
       ct_log(broker).append(%w[a b])
       broker.fetch_hook = ->(_call) {FakeBroker::FetchFault.new(codes: {["t", 0] => TOPIC_AUTH})}
-      consumer.assign([["t", 0]])
+      consumer.assign([TP["t", 0]])
       errors = []
       deadline = sec_now + 1.0
       while sec_now < deadline
@@ -177,7 +179,7 @@ describe "Async::Kafka authorization failures" do
       password = "alice-secret-pw"
       consumer = AKS::Consumer.new(bootstrap_servers: broker.address, security_protocol: :sasl_plaintext,
         sasl: sec_sasl(mechanism: :plain, password: -> {password}), **ct_options)
-      consumer.assign([["t", 0]])
+      consumer.assign([TP["t", 0]])
       consumer.poll(timeout: 0.2)
       password = "revoked"
       # drop every connection; the next fetch reconnects with the new password

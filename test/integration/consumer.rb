@@ -12,6 +12,8 @@ require "async/kafka"
 
 require_relative "support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 if ENV["KAFKA_BOOTSTRAP"]
 
   IC_CONTAINER = ENV["KAFKA_CONTAINER"]
@@ -70,7 +72,7 @@ if ENV["KAFKA_BOOTSTRAP"]
     IT::Consumer.new(bootstrap_servers: IT_BOOTSTRAP, auto_offset_reset: :earliest, **options)
   end
 
-  def ic_tps(topic, partitions) = Array.new(partitions) {|i| [topic, i]}
+  def ic_tps(topic, partitions) = Array.new(partitions) {|i| TP[topic, i]}
 
   # Polls until `count` records arrived (or `seconds` passed).
   def ic_drain(consumer, count, seconds: 30, max_records: 1000)
@@ -120,7 +122,7 @@ if ENV["KAFKA_BOOTSTRAP"]
 
   def ic_offsets(topic, time)
     ic_cli("kafka-get-offsets.sh", "--bootstrap-server", "localhost:9092", "--topic", topic, "--time", time.to_s)
-      .lines(chomp: true).to_h {|l| t, p, o = l.split(":"); [[t, p.to_i], o.to_i]}
+      .lines(chomp: true).to_h {|l| t, p, o = l.split(":"); [TP[t, p.to_i], o.to_i]}
   end
 
   describe "Consumer against a real broker (#{IT_BOOTSTRAP})" do
@@ -195,13 +197,13 @@ if ENV["KAFKA_BOOTSTRAP"]
       ic_produce(topic, 10) {|i| "old-#{i}"}
       Sync do
         earliest = ic_consumer(auto_offset_reset: :earliest)
-        earliest.assign([[topic, 0]])
+        earliest.assign([TP[topic, 0]])
         expect(ic_drain(earliest, 10).map(&:value)).to be == (0...10).map {|i| "old-#{i}"}
         earliest.close
 
         latest = ic_consumer(auto_offset_reset: :latest)
-        latest.assign([[topic, 0]])
-        expect(latest.position(topic, 0)).to be == 10
+        latest.assign([TP[topic, 0]])
+        expect(latest.position(TP[topic, 0])).to be == 10
         expect(latest.poll(timeout: 0.5)).to be == []
         ic_produce(topic, 5) {|i| "new-#{i}"}
         records = ic_drain(latest, 5)
@@ -210,9 +212,9 @@ if ENV["KAFKA_BOOTSTRAP"]
         latest.close
 
         none = ic_consumer(auto_offset_reset: :none)
-        none.assign([[topic, 0]])
+        none.assign([TP[topic, 0]])
         expect {none.poll(timeout: 1)}.to raise_exception(IT::NoOffsetError)
-        none.seek(topic, 0, 8)
+        none.seek(TP[topic, 0], 8)
         expect(ic_drain(none, 7).map(&:offset)).to be == (8...15).to_a
         none.close
       end
@@ -223,11 +225,11 @@ if ENV["KAFKA_BOOTSTRAP"]
       ic_produce(topic, 5) {|i| "v#{i}"}
       Sync do
         high = ic_consumer(auto_offset_reset: :earliest)
-        high.assign([[topic, 0]], offsets: {[topic, 0] => 999})
+        high.assign([TP[topic, 0]], offsets: {TP[topic, 0] => 999})
         expect(ic_drain(high, 5).map(&:offset)).to be == (0...5).to_a
         high.close
         none = ic_consumer(auto_offset_reset: :none)
-        none.assign([[topic, 0]], offsets: {[topic, 0] => 999})
+        none.assign([TP[topic, 0]], offsets: {TP[topic, 0] => 999})
         error = begin
           none.poll(timeout: 5)
         rescue IT::Error => e
@@ -248,24 +250,24 @@ if ENV["KAFKA_BOOTSTRAP"]
         first = ic_drain(consumer, 40)
         expect(first.size).to be == 40
 
-        consumer.seek(topic, 0, 15)
-        consumer.seek(topic, 1, 18)
+        consumer.seek(TP[topic, 0], 15)
+        consumer.seek(TP[topic, 1], 18)
         again = ic_drain(consumer, 5 + 2)
         expect(again.select {|r| r.partition == 0}.map(&:offset)).to be == (15...20).to_a
         expect(again.select {|r| r.partition == 1}.map(&:offset)).to be == [18, 19]
 
         consumer.seek_to_end(*ic_tps(topic, 2))
         expect(consumer.poll(timeout: 0.5)).to be == []
-        expect(consumer.positions).to be == {[topic, 0] => 20, [topic, 1] => 20}
+        expect(consumer.positions).to be == {TP[topic, 0] => 20, TP[topic, 1] => 20}
         consumer.seek_to_beginning(*ic_tps(topic, 2))
         expect(ic_drain(consumer, 40).size).to be == 40
 
         consumer.seek_to_beginning(*ic_tps(topic, 2))
-        consumer.pause([topic, 0])
+        consumer.pause(TP[topic, 0])
         only = ic_drain(consumer, 20, seconds: 10)
         expect(only.map(&:partition).uniq).to be == [1]
         expect(consumer.poll(timeout: 0.5).map(&:partition).uniq - [1]).to be == []
-        consumer.resume([topic, 0])
+        consumer.resume(TP[topic, 0])
         rest = ic_drain(consumer, 20)
         expect(rest.map(&:partition).uniq).to be == [0]
         expect(rest.map(&:offset)).to be == (0...20).to_a
@@ -408,31 +410,31 @@ if ENV["KAFKA_BOOTSTRAP"]
           settled = false
           deadline = ic_clock + 40
           until settled || ic_clock > deadline
-            settled = probe.end_offsets([[topic, 0]]) == ic_offsets(topic, -1)
+            settled = probe.end_offsets([TP[topic, 0]]) == ic_offsets(topic, -1)
             sleep 1 unless settled
           end
           probe.close
           expect(settled).to be == true
         end
-        end_offset = ic_offsets(topic, -1)[[topic, 0]]
+        end_offset = ic_offsets(topic, -1)[TP[topic, 0]]
         Sync do
           uncommitted = ic_consumer(isolation_level: :read_uncommitted)
           committed = ic_consumer(isolation_level: :read_committed)
-          [uncommitted, committed].each {|c| c.assign([[topic, 0]])}
+          [uncommitted, committed].each {|c| c.assign([TP[topic, 0]])}
           all = []
           deadline = ic_clock + 30
           while ic_clock < deadline
             all.concat(uncommitted.poll(timeout: 1, max_records: 5000))
-            break if uncommitted.position(topic, 0) >= end_offset
+            break if uncommitted.position(TP[topic, 0]) >= end_offset
           end
           safe = []
           deadline = ic_clock + 30
           while ic_clock < deadline
             safe.concat(committed.poll(timeout: 1, max_records: 5000))
-            break if committed.position(topic, 0) >= end_offset
+            break if committed.position(TP[topic, 0]) >= end_offset
           end
-          expect(uncommitted.position(topic, 0)).to be == end_offset # positions pass over every marker
-          expect(committed.position(topic, 0)).to be == end_offset
+          expect(uncommitted.position(TP[topic, 0])).to be == end_offset # positions pass over every marker
+          expect(committed.position(TP[topic, 0])).to be == end_offset
           uncommitted.close
           committed.close
           markers = end_offset - all.size # offsets that hold no record: transaction markers
@@ -474,12 +476,12 @@ if ENV["KAFKA_BOOTSTRAP"]
           end
           producer.close
           consumer = ic_consumer
-          consumer.assign([[topic, 0]])
+          consumer.assign([TP[topic, 0]])
           compacted = false
           records = []
           deadline = ic_clock + 45
           until compacted || ic_clock > deadline
-            consumer.seek_to_beginning([topic, 0])
+            consumer.seek_to_beginning(TP[topic, 0])
             records = ic_drain(consumer, produced, seconds: 3)
             compacted = records.size < produced
             sleep 1 unless compacted
@@ -488,7 +490,7 @@ if ENV["KAFKA_BOOTSTRAP"]
             offsets = records.map(&:offset)
             expect(offsets).to be == offsets.sort
             expect(offsets.each_cons(2).any? {|a, b| b > a + 1}).to be == true # an interior hole
-            expect(consumer.position(topic, 0)).to be == produced # the position passes the compacted tail
+            expect(consumer.position(TP[topic, 0])).to be == produced # the position passes the compacted tail
             theirs = ic_console(topic, records.size)
             expect(theirs.map {|r| [r[:offset], r[:key], r[:value]]}).to be == records.map {|r| [r.offset, r.key, r.value]}
             puts "  compaction: #{records.size} of #{produced} records left, offsets #{offsets.inspect}"

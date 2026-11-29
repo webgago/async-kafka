@@ -2,6 +2,8 @@
 
 require_relative "consumer_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
   describe "backpressure" do
     [
@@ -11,7 +13,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
       it "issues no new Fetch while the buffered data is over #{name}, and resumes after poll" do
         ct_run(**limit) do |consumer, broker|
           ct_log(broker).append(Array.new(40) {|i| "value-#{i}-" + "x" * 50})
-          consumer.assign([["t", 0]])
+          consumer.assign([TP["t", 0]])
           expect(ct_until {consumer.fetcher.positions.buffered_records == 40}).to be == true
           calls = broker.fetch_calls.size
           sleep 0.3 # many long polls would have been issued in this time
@@ -32,7 +34,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
       ct_run(max_buffered_bytes: 3000) do |consumer, broker|
         log = ct_log(broker)
         log.append(Array.new(10) {|i| "small-#{i}"} + ["x" * 8000]) # one batch: ten small records, then a large one
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         expect(ct_until {consumer.fetcher.positions.buffered_records == 11}).to be == true
         calls = broker.fetch_calls.size
         log.append(%w[more])
@@ -52,7 +54,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
         3.times do |p|
           100.times {|b| ct_log(broker, "t", p).append(Array.new(5) {|i| "p#{p}-#{b * 5 + i}"})}
         end
-        consumer.assign([["t", 0], ["t", 1], ["t", 2]])
+        consumer.assign([TP["t", 0], TP["t", 1], TP["t", 2]])
         got = []
         peak = 0
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 8
@@ -73,7 +75,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
       ct_run(max_partition_fetch_bytes: 2000, max_buffered_records: 100_000) do |consumer, broker|
         ct_log(broker, "t", 0).append(Array.new(2000) {|i| "a#{i}"})
         ct_log(broker, "t", 1).append(%w[b0 b1])
-        consumer.assign([["t", 0], ["t", 1]])
+        consumer.assign([TP["t", 0], TP["t", 1]])
         seen = ct_collect(consumer, 3, max_records: 1)
         expect(seen.map(&:partition)).to be(:include?, 1)
       end
@@ -88,17 +90,17 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
         log.delete_before(2)
         ct_log(broker, "t", 1).append(%w[x])
         log.append(%w[open], producer_id: 3, transactional: true)
-        tps = [["t", 0], ["t", 1], ["t", 2]]
-        expect(consumer.beginning_offsets(tps)).to be == {["t", 0] => 2, ["t", 1] => 0, ["t", 2] => 0}
-        expect(consumer.end_offsets(tps)).to be == {["t", 0] => 5, ["t", 1] => 1, ["t", 2] => 0}
+        tps = [TP["t", 0], TP["t", 1], TP["t", 2]]
+        expect(consumer.beginning_offsets(tps)).to be == {TP["t", 0] => 2, TP["t", 1] => 0, TP["t", 2] => 0}
+        expect(consumer.end_offsets(tps)).to be == {TP["t", 0] => 5, TP["t", 1] => 1, TP["t", 2] => 0}
       end
       ct_run(isolation_level: :read_committed) do |consumer, broker|
         log = ct_log(broker, "t", 0)
         log.append(%w[a b c d])
         log.append(%w[open], producer_id: 3, transactional: true)
-        expect(consumer.end_offsets([["t", 0]])).to be == {["t", 0] => 4}
+        expect(consumer.end_offsets([TP["t", 0]])).to be == {TP["t", 0] => 4}
         log.append_control(:commit, producer_id: 3)
-        expect(consumer.end_offsets([["t", 0]])).to be == {["t", 0] => 6}
+        expect(consumer.end_offsets([TP["t", 0]])).to be == {TP["t", 0] => 6}
       end
     end
 
@@ -106,13 +108,13 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
       ct_run do |consumer, broker|
         log = ct_log(broker)
         log.append([{value: "a", timestamp: 1000}, {value: "b", timestamp: 2000}, {value: "c", timestamp: 3000}])
-        found = consumer.offsets_for_times({["t", 0] => 1500, ["t", 1] => 0})
-        expect(found[["t", 0]]).to be_a(CK::Consumer::OffsetAndTimestamp)
-        expect(found[["t", 0]].offset).to be == 1
-        expect(found[["t", 0]].timestamp).to be == 2000
-        expect(found[["t", 1]]).to be == nil
-        expect(consumer.offsets_for_times({["t", 0] => 9999})[["t", 0]]).to be == nil
-        expect(consumer.offsets_for_times({["t", 0] => 0})[["t", 0]].offset).to be == 0
+        found = consumer.offsets_for_times({TP["t", 0] => 1500, TP["t", 1] => 0})
+        expect(found[TP["t", 0]]).to be_a(CK::Consumer::OffsetAndTimestamp)
+        expect(found[TP["t", 0]].offset).to be == 1
+        expect(found[TP["t", 0]].timestamp).to be == 2000
+        expect(found[TP["t", 1]]).to be == nil
+        expect(consumer.offsets_for_times({TP["t", 0] => 9999})[TP["t", 0]]).to be == nil
+        expect(consumer.offsets_for_times({TP["t", 0] => 0})[TP["t", 0]].offset).to be == 0
       end
     end
 
@@ -124,10 +126,10 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
         begin
           directory.log("t", 0).append(%w[a b])
           directory.log("t", 1).append(%w[x])
-          expect(consumer.end_offsets([["t", 0], ["t", 1]])).to be == {["t", 0] => 2, ["t", 1] => 1}
+          expect(consumer.end_offsets([TP["t", 0], TP["t", 1]])).to be == {TP["t", 0] => 2, TP["t", 1] => 1}
           directory.move_leader("t", 1, 1)
           directory.move_leader("t", 0, 2)
-          expect(consumer.end_offsets([["t", 0], ["t", 1]])).to be == {["t", 0] => 2, ["t", 1] => 1}
+          expect(consumer.end_offsets([TP["t", 0], TP["t", 1]])).to be == {TP["t", 0] => 2, TP["t", 1] => 1}
         ensure
           consumer.close
           two.stop
@@ -137,7 +139,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
 
     it "gives up with the broker's error after api_timeout for a topic that does not exist" do
       ct_run(api_timeout: 0.3) do |consumer|
-        error = ct_outcome {consumer.end_offsets([["nope", 0]])}
+        error = ct_outcome {consumer.end_offsets([TP["nope", 0]])}
         expect(error).to be_a(CK::Errors::UnknownTopicOrPartition)
       end
     end
@@ -148,7 +150,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
       ct_run(api_timeout: 0.1, request_timeout: 0.5, request_timeout_overhead: 0.5) do |consumer, broker|
         broker.on(2) {FakeBroker::Hang.new}
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        error = ct_outcome {consumer.beginning_offsets([["t", 0]])}
+        error = ct_outcome {consumer.beginning_offsets([TP["t", 0]])}
         elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
         expect(error).to be_a(CK::RequestTimeoutError)
         expect(elapsed).to be < 0.6
@@ -161,7 +163,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
       ct_run(api_timeout: 0.1, request_timeout: 0.5, request_timeout_overhead: 0.5) do |consumer, broker|
         broker.on(3) {FakeBroker::Hang.new}
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        error = ct_outcome {consumer.beginning_offsets([["t", 0]])}
+        error = ct_outcome {consumer.beginning_offsets([TP["t", 0]])}
         expect(error).to be_a(CK::RequestTimeoutError)
         expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.35
       end
@@ -172,7 +174,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
         consumer.cluster.refresh_metadata! # the leader is known, its connection is not dialed yet
         broker.on(18) {FakeBroker::Hang.new}
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        error = ct_outcome {consumer.beginning_offsets([["t", 0]])}
+        error = ct_outcome {consumer.beginning_offsets([TP["t", 0]])}
         expect(error).to be_a(CK::Error)
         expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.45
       end
@@ -183,14 +185,14 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
     it "is idempotent, stops the fibers and makes poll raise ConsumerClosedError" do
       ct_run do |consumer, broker|
         ct_log(broker).append(%w[a])
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         expect(ct_collect(consumer, 1).size).to be == 1
         consumer.close
         consumer.close
         expect(consumer).to be(:closed?)
         expect(ct_outcome {consumer.poll(timeout: 0)}).to be_a(CK::ConsumerClosedError)
-        expect(ct_outcome {consumer.assign([["t", 1]])}).to be_a(CK::ConsumerClosedError)
-        expect(ct_outcome {consumer.position("t", 0)}).to be_a(CK::ConsumerClosedError)
+        expect(ct_outcome {consumer.assign([TP["t", 1]])}).to be_a(CK::ConsumerClosedError)
+        expect(ct_outcome {consumer.position(TP["t", 0])}).to be_a(CK::ConsumerClosedError)
         calls = broker.fetch_calls.size
         sleep 0.15
         expect(broker.fetch_calls.size).to be == calls
@@ -199,7 +201,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
 
     it "wakes a blocked poll with ConsumerClosedError" do
       ct_run do |consumer, _broker, task|
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         result = nil
         poller = task.async {result = ct_outcome {consumer.poll(timeout: 30)}}
         sleep 0.05
@@ -213,7 +215,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
 
     it "wakes several blocked pollers" do
       ct_run do |consumer, _broker, task|
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         results = []
         pollers = 3.times.map {task.async {results << ct_outcome {consumer.poll(timeout: 30)}}}
         sleep 0.05
@@ -226,7 +228,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
     it "can be called from inside each_record, which then ends" do
       ct_run do |consumer, broker|
         ct_log(broker).append(Array.new(10) {|i| "v#{i}"})
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         seen = []
         consumer.each_record(timeout: 0.1) do |record|
           seen << record.value
@@ -240,7 +242,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
     it "ends each_batch when another fiber closes the consumer" do
       ct_run do |consumer, broker, task|
         ct_log(broker).append(%w[a b])
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         task.async {sleep 0.15; consumer.close}
         batches = []
         consumer.each_batch(timeout: 5) {|records| batches << ct_values(records)}
@@ -252,7 +254,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
       FakeBroker.run(topics: {"t" => 1}) do |broker, task|
         consumer = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options)
         broker.directory.log("t", 0).append(%w[a])
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         ct_collect(consumer, 1)
         consumer.close
         expect(consumer.cluster).to be(:closed?)
@@ -266,7 +268,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
       Sync do |task|
         FakeBroker.run(topics: {"t" => 1}) do |broker|
           consumer = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options)
-          consumer.assign([["t", 0]])
+          consumer.assign([TP["t", 0]])
           waiter = task.async {consumer.poll(timeout: 30)}
           sleep 0.05
           waiter.stop
@@ -297,7 +299,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
     it "delays the next Fetch to the same broker by throttle_time_ms" do
       ct_run do |consumer, broker|
         throttle_first_fetch(broker, 300)
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         expect(ct_until(3) {broker.fetch_calls.size >= 2}).to be == true
         expect(broker.fetch_calls[1].at - broker.fetch_calls[0].at).to be >= 0.28
       end
@@ -305,7 +307,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
 
     it "does not delay Fetch requests when the broker reports no throttle" do
       ct_run do |consumer, broker|
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         expect(ct_until(3) {broker.fetch_calls.size >= 2}).to be == true
         expect(broker.fetch_calls[1].at - broker.fetch_calls[0].at).to be < 0.25
       end
@@ -314,7 +316,7 @@ describe "Async::Kafka::Consumer flow control, offsets and shutdown" do
     it "close interrupts a throttle wait promptly" do
       ct_run do |consumer, broker|
         throttle_first_fetch(broker, 30_000)
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         expect(ct_until(3) {broker.fetch_calls.size >= 1}).to be == true
         sleep 0.05
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)

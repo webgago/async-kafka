@@ -2,6 +2,8 @@
 
 require_relative "consumer_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 CBUF = Async::Kafka::Consumer unless defined?(CBUF)
 
 def cb_record(offset, topic: "t", partition: 0, value: "v")
@@ -143,40 +145,40 @@ describe "Async::Kafka::Consumer::Positions" do
 
   it "keeps the state of partitions that stay assigned and reports what was added and removed" do
     pos = positions
-    added, removed = pos.assign([["a", 0], ["a", 1]])
-    expect(added.map(&:tp)).to be == [["a", 0], ["a", 1]]
+    added, removed = pos.assign([TP["a", 0], TP["a", 1]])
+    expect(added.map(&:tp)).to be == [TP["a", 0], TP["a", 1]]
     expect(removed).to be == []
-    kept = pos[["a", 1]]
+    kept = pos[TP["a", 1]]
     kept.seek(7)
-    added, removed = pos.assign([["a", 1], ["b", 0]], {["b", 0] => 3})
-    expect(added.map(&:tp)).to be == [["b", 0]]
-    expect(removed.map(&:tp)).to be == [["a", 0]]
-    expect(pos[["a", 1]]).to be_equal(kept)
+    added, removed = pos.assign([TP["a", 1], TP["b", 0]], {TP["b", 0] => 3})
+    expect(added.map(&:tp)).to be == [TP["b", 0]]
+    expect(removed.map(&:tp)).to be == [TP["a", 0]]
+    expect(pos[TP["a", 1]]).to be_equal(kept)
     expect(kept.position).to be == 7
-    expect(pos[["b", 0]].position).to be == 3
-    expect(pos.assignment).to be == [["a", 1], ["b", 0]]
+    expect(pos[TP["b", 0]].position).to be == 3
+    expect(pos.assignment).to be == [TP["a", 1], TP["b", 0]]
     expect(removed.first.revoked).to be == true
   end
 
   it "starts unpositioned partitions with the reset strategy, or with a NoOffsetError for :none" do
     pos = positions(reset: :latest)
-    pos.assign([["a", 0]])
-    state = pos[["a", 0]]
+    pos.assign([TP["a", 0]])
+    state = pos[TP["a", 0]]
     expect(state.position).to be == nil
     expect(state.reset_strategy).to be == :latest
 
     none = positions(reset: :none)
-    none.assign([["a", 0]])
+    none.assign([TP["a", 0]])
     error = none.pop_error
     expect(error).to be_a(CK::NoOffsetError)
     expect(error.message).to be(:include?, "a-0")
-    expect(none[["a", 0]].halted).to be == true
+    expect(none[TP["a", 0]].halted).to be == true
   end
 
   it "takes records round-robin so the starting partition rotates" do
     pos = positions
-    pos.assign([["a", 0], ["a", 1], ["a", 2]], {["a", 0] => 0, ["a", 1] => 0, ["a", 2] => 0})
-    3.times {|i| pos[["a", i]].buffer.push(cb_chunk((0...30).to_a, partition: i))}
+    pos.assign([TP["a", 0], TP["a", 1], TP["a", 2]], {TP["a", 0] => 0, TP["a", 1] => 0, TP["a", 2] => 0})
+    3.times {|i| pos[TP["a", i]].buffer.push(cb_chunk((0...30).to_a, partition: i))}
     order = 6.times.map do
       records, = pos.take(10)
       expect(records.size).to be == 10
@@ -187,34 +189,34 @@ describe "Async::Kafka::Consumer::Positions" do
 
   it "fills one poll from several partitions and keeps each partition in order" do
     pos = positions
-    pos.assign([["a", 0], ["a", 1]], {["a", 0] => 0, ["a", 1] => 0})
-    pos[["a", 0]].buffer.push(cb_chunk([0, 1], partition: 0))
-    pos[["a", 1]].buffer.push(cb_chunk([0, 1, 2], partition: 1))
+    pos.assign([TP["a", 0], TP["a", 1]], {TP["a", 0] => 0, TP["a", 1] => 0})
+    pos[TP["a", 0]].buffer.push(cb_chunk([0, 1], partition: 0))
+    pos[TP["a", 1]].buffer.push(cb_chunk([0, 1, 2], partition: 1))
     records, touched = pos.take(4)
     expect(records.map {|r| [r.partition, r.offset]}).to be == [[0, 0], [0, 1], [1, 0], [1, 1]]
     expect(touched.size).to be == 2
-    expect(pos[["a", 0]].position).to be == 2
-    expect(pos[["a", 1]].position).to be == 2
+    expect(pos[TP["a", 0]].position).to be == 2
+    expect(pos[TP["a", 1]].position).to be == 2
   end
 
   it "tracks the buffered totals and drops them with a revoked partition" do
     pos = positions
-    pos.assign([["a", 0], ["a", 1]], {["a", 0] => 0, ["a", 1] => 0})
-    pos[["a", 0]].buffer.push(cb_chunk([0, 1], bytes: 20))
-    pos[["a", 1]].buffer.push(cb_chunk([0], bytes: 10, partition: 1))
+    pos.assign([TP["a", 0], TP["a", 1]], {TP["a", 0] => 0, TP["a", 1] => 0})
+    pos[TP["a", 0]].buffer.push(cb_chunk([0, 1], bytes: 20))
+    pos[TP["a", 1]].buffer.push(cb_chunk([0], bytes: 10, partition: 1))
     expect([pos.buffered_bytes, pos.buffered_records]).to be == [30, 3]
     expect(pos).to be(:over_limits?, 30, 100)
     expect(pos).to be(:over_limits?, 100, 3)
     expect(pos.over_limits?(31, 4)).to be == false
-    pos.revoke([["a", 0]])
+    pos.revoke([TP["a", 0]])
     expect([pos.buffered_bytes, pos.buffered_records]).to be == [10, 1]
-    expect(pos.snapshot).to be == {["a", 1] => 0}
+    expect(pos.snapshot).to be == {TP["a", 1] => 0}
   end
 
   it "invalidates tokens on seek, discard and revoke so late answers are recognised" do
     pos = positions
-    pos.assign([["a", 0]], {["a", 0] => 5})
-    state = pos[["a", 0]]
+    pos.assign([TP["a", 0]], {TP["a", 0] => 5})
+    state = pos[TP["a", 0]]
     token = state.token
     expect(state.current?(token)).to be == true
     state.buffer.push(cb_chunk([5, 6]))
@@ -223,7 +225,7 @@ describe "Async::Kafka::Consumer::Positions" do
     expect(state.fetch_offset).to be == 5
     expect(state.current?(token)).to be == false
     token = state.token
-    pos.revoke([["a", 0]])
+    pos.revoke([TP["a", 0]])
     expect(state.current?(token)).to be == false
   end
 end

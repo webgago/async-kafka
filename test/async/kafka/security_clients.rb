@@ -3,6 +3,8 @@
 require_relative "processing_support"
 require_relative "security_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 # Producer, Consumer, Processor and the high-level consume over TLS + SASL against the fake broker.
 describe "Async::Kafka clients over TLS and SASL" do
   def secured_options(mechanism: :scram_sha_256, protocol: :sasl_ssl, **sasl)
@@ -76,7 +78,7 @@ describe "Async::Kafka clients over TLS and SASL" do
         broker.directory.log("t", 0).append(Array.new(10) {|i| "m#{i}"})
         consumer = AKS::Consumer.new(bootstrap_servers: broker.address, auto_offset_reset: :earliest,
           fetch_max_wait: 0.05, request_timeout: 1, request_timeout_overhead: 2, **secured_options(mechanism: :plain, protocol: protocol))
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         records = []
         sec_until(3) {records.concat(consumer.poll(timeout: 0.1)); records.size >= 10}
         expect(records.map(&:value)).to be == Array.new(10) {|i| "m#{i}"}
@@ -149,7 +151,7 @@ describe "Async::Kafka clients over TLS and SASL" do
       producer = AKS::Producer.new(cluster: cluster, request_timeout_overhead: 2, linger: 0.01)
       producer.produce("t", "x").wait(timeout: 5)
       consumer = AKS::Consumer.new(cluster: cluster, auto_offset_reset: :earliest, fetch_max_wait: 0.05, request_timeout: 1)
-      consumer.assign([["t", 0]])
+      consumer.assign([TP["t", 0]])
       got = []
       sec_until(3) {got.concat(consumer.poll(timeout: 0.05)); got.size == 1}
       expect(got.map(&:value)).to be == ["x"]

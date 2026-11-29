@@ -2,6 +2,8 @@
 
 require_relative "consumer_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 def ce_poll_until_error(consumer, seconds: 3)
   records = []
   deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
@@ -30,16 +32,16 @@ describe "Async::Kafka::Consumer error handling" do
 
     it "resets to the earliest offset with auto_offset_reset: :earliest" do
       with_truncated_log(auto_offset_reset: :earliest) do |consumer|
-        consumer.assign([["t", 0]], offsets: {["t", 0] => 2})
+        consumer.assign([TP["t", 0]], offsets: {TP["t", 0] => 2})
         expect(ct_values(ct_collect(consumer, 5))).to be == %w[v5 v6 v7 v8 v9]
       end
     end
 
     it "resets to the end with auto_offset_reset: :latest" do
       with_truncated_log(auto_offset_reset: :latest) do |consumer, _broker, log|
-        consumer.assign([["t", 0]], offsets: {["t", 0] => 2})
+        consumer.assign([TP["t", 0]], offsets: {TP["t", 0] => 2})
         expect(consumer.poll(timeout: 0.2)).to be == []
-        expect(consumer.position("t", 0)).to be == 10
+        expect(consumer.position(TP["t", 0])).to be == 10
         log.append(%w[new])
         expect(ct_values(ct_collect(consumer, 1))).to be == %w[new]
       end
@@ -47,7 +49,7 @@ describe "Async::Kafka::Consumer error handling" do
 
     it "raises OffsetOutOfRangeError from poll with :none, and the partition waits for a seek" do
       with_truncated_log(auto_offset_reset: :none) do |consumer, broker, log|
-        consumer.assign([["t", 0]], offsets: {["t", 0] => 2})
+        consumer.assign([TP["t", 0]], offsets: {TP["t", 0] => 2})
         error, = ce_poll_until_error(consumer)
         expect(error).to be_a(CK::OffsetOutOfRangeError)
         expect(error).to be_a(CK::Errors::OffsetOutOfRange)
@@ -58,7 +60,7 @@ describe "Async::Kafka::Consumer error handling" do
         calls = broker.fetch_calls.size
         expect(consumer.poll(timeout: 0.2)).to be == [] # no repeated error, no hot refetching
         expect(broker.fetch_calls.size).to be == calls
-        consumer.seek("t", 0, 7)
+        consumer.seek(TP["t", 0], 7)
         expect(ct_values(ct_collect(consumer, 3))).to be == %w[v7 v8 v9]
         expect(log.end_offset).to be == 10
       end
@@ -73,15 +75,15 @@ describe "Async::Kafka::Consumer error handling" do
           calls += 1
           calls == 2 ? ce_fault("0": 1) : nil
         end
-        consumer.assign([["t", 0]], offsets: {["t", 0] => 0})
+        consumer.assign([TP["t", 0]], offsets: {TP["t", 0] => 0})
         expect(ct_until {calls >= 2}).to be == true
-        expect(ct_until {consumer.fetcher.positions[["t", 0]].deferred.nil? == false}).to be == true
+        expect(ct_until {consumer.fetcher.positions[TP["t", 0]].deferred.nil? == false}).to be == true
         first = consumer.poll(max_records: 4)
         expect(ct_values(first)).to be == %w[v0 v1 v2 v3]
         rest = consumer.poll(max_records: 100)
         expect(ct_values(rest)).to be == %w[v4 v5 v6 v7 v8 v9]
         expect(consumer.poll(timeout: 0.2)).to be == []
-        expect(consumer.position("t", 0)).to be == 10 # then reset to the latest offset
+        expect(consumer.position(TP["t", 0])).to be == 10 # then reset to the latest offset
       end
     end
   end
@@ -92,7 +94,7 @@ describe "Async::Kafka::Consumer error handling" do
         ct_log(broker, "t", 0).append(%w[a b])
         ct_log(broker, "t", 1).append(%w[x y])
         broker.fetch_hook = ->(_call) {ce_fault("1": 29)} # TOPIC_AUTHORIZATION_FAILED
-        consumer.assign([["t", 0], ["t", 1]])
+        consumer.assign([TP["t", 0], TP["t", 1]])
         error, records = ce_poll_until_error(consumer)
         expect(error).to be_a(CK::Errors::TopicAuthorizationFailed)
         expect(error.message).to be(:include?, "t-1")
@@ -116,7 +118,7 @@ describe "Async::Kafka::Consumer error handling" do
         broker.fetch_hook = lambda do |_call|
           Process.clock_gettime(Process::CLOCK_MONOTONIC) - started < 0.5 ? ce_fault("0": 56) : nil # KAFKA_STORAGE_ERROR
         end
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         expect(ct_values(ct_collect(consumer, 2))).to be == %w[a b]
         expect(broker.fetch_calls.size).to be < 15
         expect(broker.fetch_calls.size).to be > 2
@@ -130,7 +132,7 @@ describe "Async::Kafka::Consumer error handling" do
         script = [CK::Protocol::Messages::FetchResponse.new(error_code: 7), nil, FakeBroker::Disconnect.new, nil,
           FakeBroker::Disconnect.new]
         broker.fetch_hook = ->(_call) {script.empty? ? nil : script.shift}
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         got = ct_collect(consumer, 30)
         log.append(Array.new(10) {|i| "w#{i}"})
         got += ct_collect(consumer, 10)
@@ -144,7 +146,7 @@ describe "Async::Kafka::Consumer error handling" do
         ct_log(broker).append(%w[a b])
         first = true
         broker.fetch_hook = ->(_call) {first ? (first = false; FakeBroker::Hang.new) : nil}
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         expect(ct_values(ct_collect(consumer, 2, seconds: 4))).to be == %w[a b]
       end
     end
@@ -153,7 +155,7 @@ describe "Async::Kafka::Consumer error handling" do
   describe "missing topics and leaders" do
     it "waits for a topic that does not exist yet, raises after metadata_wait, and picks it up later" do
       ct_run(topics: {}, metadata_wait: 0.3) do |consumer, broker|
-        consumer.assign([["later", 0]])
+        consumer.assign([TP["later", 0]])
         error, = ce_poll_until_error(consumer)
         expect(error).to be_a(CK::Errors::UnknownTopicOrPartition)
         expect(error.message).to be(:include?, "later-0")
@@ -172,7 +174,7 @@ describe "Async::Kafka::Consumer error handling" do
       directory = FakeBroker::Directory.new({"t" => [-1]})
       ct_run(directory: directory, metadata_wait: 5) do |consumer, broker|
         directory.log("t", 0).append(%w[a])
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         expect(consumer.poll(timeout: 0.2)).to be == []
         directory.topics["t"][0] = broker.node_id
         expect(ct_values(ct_collect(consumer, 1))).to be == %w[a]
@@ -198,7 +200,7 @@ describe "Async::Kafka::Consumer error handling" do
     it "fetches each partition from its own leader" do
       two_brokers([1, 2, 1]) do |consumer, one, two, directory|
         3.times {|p| directory.log("t", p).append(%w[a b].map {|v| "#{p}#{v}"})}
-        consumer.assign([["t", 0], ["t", 1], ["t", 2]])
+        consumer.assign([TP["t", 0], TP["t", 1], TP["t", 2]])
         records = ct_collect(consumer, 6)
         expect(ct_values(records).sort).to be == %w[0a 0b 1a 1b 2a 2b]
         expect(one.fetch_calls.flat_map(&:partitions).map(&:partition).uniq.sort).to be == [0, 2]
@@ -210,7 +212,7 @@ describe "Async::Kafka::Consumer error handling" do
     it "reroutes to the new leader with exactly one metadata refresh for all partitions" do
       two_brokers([1, 1, 1]) do |consumer, one, two, directory|
         3.times {|p| directory.log("t", p).append(Array.new(5) {|i| "#{p}-#{i}"})}
-        consumer.assign([["t", 0], ["t", 1], ["t", 2]])
+        consumer.assign([TP["t", 0], TP["t", 1], TP["t", 2]])
         expect(ct_collect(consumer, 15).size).to be == 15
         before = one.requests_for(3).size + two.requests_for(3).size
         3.times do |p|
@@ -236,7 +238,7 @@ describe "Async::Kafka::Consumer error handling" do
     it "does not hot-loop while the old leader keeps being named by the metadata" do
       two_brokers([1], retry_backoff: 0.05, retry_backoff_max: 0.2) do |consumer, one, two, directory|
         directory.log("t", 0).append(%w[a])
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         expect(ct_collect(consumer, 1).size).to be == 1
         # the metadata keeps naming broker 1 but it answers NOT_LEADER_OR_FOLLOWER for 0.4 s
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -254,7 +256,7 @@ describe "Async::Kafka::Consumer error handling" do
     it "keeps the data it had fetched when the leader moves" do
       two_brokers([1]) do |consumer, one, two, directory|
         directory.log("t", 0).append(Array.new(20) {|i| "v#{i}"})
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         expect(ct_until {consumer.fetcher.positions.buffered_records == 20}).to be == true
         directory.move_leader("t", 0, 2)
         directory.log("t", 0).append(%w[w0 w1])
@@ -278,7 +280,7 @@ describe "Async::Kafka::Consumer error handling" do
         broker.on(3) {FakeBroker::GarbageBody.new}
         consumer = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options)
         begin
-          consumer.assign([["t", 0]], offsets: {["t", 0] => 0})
+          consumer.assign([TP["t", 0]], offsets: {TP["t", 0] => 0})
           failure, = ce_poll_until_error(consumer)
           expect(failure).to be_a(CK::Protocol::DecodeError)
         ensure
@@ -297,11 +299,11 @@ describe "Async::Kafka::Consumer error handling" do
           calls += 1
           calls == 1 ? FakeBroker::GarbageBody.new : broker.send(:default_response, request)
         end
-        consumer.assign([["t", 0]], offsets: {["t", 0] => 0})
+        consumer.assign([TP["t", 0]], offsets: {TP["t", 0] => 0})
         failure, = ce_poll_until_error(consumer)
         expect(failure).to be_a(CK::Protocol::DecodeError)
         expect(failure).not.to be_a(CK::ConsumerFatalError)
-        consumer.seek("t", 0, 0)
+        consumer.seek(TP["t", 0], 0)
         expect(ct_values(ct_collect(consumer, 3))).to be == %w[a b c]
       end
     end
@@ -317,7 +319,7 @@ describe "Async::Kafka::Consumer error handling" do
       FakeBroker.run(topics: {"t" => 1}) do |broker|
         consumer = CK::Consumer.new(bootstrap_servers: broker.address, socket_factory: factory, **ct_options)
         begin
-          consumer.assign([["t", 0]], offsets: {["t", 0] => 0})
+          consumer.assign([TP["t", 0]], offsets: {TP["t", 0] => 0})
           failure, = ce_poll_until_error(consumer, seconds: 3)
           expect(failure).to be_a(RuntimeError)
           expect(failure.message).to be(:include?, "custom factory failure")
@@ -341,7 +343,7 @@ describe "Async::Kafka::Consumer background metadata refresh" do
         (failures += 1; raise CK::ConnectionError, "immediate failure") if failures.zero?
         real.call(**options)
       end
-      consumer.assign([["later", 0]])
+      consumer.assign([TP["later", 0]])
       consumer.poll(timeout: 0.1)
       expect(ct_until {failures >= 1}).to be == true
       broker.directory.topics["later"] = [broker.node_id]
@@ -369,7 +371,7 @@ describe "Async::Kafka::Consumer offset lookups with a non-retriable metadata er
       consumer = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options(api_timeout: 5))
       begin
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        error = ct_outcome {consumer.beginning_offsets([["denied", 0]])}
+        error = ct_outcome {consumer.beginning_offsets([TP["denied", 0]])}
         elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
         expect(error).to be_a(CK::Errors::TopicAuthorizationFailed)
         expect(elapsed).to be < 2.0 # api_timeout is 5: it must not be spent on an error that cannot go away

@@ -2,6 +2,8 @@
 
 require_relative "consumer_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 describe "Async::Kafka::Consumer" do
   describe "configuration" do
     it "must be created inside a reactor" do
@@ -76,15 +78,15 @@ describe "Async::Kafka::Consumer" do
         expect {consumer.assign([["t"]])}.to raise_exception(ArgumentError)
         expect {consumer.assign([["t", -1]])}.to raise_exception(ArgumentError)
         expect {consumer.assign([["bad topic", 0]])}.to raise_exception(ArgumentError)
-        expect {consumer.assign([["t", 0]], offsets: {["t", 1] => 0})}.to raise_exception(ArgumentError, message: be(:include?, "t-1"))
-        expect {consumer.assign([["t", 0]], offsets: {["t", 0] => -1})}.to raise_exception(ArgumentError)
-        consumer.assign([["t", 0]])
-        expect {consumer.seek("t", 1, 0)}.to raise_exception(CK::NotAssignedError, message: be(:include?, "not assigned"))
-        expect {consumer.seek("t", 0, -5)}.to raise_exception(ArgumentError)
-        expect {consumer.pause(["t", 9])}.to raise_exception(CK::NotAssignedError, message: be(:include?, "t-9"))
+        expect {consumer.assign([TP["t", 0]], offsets: {TP["t", 1] => 0})}.to raise_exception(ArgumentError, message: be(:include?, "t-1"))
+        expect {consumer.assign([TP["t", 0]], offsets: {TP["t", 0] => -1})}.to raise_exception(ArgumentError)
+        consumer.assign([TP["t", 0]])
+        expect {consumer.seek(TP["t", 1], 0)}.to raise_exception(CK::NotAssignedError, message: be(:include?, "not assigned"))
+        expect {consumer.seek(TP["t", 0], -5)}.to raise_exception(ArgumentError)
+        expect {consumer.pause(TP["t", 9])}.to raise_exception(CK::NotAssignedError, message: be(:include?, "t-9"))
         expect {consumer.poll(timeout: -1)}.to raise_exception(ArgumentError)
         expect {consumer.poll(max_records: 0)}.to raise_exception(ArgumentError)
-        expect {consumer.offsets_for_times({["t", 0] => -1})}.to raise_exception(ArgumentError)
+        expect {consumer.offsets_for_times({TP["t", 0] => -1})}.to raise_exception(ArgumentError)
       end
     end
 
@@ -92,7 +94,7 @@ describe "Async::Kafka::Consumer" do
       FakeBroker.run(topics: {"t" => 1}) do |broker|
         cluster = CK::Cluster.new(bootstrap_servers: [broker.address])
         consumer = CK::Consumer.new(cluster: cluster, **ct_options)
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         broker.directory.log("t", 0).append(%w[a])
         expect(ct_values(ct_collect(consumer, 1))).to be == %w[a]
         consumer.close
@@ -107,7 +109,7 @@ describe "Async::Kafka::Consumer" do
       ct_run do |consumer, broker|
         ct_log(broker, "t", 1).append([{key: "k1", value: "v1", headers: [["h", "x"], ["n", nil]], timestamp: 5000},
           {key: nil, value: nil, timestamp: 5001}])
-        consumer.assign([["t", 1]])
+        consumer.assign([TP["t", 1]])
         records = ct_collect(consumer, 2)
         expect(records.size).to be == 2
         first, second = records
@@ -131,7 +133,7 @@ describe "Async::Kafka::Consumer" do
       ct_run(fetch_min_bytes: 7, fetch_max_bytes: 123_456, max_partition_fetch_bytes: 4321, fetch_max_wait: 0.05,
         isolation_level: :read_committed) do |consumer, broker|
         ct_log(broker).append(%w[a b])
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         ct_collect(consumer, 2, seconds: 0.5)
         sleep 0.1
         call = broker.fetch_calls.last
@@ -155,7 +157,7 @@ describe "Async::Kafka::Consumer" do
       ct_run do |consumer, broker|
         broker.fetch_hook = ->(_call) {FakeBroker::Delay.new(0.03, nil)}
         3.times {|i| ct_log(broker, "t", i).append(%w[a b c])}
-        consumer.assign([["t", 0], ["t", 1], ["t", 2]])
+        consumer.assign([TP["t", 0], TP["t", 1], TP["t", 2]])
         expect(ct_collect(consumer, 9).size).to be == 9
         sleep 0.1
         expect(broker.fetch_calls.size).to be > 1
@@ -173,7 +175,7 @@ describe "Async::Kafka::Consumer" do
             expected[p].concat(values)
           end
         end
-        consumer.assign([["t", 0], ["t", 1], ["t", 2]])
+        consumer.assign([TP["t", 0], TP["t", 1], TP["t", 2]])
         records = ct_collect(consumer, 210, max_records: 25)
         expect(records.size).to be == 210
         3.times do |p|
@@ -187,7 +189,7 @@ describe "Async::Kafka::Consumer" do
     it "interleaves partitions fairly: a busy partition cannot starve the others" do
       ct_run do |consumer, broker|
         3.times {|p| ct_log(broker, "t", p).append(Array.new(300) {|i| "#{p}-#{i}"})}
-        consumer.assign([["t", 0], ["t", 1], ["t", 2]])
+        consumer.assign([TP["t", 0], TP["t", 1], TP["t", 2]])
         expect(ct_until {consumer.fetcher.positions.buffered_records >= 900}).to be == true
         seen = 9.times.map {consumer.poll(timeout: 0, max_records: 10).map(&:partition).uniq}
         expect(seen.flatten.tally.values).to be == [3, 3, 3]
@@ -198,20 +200,20 @@ describe "Async::Kafka::Consumer" do
     it "advances positions only for records poll returned" do
       ct_run do |consumer, broker|
         ct_log(broker).append(Array.new(50) {|i| "v#{i}"})
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         expect(ct_until {consumer.fetcher.positions.buffered_records == 50}).to be == true
-        expect(consumer.positions).to be == {["t", 0] => 0}
+        expect(consumer.positions).to be == {TP["t", 0] => 0}
         expect(consumer.poll(max_records: 20).size).to be == 20
-        expect(consumer.position("t", 0)).to be == 20
-        expect(consumer.positions).to be == {["t", 0] => 20}
+        expect(consumer.position(TP["t", 0])).to be == 20
+        expect(consumer.positions).to be == {TP["t", 0] => 20}
         expect(consumer.poll(max_records: 100).size).to be == 30
-        expect(consumer.position("t", 0)).to be == 50
+        expect(consumer.position(TP["t", 0])).to be == 50
       end
     end
 
     it "returns [] after the timeout and yields to other fibers when the timeout is 0" do
       ct_run do |consumer, broker, task|
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         expect(consumer.poll(timeout: 0.15)).to be == []
         expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be >= 0.14
@@ -225,7 +227,7 @@ describe "Async::Kafka::Consumer" do
 
     it "wakes a waiting poll as soon as data arrives" do
       ct_run(fetch_max_wait: 0.02) do |consumer, broker, task|
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         task.async {sleep 0.1; ct_log(broker).append(%w[late])}
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         records = consumer.poll(timeout: 3)
@@ -239,7 +241,7 @@ describe "Async::Kafka::Consumer" do
         ct_log(broker).append(%w[a b c], compression: :gzip)
         ct_log(broker).append(%w[d])
         ct_log(broker).append(%w[e f], compression: :gzip)
-        consumer.assign([["t", 0]])
+        consumer.assign([TP["t", 0]])
         expect(ct_values(ct_collect(consumer, 6))).to be == %w[a b c d e f]
       end
     end
@@ -250,7 +252,7 @@ describe "Async::Kafka::Consumer" do
         ct_log(broker).append(%w[a b])
         ct_log(broker).append(%w[c], compression: :lz4, registry: registry)
         ct_log(broker, "t", 1).append(%w[x y])
-        consumer.assign([["t", 0], ["t", 1]])
+        consumer.assign([TP["t", 0], TP["t", 1]])
         records = []
         error = nil
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3
@@ -271,7 +273,7 @@ describe "Async::Kafka::Consumer" do
         # the partition waits for a seek; the other one is unaffected
         ct_log(broker, "t", 1).append(%w[z])
         expect(ct_values(ct_collect(consumer, 1, seconds: 1))).to be == %w[z]
-        consumer.seek("t", 0, 3)
+        consumer.seek(TP["t", 0], 3)
         ct_log(broker).append(%w[after])
         expect(ct_values(ct_collect(consumer, 1))).to be == %w[after]
       end
@@ -283,7 +285,7 @@ describe "Async::Kafka::Consumer closing" do
   it "releases the partition buffers it still holds" do
     ct_run do |consumer, broker|
       ct_log(broker).append(Array.new(20) {|i| "v" * 1000 + i.to_s})
-      consumer.assign([["t", 0]])
+      consumer.assign([TP["t", 0]])
       expect(ct_until(3) {consumer.fetcher.positions.buffered_bytes > 0}).to be == true
       states = consumer.fetcher.positions.states
       expect(states.sum {|s| s.buffer.bytes}).to be > 0

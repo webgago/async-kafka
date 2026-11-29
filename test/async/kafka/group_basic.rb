@@ -2,6 +2,8 @@
 
 require_relative "group_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 describe "Async::Kafka::Consumer groups: membership" do
   def settle(consumers, seconds: 5)
     ct_until(seconds) do
@@ -18,7 +20,7 @@ describe "Async::Kafka::Consumer groups: membership" do
       gt_subscribe(consumer, "c1", events)
       records = ct_collect(consumer, 12)
       expect(records.size).to be == 12
-      expect(consumer.assignment.sort).to be == (0..5).map {|p| ["t", p]}
+      expect(consumer.assignment.sort).to be == (0..5).map {|p| TP["t", p]}
       expect(consumer.generation).to be == 1
       expect(consumer.group_state).to be == :stable
       expect(consumer.member_id).to be(:start_with?, "c1-")
@@ -48,7 +50,7 @@ describe "Async::Kafka::Consumer groups: membership" do
       expect(broker.requests_for(10).first.version).to be == 4
       expect(broker.requests_for(9).first.version).to be == 8
       consumer.poll(timeout: 0.5)
-      consumer.commit({["t", 0] => 1})
+      consumer.commit({TP["t", 0] => 1})
       expect(broker.requests_for(8).first.version).to be == 8
       consumer.close
     end
@@ -59,11 +61,11 @@ describe "Async::Kafka::Consumer groups: membership" do
       consumers = %w[c1 c2 c3].map {|n| gt_consumer(broker, n).tap {|c| gt_subscribe(c, n, events)}}
       expect(settle(consumers)).to be == true
       all = consumers.flat_map(&:assignment)
-      expect(all.sort).to be == (0..5).map {|p| ["t", p]}
+      expect(all.sort).to be == (0..5).map {|p| TP["t", p]}
       expect(consumers.map {|c| c.assignment.size}).to be == [2, 2, 2]
       expect(consumers.count(&:group_leader?)).to be == 1
       stored = coordinator.assignments("g").values.flatten(1)
-      expect(stored.sort).to be == all.sort
+      expect(stored.sort).to be == all.map(&:to_ary).sort
       consumers.each(&:close)
     end
   end
@@ -88,7 +90,7 @@ describe "Async::Kafka::Consumer groups: membership" do
       end
       expect(ok).to be == true
       expect(coordinator.group("g").protocol).to be == "reverse"
-      expect((a.assignment + b.assignment).sort).to be == (0..3).map {|p| ["t", p]}
+      expect((a.assignment + b.assignment).sort).to be == (0..3).map {|p| TP["t", p]}
       expect(a.assignment.size).to be == 2
       [a, b].each(&:close)
     end
@@ -188,7 +190,7 @@ describe "Async::Kafka::Consumer groups: membership" do
       records = ct_collect(consumer, 1 + 3 + 4 * 4)
       firsts = records.group_by(&:partition).transform_values {|rs| rs.first.offset}
       expect(firsts).to be == {0 => 3, 1 => 1, 2 => 0, 3 => 0, 4 => 0, 5 => 0}
-      expect(consumer.positions[["t", 0]]).to be == 4
+      expect(consumer.positions[TP["t", 0]]).to be == 4
       consumer.close
     end
 
@@ -199,7 +201,7 @@ describe "Async::Kafka::Consumer groups: membership" do
       gt_subscribe(consumer, "c1", events)
       records = ct_collect(consumer, 2, seconds: 1)
       expect(records.map {|r| [r.partition, r.offset]}).to be == [[2, 2], [2, 3]]
-      expect(consumer.position("t", 0)).to be == 4
+      expect(consumer.position(TP["t", 0])).to be == 4
       consumer.close
     end
   end
@@ -244,7 +246,7 @@ describe "Async::Kafka::Consumer groups: membership" do
         consumer.assignment.size == 3 && consumer.group_state == :stable
       end
       expect(ok).to be == true
-      expect(consumer.assignment).to be(:include?, ["later", 0])
+      expect(consumer.assignment).to be(:include?, TP["later", 0])
       consumer.close
     end
   end
@@ -267,7 +269,7 @@ describe "Async::Kafka::Consumer groups: membership" do
   it "keeps assign and subscribe apart" do
     gt_run do |broker, _coordinator, events|
       manual = gt_consumer(broker, "m")
-      manual.assign([["t", 0]])
+      manual.assign([TP["t", 0]])
       error = ct_outcome {manual.subscribe(["t"])}
       expect(error).to be_a(CK::StateError)
       expect(error.message).to be(:include?, "assign")
@@ -275,14 +277,14 @@ describe "Async::Kafka::Consumer groups: membership" do
 
       subscribed = gt_consumer(broker, "s")
       gt_subscribe(subscribed, "s", events)
-      error = ct_outcome {subscribed.assign([["t", 0]])}
+      error = ct_outcome {subscribed.assign([TP["t", 0]])}
       expect(error).to be_a(CK::StateError)
       expect(error.message).to be(:include?, "subscribed")
       subscribed.close
 
       plain = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options)
       expect(ct_outcome {plain.subscribe(["t"])}).to be_a(CK::ConfigError)
-      plain.assign([["t", 0]])
+      plain.assign([TP["t", 0]])
       plain.close
     end
   end

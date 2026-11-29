@@ -6,6 +6,8 @@ require "tempfile"
 require "json"
 require "rbconfig"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 RT_AVAILABLE = begin
   require "async/runner/job"
   require "async/kafka/runner"

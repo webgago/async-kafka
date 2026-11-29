@@ -2,6 +2,8 @@
 
 require_relative "processing_support"
 
+TP = Async::Kafka::TopicPartition unless defined?(TP)
+
 describe "Async::Kafka::Processor: ordering and concurrency" do
   def run_all(broker, total, probe, **options)
     processor = pt_processor(broker, "p1", **options)
@@ -125,9 +127,9 @@ describe "Async::Kafka::Processor: ordering and concurrency" do
           max_outstanding_records: TRACKER_LIMIT)
         release = Async::Condition.new
         task = pt_start(processor) {|m| release.wait if m.offset.zero?}
-        expect(ct_until(10) {processor.stats.paused == [["t", 0]] && processor.in_flight == 1 && processor.queued.zero?}).to be == true
+        expect(ct_until(10) {processor.stats.paused == [TP["t", 0]] && processor.in_flight == 1 && processor.queued.zero?}).to be == true
         stats = processor.stats
-        expect(stats.watermarks[["t", 0]]).to be == 0
+        expect(stats.watermarks[TP["t", 0]]).to be == 0
         # everything but the stuck message finished, yet the backlog stays near the limit (a poll batch of overshoot)
         expect(stats.delivered).to be <= TRACKER_LIMIT + 8
         expect(stats.processed).to be == stats.delivered - 1
@@ -189,7 +191,7 @@ describe "Async::Kafka::Processor: ordering and concurrency" do
       end
       # offset 0 (key A) runs, offset 1 (key A) is queued behind it, offset 2 (key B) runs and finishes
       expect(ct_until(5) {processed == [2] && processor.queued == 1}).to be == true
-      revoking = Async::Task.current.async {processor.send(:on_revoked, [["t", 0]])}
+      revoking = Async::Task.current.async {processor.send(:on_revoked, [TP["t", 0]])}
       expect(ct_until(2) {processor.queued.zero?}).to be == true # the queued offset 1 was dropped
       release = true
       gate.signal
