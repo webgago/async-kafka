@@ -49,6 +49,10 @@ module Async
           def to_s = inspect
           def pretty_print(pp) = pp.text(inspect) # Data#pretty_print would print the value
           def marshal_dump = raise(TypeError, "a token cannot be marshalled")
+          # Psych dumps Data members since the version bundled with Ruby 4.0, which would print the token: mask it
+          # like Secret does, for YAML and for ActiveSupport's Object#as_json.
+          def encode_with(coder) = coder.represent_scalar(nil, inspect)
+          def as_json(*) = inspect
         end
 
         # mechanism::   :plain, :scram_sha_256, :scram_sha_512 or :oauthbearer
