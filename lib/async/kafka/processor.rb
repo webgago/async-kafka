@@ -209,7 +209,7 @@ module Async
 
       attr_reader :consumer, :failure, :commit_mode, :ordering
 
-      # `topics` are subscribed by `run`. Options not listed in OPTIONS (bootstrap_servers:, group_id:, client_id:,
+      # `topics` (names or Regexps, see Consumer#subscribe) are subscribed by `run`. Options not listed in OPTIONS (bootstrap_servers:, group_id:, client_id:,
       # group_instance_id:, session_timeout:, ... see Consumer) go to the Consumer. Must be called inside a reactor.
       # An unknown option raises ConfigError (with a "did you mean" hint).
       def initialize(topics, consumer: nil, **options)
@@ -786,7 +786,7 @@ module Async
       end
     end
 
-    # Subscribes to `topics` as a group member and runs the block for every message; see Processor for the options.
+    # Subscribes to `topics` (names or Regexps) as a group member and runs the block for every message; see Processor for the options.
     # The block is called with exactly one argument, the message (a ConsumerRecord). To stop the processor from
     # inside, or to read its stats, create it yourself: `processor = Async::Kafka::Processor.new(topics, **options)`
     # and `processor.run {|message| ...}`. `consume` runs until the surrounding task is stopped (it then shuts down

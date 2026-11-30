@@ -215,6 +215,30 @@ If that task was stopped, or ended without `close`, all fibers and sockets are s
 without LeaveGroup, so the broker evicts it after `session_timeout`. A producer fails what is pending with
 `ProducerClosedError`.
 
+### Pattern subscriptions
+
+`subscribe` accepts Regexps, alone or mixed with topic names:
+
+```ruby
+consumer.subscribe([/orders-.*/])                      # every topic starting with "orders-"
+consumer.subscribe(["audit", /orders-.*/, /.*-events/]) # explicit names and patterns together
+Async::Kafka.consume([/orders-.*/], group_id: "g") {|message| ...}  # Processor and consume pass them through
+```
+
+- A pattern must match the whole topic name, like Java's `Pattern.matcher(topic).matches()`: `/orders/` matches only
+  the topic `orders`, not `orders-dlq`; use `/orders.*/` for a prefix. (The consumer anchors a copy of the pattern
+  with `\A(?:...)\z`, keeping its options.)
+- Internal topics (`__consumer_offsets`, `__transaction_state`, anything the broker flags as internal) and topics whose
+  metadata has an error never match.
+- The JoinGroup subscription lists the concrete topic names: the matches plus the explicit names, sorted. Explicit
+  names stay in the subscription even when the topic does not exist yet; only patterns are resolved.
+- The patterns are resolved again on every join and every `metadata_max_age` (the same check that notices new
+  partitions). When the set of matching topics changed (a topic was created or deleted), the member rejoins and the
+  assignment is recomputed. Topics that do not match, or new internal topics, cause no rebalance.
+- A pattern without any match joins with an empty subscription, holds no partitions (`poll` returns `[]`) and picks up
+  the first matching topic at a later check. All members of a group should use the same patterns, as with Java.
+- Topic creation is noticed at most `metadata_max_age` (default 300 s) later; lower it for faster discovery.
+
 ### Protocol versions
 
 The consumer uses FindCoordinator v4, JoinGroup v7, SyncGroup v5, Heartbeat v4, LeaveGroup v4, OffsetCommit v8 and
@@ -224,6 +248,6 @@ Subscriptions are written as consumer protocol v0, and assignments of any versio
 
 ### Not yet supported
 
-Cooperative and sticky assignors, rack awareness, the new group protocol (KIP-848) and pattern subscriptions.
+Cooperative and sticky assignors, rack awareness and the new group protocol (KIP-848).
 
 The `commit:` modes and `ordering:` belong to the [processing layer](processing.md), not to the consumer.
