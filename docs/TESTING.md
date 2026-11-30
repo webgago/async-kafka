@@ -67,6 +67,21 @@ The processing tests (`test/integration/processing.rb`, same `KAFKA_CONTAINER` n
 last part) compare committed offsets with `kafka-consumer-groups.sh`, kill a consuming Ruby process with SIGKILL and
 run the real `async-runner` executable (`--forked` and `--threaded`, SIGTERM, exit codes); they take a few minutes.
 
+The process tests (`test/integration/process_kills.rb`, only `KAFKA_BOOTSTRAP` needed: topics and groups go through
+the Admin API, the group tests use session timeouts of 6 s and more) run the clients in child Ruby processes
+(`Process.spawn`), make each child log what it did after every step (one line per event) and compare that log
+with the real contents of the topic and the group. Every child is killed in `ensure`. They cover SIGKILL of an
+idempotent producer (acknowledged records present exactly once at the acknowledged offset, a gap-free prefix per partition,
+duplicates only from the application's own resend), SIGKILL of a transactional producer (in the middle of a
+transaction: aborted by the new owner of the id within about a second and invisible to `read_committed`; a still-living
+old producer fenced with `ProducerFencedError`; around `commit_transaction`: all or nothing, acknowledged commits
+visible), of a consume-transform-produce loop (before and after `send_offsets_to_transaction`, and at arbitrary moments,
+twice in a row: every input in the output exactly once, group offsets equal the input end offsets), SIGTERM and SIGINT
+of a producer application (with a trap and `close`: all records flushed; with Ruby's default handling: what is lost),
+and SIGTERM of a group member (a plain `Consumer` and `Async::Kafka.consume`, with a 30 s session timeout and a second
+member: LeaveGroup is sent, the other member owns all partitions in under 10 s, committed offsets equal the finished
+records, none lost or repeated; without a handler the group waits for the session timeout). They take about 80 s.
+
 The compression tests (`test/integration/compression.rb`, `KAFKA_CONTAINER` required, the snappy, extlz4 and zstd-ruby
 gems installed) write snappy, lz4 and zstd batches with our producer and read them with `kafka-console-consumer.sh`,
 write them with `kafka-console-producer.sh` and `kafka-producer-perf-test.sh` (Java client, batches of several hundred
@@ -112,6 +127,13 @@ the other integration jobs. The files are inert unless `KAFKA_CLUSTER` is set.
   The test prints the number of Metadata requests before and after the stop (the Produce NOT_LEADER_OR_FOLLOWER hint of
   KIP-951 spares the refresh when the old leader is still alive to answer; a stopped broker is noticed by the closed
   connection).
+* `group_coordinator_kill.rb`: the broker that is the group coordinator is killed with `docker kill` (a hard death, no
+  goodbye) first while a member is joining (the first member's `on_revoked` holds the rebalance open, so the group is in
+  PreparingRebalance with a JoinGroup pending), then in the middle of a stream of synchronous commits. After the first
+  kill both members must settle on a complete, disjoint assignment with the new coordinator describing a Stable group of
+  two, read 600 new records exactly once and have their commits (600 in total) on the new coordinator. After the second
+  one every commit acknowledged before or after the kill must be at least that high in the committed offsets, the consumer
+  must have sent FindCoordinator again, and the group must be Stable.
 * `follower_fetching.rb`: a consumer with `client_rack` set to the rack of a follower reads from that follower (the
   position's `preferred_replica` is the follower and, counted through the connections, the Fetch requests for new records
   go to the follower and none to the leader); after the follower is stopped it keeps reading, from the leader.
