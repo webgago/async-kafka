@@ -10,6 +10,15 @@ CLU = Async::Kafka unless defined?(CLU)
 describe "Async::Kafka::Consumer::Group::Coordinator lookup" do
   Settings = Struct.new(:retry_backoff, :retry_backoff_max, :clock, :random, :logger) unless defined?(Settings)
 
+  # A settings clock that advances by `step` per reading (from `origin`, which may be on any time base) instead of
+  # with the wall clock. The lookup's deadline is then spent after a fixed number of readings, whatever the machine's
+  # speed, and never in the middle of a request (a real-time deadline expiring mid-request surfaces as a timeout
+  # error, not as the last answer). The real-time limits (2 s) stay far away.
+  def ticking_clock(origin, step: 0.1)
+    ticks = 0
+    -> {origin + (ticks += 1) * step}
+  end
+
   def lookup_settings(clock = CLU::Runtime::CLOCK) = Settings.new(0.005, 0.01, clock, Random.new(1), Console)
 
   # A FindCoordinator answer carrying `code` (the response shape depends on the negotiated version).
@@ -78,21 +87,22 @@ describe "Async::Kafka::Consumer::Group::Coordinator lookup" do
   end
 
   it "stops retrying at its deadline and raises the last error" do
-    with_lookup([15]) do |coordinator, broker|
+    with_lookup([15], clock: ticking_clock(Process.clock_gettime(Process::CLOCK_MONOTONIC))) do |coordinator, broker|
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      error = outcome {coordinator.ensure!(deadline: 0.1)}
+      error = outcome {coordinator.ensure!(deadline: 2)}
       expect(error).to be_a(CLU::Errors::CoordinatorNotAvailable)
-      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.5
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 10 # real time: stopped, not run on
       expect(broker.requests_for(10).size).to be > 1
     end
   end
 
   it "judges the deadline on the injected settings clock, whatever its origin" do
-    [-> {Process.clock_gettime(Process::CLOCK_MONOTONIC) + 1e9}, -> {Process.clock_gettime(Process::CLOCK_MONOTONIC) - 1e9}].each do |clock|
+    [1e9, -1e9].each do |shift|
+      clock = ticking_clock(Process.clock_gettime(Process::CLOCK_MONOTONIC) + shift)
       with_lookup([15], clock: clock) do |coordinator, broker|
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        expect(outcome {coordinator.ensure!(deadline: 0.1)}).to be_a(CLU::Errors::CoordinatorNotAvailable)
-        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.5
+        expect(outcome {coordinator.ensure!(deadline: 2)}).to be_a(CLU::Errors::CoordinatorNotAvailable)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 10
         expect(broker.requests_for(10).size).to be > 2 # not given up at once
       end
     end
