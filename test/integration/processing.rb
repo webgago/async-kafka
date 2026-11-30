@@ -480,7 +480,11 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
       end
 
       def ip_events(events)
-        File.readlines(events.path, chomp: true).map {|l| t, pid, text = l.split(" ", 3); [t.to_f, pid.to_i, text]}
+        # The child may be writing a line while it is read: only whole lines (three fields) count.
+        File.readlines(events.path, chomp: true).filter_map do |l|
+          t, pid, text = l.split(" ", 3)
+          [t.to_f, pid.to_i, text] if text
+        end
       end
 
       def ip_wait_exit(pid, seconds)
