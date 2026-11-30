@@ -397,6 +397,42 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
       end
     end
 
+    # KIP-48: the broker has delegation.token.secret.key (container_start.sh). Tokens are created over SASL_SSL
+    # (not PLAINTEXT, not one-way TLS) as the PLAIN super user admin, then used with SCRAM and tokenauth=true.
+    it "creates, describes, uses, renews and expires a delegation token" do
+      admin_sasl = {mechanism: :plain, username: "admin", password: "admin-pw-m8"}
+      Sync do
+        IT::Admin.open(bootstrap_servers: is_bootstrap(:sasl_ssl), security_protocol: :sasl_ssl, ssl: IS_SSL, sasl: admin_sasl) do |admin|
+          token = admin.create_delegation_token(max_lifetime: 3600)
+          expect(token.owner).to be == "User:admin"
+          expect(token.hmac.bytesize).to be > 0
+          # the token reaches the broker's cache with the metadata log: give it a moment
+          ids = []
+          deadline = is_now + 15
+          loop do
+            ids = admin.describe_delegation_tokens.map(&:token_id)
+            break if ids.include?(token.token_id) || is_now > deadline
+            sleep 0.2
+          end
+          expect(ids).to be(:include?, token.token_id)
+
+          [:scram_sha_256, :scram_sha_512].each do |mechanism|
+            sasl = {mechanism: mechanism, username: token.token_id, password: token.password, tokenauth: true}
+            cluster = IT::Cluster.new(bootstrap_servers: is_bootstrap(:sasl_ssl), security_protocol: :sasl_ssl, ssl: IS_SSL, sasl: sasl)
+            expect(cluster.metadata.brokers.size).to be == 1
+            cluster.close
+          end
+
+          expect(admin.renew_delegation_token(token, 1800)).to be > Time.now
+          expect(admin.expire_delegation_token(token)).to be <= Time.now + 1
+          bad = IT::Cluster.new(bootstrap_servers: is_bootstrap(:sasl_ssl), security_protocol: :sasl_ssl, ssl: IS_SSL,
+            sasl: {mechanism: :scram_sha_256, username: token.token_id, password: token.password, tokenauth: true})
+          expect(is_outcome {bad.metadata}).to be_a(IT::AuthenticationError)
+          bad.close
+        end
+      end
+    end
+
     it "throughput smoke: records/s producing 200 byte records over plaintext, TLS and SASL_SSL (report only)" do
       lines = []
       {"PLAINTEXT" => {}, "SSL" => IS_CASES.fetch("SSL").last, "SASL_SSL/SCRAM-SHA-512" => IS_CASES.fetch("SASL_SSL/SCRAM-SHA-512").last}.each do |label, options|

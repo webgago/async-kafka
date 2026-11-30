@@ -67,6 +67,14 @@ require_relative "sasl_authenticate_request"
 require_relative "sasl_authenticate_response"
 require_relative "create_partitions_request"
 require_relative "create_partitions_response"
+require_relative "create_delegation_token_request"
+require_relative "create_delegation_token_response"
+require_relative "renew_delegation_token_request"
+require_relative "renew_delegation_token_response"
+require_relative "expire_delegation_token_request"
+require_relative "expire_delegation_token_response"
+require_relative "describe_delegation_token_request"
+require_relative "describe_delegation_token_response"
 require_relative "delete_groups_request"
 require_relative "delete_groups_response"
 require_relative "incremental_alter_configs_request"
@@ -116,6 +124,10 @@ module Async
           32 => {name: "DescribeConfigs", request: DescribeConfigsRequest, response: DescribeConfigsResponse}.freeze,
           36 => {name: "SaslAuthenticate", request: SaslAuthenticateRequest, response: SaslAuthenticateResponse}.freeze,
           37 => {name: "CreatePartitions", request: CreatePartitionsRequest, response: CreatePartitionsResponse}.freeze,
+          38 => {name: "CreateDelegationToken", request: CreateDelegationTokenRequest, response: CreateDelegationTokenResponse}.freeze,
+          39 => {name: "RenewDelegationToken", request: RenewDelegationTokenRequest, response: RenewDelegationTokenResponse}.freeze,
+          40 => {name: "ExpireDelegationToken", request: ExpireDelegationTokenRequest, response: ExpireDelegationTokenResponse}.freeze,
+          41 => {name: "DescribeDelegationToken", request: DescribeDelegationTokenRequest, response: DescribeDelegationTokenResponse}.freeze,
           42 => {name: "DeleteGroups", request: DeleteGroupsRequest, response: DeleteGroupsResponse}.freeze,
           44 => {name: "IncrementalAlterConfigs", request: IncrementalAlterConfigsRequest, response: IncrementalAlterConfigsResponse}.freeze,
           47 => {name: "OffsetDelete", request: OffsetDeleteRequest, response: OffsetDeleteResponse}.freeze,

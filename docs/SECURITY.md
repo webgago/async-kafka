@@ -71,15 +71,32 @@ With async-runner: `kafka_defaults bootstrap_servers: "...", security_protocol: 
 **Options.** `security_protocol:` is `:plaintext`, `:ssl`, `:sasl_plaintext` or `:sasl_ssl`. `ssl:` (only with an SSL
 protocol; `ssl: {}` means the system trust store, no client certificate) takes `ca_file`, `ca_path`, `cert_file` +
 `key_file` (+ `key_password`, a String or callable), `verify` (default true; only `true` or `false` are accepted, `nil` or anything else raises `ConfigError` instead of turning verification off), `hostname_verification` (default true),
-`min_version` (`:TLS1_2` default, or `:TLS1_3`), `ciphers`, and `ssl_context` (a ready `OpenSSL::SSL::SSLContext`
+`min_version` (`:TLS1_2` default, or `:TLS1_3`), `ciphers`, `reload_interval` (default 10 seconds, see [Certificate reload](#certificate-reload)), and `ssl_context` (a ready `OpenSSL::SSL::SSLContext`, or a callable returning one,
 replaces all the others except `hostname_verification`, which also applies to it when it has `verify_hostname` set; it stays your
 object, is not copied, frozen or changed, and its live `verify_mode` decides whether the broker is verified). `sasl:` (required with a SASL protocol) takes `mechanism`,
 `username`/`password` (PLAIN, SCRAM; OAUTHBEARER rejects both), `authzid` (all mechanisms; for OAUTHBEARER it goes into the GS2 header, see below), `token`/`extensions` (OAUTHBEARER; the extensions of a returned `Token`
-are validated like these, and the configuration keeps frozen copies), `saslprep` (SCRAM; default false, see SASLprep below), `scram_min_iterations` (default 4096) and
+are validated like these, and the configuration keeps frozen copies), `saslprep` (SCRAM; default false, see SASLprep below), `tokenauth` (SCRAM; sign in with a [delegation token](#delegation-tokens)), `scram_min_iterations` (default 4096) and
 `scram_max_iterations` (default 1_000_000, at most 2**31-1): a SCRAM server that asks for a count outside the range
 is refused before the key derivation runs, which would otherwise block the process. Contradictory combinations raise `Async::Kafka::ConfigError` (SASL options with a non-SASL protocol,
 SSL options with `:plaintext`, unknown mechanism or option, missing credentials). `verify: false` is allowed and logs
 a warning when the configuration is built; so does `hostname_verification: false`.
+
+**Certificate reload.** When the TLS material is given as file paths (`ca_file`, `ca_path`, `cert_file`, `key_file`),
+a rotated certificate, key or CA is picked up without rebuilding the client. Before a NEW connection is opened the
+client checks the files (a `stat`: modification time, size and inode) if `reload_interval:` seconds (default 10)
+passed since the last check, and builds the `SSLContext` again when one changed; `reload_interval: 0` checks on every
+new connection, `nil` or `false` turns reloading off. Connections that are already open keep their TLS session
+(and re-authenticate over it as before); only connections opened afterwards, for example after the broker closed one
+or for a broker that was not contacted yet, use the new material. If the rebuild fails (a certificate replaced before
+its key, a file that vanished mid-rotation) the client logs a warning, keeps the previous context and tries again
+when a file changes again, so write the key before the certificate or replace the files atomically (`mv`). A
+`key_password:` callable is called again on every rebuild.
+
+For material that does not come from files, `ssl_context:` may be a callable that returns an `OpenSSL::SSL::SSLContext`
+(for example one built from a secrets manager). It is called when the configuration is built and then at most every
+`reload_interval` seconds when a new connection is opened (so cache inside it if building is expensive; an error
+it raises keeps the previous context and logs a warning). A plain `ssl_context:` object is used as it is and never
+reloaded: it stays yours. `reload_interval:` without files or a callable raises `ConfigError`.
 
 **Truststore.** Point `ca_file:` at the PEM file with your CA (several certificates in one file are fine) or
 `ca_path:` at an OpenSSL hashed directory. With neither, the system store (OpenSSL's default paths) is used. A Java
@@ -172,6 +189,30 @@ fail with a retriable `ConnectionClosedError`, and the next attempt dials and au
 backlog is released in chunks: once the next re-authentication is due the release pauses, what was released finishes,
 the connection authenticates again, and the rest follows, so a replay never runs past the session lifetime.
 
+## Delegation tokens
+
+Delegation tokens (KIP-48) let a client sign in with a short-lived credential instead of a long-lived password. A
+principal that authenticated normally creates one with the admin client (needs a broker with
+`delegation.token.secret.key`, and a connection that is not PLAINTEXT, one-way TLS or itself token-authenticated):
+
+```ruby
+token = admin.create_delegation_token(renewers: ["User:app"], max_lifetime: 7 * 24 * 3600)
+admin.renew_delegation_token(token, 3600)      # new expiry Time; the owner and the renewers may renew
+admin.expire_delegation_token(token)           # expire it now
+admin.describe_delegation_tokens               # the tokens the principal may see
+
+Async::Kafka::Producer.new(bootstrap_servers: "broker:9095", security_protocol: :sasl_ssl,
+  ssl: {ca_file: "/etc/kafka/ca.pem"},
+  sasl: {mechanism: :scram_sha_512, username: token.token_id, password: token.password, tokenauth: true})
+```
+
+The client signs in with SCRAM (`:scram_sha_256` or `:scram_sha_512`): the token id is the user name, the token's HMAC
+in Base64 (`DelegationToken#password`) the password, and `tokenauth: true` adds the `tokenauth=true` extension to the
+SCRAM client-first message. See [Admin](admin.md#delegation-tokens) for the calls. The HMAC is a secret: it is never
+shown by `inspect`/`to_s` of a `DelegationToken` or of the configuration.
+
 Never logged: passwords, tokens, key passwords. `inspect`/`to_s` of the configuration show `[FILTERED]`.
-Not supported: GSSAPI, delegation tokens, SASL extensions other than OAUTHBEARER's, certificate or credential reload
-for TLS contexts while running (build a new `Security`/client), CRL/OCSP checks beyond what OpenSSL does by default.
+Not supported: GSSAPI, SASL extensions other than OAUTHBEARER's and SCRAM's `tokenauth`, reloading a plain
+`ssl_context:` object or other credentials while running (pass files or a callable, see above; for SASL, the
+`password:`/`token:` callables already run on every authentication), per-broker TLS or SASL overrides, CRL/OCSP checks
+beyond what OpenSSL does by default.

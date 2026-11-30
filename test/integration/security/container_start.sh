@@ -77,6 +77,7 @@ authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer
 allow.everyone.if.no.acl.found=true
 super.users=User:ANONYMOUS;User:admin
 sasl.enabled.mechanisms=PLAIN,SCRAM-SHA-256,SCRAM-SHA-512,OAUTHBEARER
+delegation.token.secret.key=m8-delegation-token-secret-synthetic
 $TLS_COMMON
 listener.name.mtls.ssl.client.auth=required
 listener.name.badhost.ssl.keystore.type=PKCS12
