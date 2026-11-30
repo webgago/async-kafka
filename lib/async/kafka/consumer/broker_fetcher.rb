@@ -9,13 +9,22 @@ module Async
   module Kafka
     class Consumer
       # The fetch fiber of one broker: asks for the partitions it serves (leads, or is the preferred read replica of) that are ready, one Fetch request at a
-      # time, and hands each answer to the Fetcher.
+      # time per connection, and hands each answer to the Fetcher.
+      #
+      # A Kafka broker answers the requests of one connection strictly in order, so a partition that becomes ready
+      # while a long poll is outstanding (just assigned, resumed, its buffer drained) would wait for that poll to
+      # end (up to fetch_max_wait). It is therefore fetched at once on a second connection (a second "lane"). Each
+      # connection still carries one Fetch at a time, and a partition is never in two outstanding Fetches: the
+      # partitions of a running lane are left out of the next request.
       class BrokerFetcher
         FETCH = Protocol::Messages::FetchRequest
         # What one partition looked like when it was put into a request; answers for a changed `token` are dropped.
         Entry = Struct.new(:state, :token, :offset, :size)
 
-        attr_reader :node_id
+        # Fetch connections per broker: lane 0 is the Fetcher's own, lane 1 belongs to `side_owner`.
+        LANES = 2
+
+        attr_reader :node_id, :side_owner
 
         def initialize(fetcher, node_id)
           @fetcher = fetcher
@@ -23,7 +32,10 @@ module Async
           @wakeup = Wakeup.new
           @rotation = 0
           @throttled_until = nil
-          @fetching = false
+          @busy = Array.new(LANES, false) # lane => a Fetch is outstanding on its connection
+          @in_flight = {} # TopicPartition => true: the partitions of the outstanding Fetches (by tp: a revoked and re-added partition
+          # is a new state, but must not be asked for again while the old request is on the broker)
+          @side_owner = Object.new
         end
 
         def start(parent)
@@ -32,9 +44,14 @@ module Async
         end
 
         def wake = @wakeup.set
-        def stop = @task&.stop
         # Not in the middle of a Fetch request (stopping it would abandon the request and close the connection).
-        def idle? = !@fetching
+        def idle? = @in_flight.empty?
+
+        # Stops the fibers and closes the second lane's connection (the Fetcher closes the first lane's).
+        def stop
+          @task&.stop
+          @fetcher.cluster.close_owner_connection(@node_id, :fetch, @side_owner)
+        end
 
         private
 
@@ -42,30 +59,41 @@ module Async
           until @fetcher.closed?
             wait_out_throttle
             now = @fetcher.clock
-            states = @fetcher.fetchable(@node_id, now, @rotation)
+            lane = @busy.index(false)
+            states = lane ? @fetcher.fetchable(@node_id, now, @rotation).reject {|s| @in_flight.key?(s.tp)} : []
             if states.empty?
-              @wakeup.wait(@fetcher.idle_timeout(@node_id, now))
+              # Also woken when a Fetch ends, to look at what became ready meanwhile.
+              @wakeup.wait(lane ? @fetcher.idle_timeout(@node_id, now) : nil)
               next
             end
             @rotation += 1
-            fetch(states)
+            start_fetch(lane, states)
           end
         rescue StandardError => e
           @fetcher.fatal!(e)
         end
 
-        def fetch(states)
-          @fetching = true
-          fetch_states(states)
-        ensure
-          @fetching = false
+        # Runs the Fetch in its own fiber so that the loop can start another one on the free lane.
+        def start_fetch(lane, states)
+          @busy[lane] = true
+          tps = states.map(&:tp)
+          states.each {|s| @in_flight[s.tp] = true}
+          Async::Task.current.async(annotation: "kafka fetch #{@node_id}.#{lane}") do
+            fetch_states(states, lane)
+          rescue StandardError => e
+            @fetcher.fatal!(e)
+          ensure
+            @busy[lane] = false
+            tps.each {|tp| @in_flight.delete(tp)}
+            @wakeup.set
+          end
         end
 
-        def fetch_states(states)
+        def fetch_states(states, lane)
           entries = states.map {|s| Entry.new(s, s.token, s.fetch_offset, s.fetch_size)}
           sent_at = @fetcher.clock
           begin
-            connection = @fetcher.cluster.connection(@node_id, purpose: :fetch, owner: @fetcher)
+            connection = @fetcher.cluster.connection(@node_id, purpose: :fetch, owner: lane.zero? ? @fetcher : @side_owner)
             version = connection.version_for(FETCH)
             response = connection.request(build_request(entries), version: version)
           rescue UnsupportedVersionError => e
