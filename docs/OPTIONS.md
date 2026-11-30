@@ -8,7 +8,7 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 "did you mean" hint; an invalid value raises `ConfigError` naming the option.
 
 - `Producer`, `Consumer` and `Admin` also take the `Cluster` options (connection, security and metadata
-  settings) and pass them on; they are ignored when `cluster:` is given (that cluster keeps its own settings).
+  settings) and pass them on; they are ignored, with a logged warning, when `cluster:` is given (that cluster keeps its own settings).
 - `Producer`, `Consumer` (and so `Processor`) and `Admin` take their bootstrap servers from `bootstrap_servers:`, or
   from `cluster:`, or, when neither is given, from the environment variable `KAFKA_BOOTSTRAP_SERVERS`
   (`"host:port"` entries, comma separated). `Cluster.new` does not read the environment.
