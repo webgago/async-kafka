@@ -32,8 +32,10 @@ if ENV["KAFKA_CLUSTER"]
         expect(state.preferred_replica).to be == follower
 
         # New records: they must arrive through the follower, not the leader.
-        cl_produce(topic, Array.new(50) {|i| "b-#{i}"})
+        # The log is cleared before producing: the fetcher may take the records while the producer still waits for its
+        # acknowledgements, so the Fetch that carries them has to be inside the measured window.
         ClRequestLog.clear
+        cl_produce(topic, Array.new(50) {|i| "b-#{i}"})
         more = []
         deadline = cl_clock + 30
         more.concat(consumer.poll(timeout: 1.0)) while more.size < 50 && cl_clock < deadline
