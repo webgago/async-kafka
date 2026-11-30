@@ -91,21 +91,16 @@ The committed offset is always last processed + 1. A commit on revoke is synchro
 
 **Shutdown.** Idempotent and safe to call from inside a handler: stop fetching, wait for in-flight tasks, commit, send
 LeaveGroup.
+A signal ends the process through the same path without a `trap` of the application's: Ruby's default SIGTERM and SIGHUP
+raise `SignalException` in the main thread, which async answers by cancelling every task including the clients' own fibers,
+so `Teardown` (`lib/async/kafka/teardown.rb`) makes the scheduler of a reactor that holds a client treat them like
+Ctrl-C (stop, run until finished) and closes the clients that are still open. It rests on `Async::Scheduler`
+internals (B-54); the producer's flush is bounded by `delivery_timeout` (B-55).
 
 **Backpressure and revokes.** The processor polls only while queued plus running records are below `max_queued_records`.
 A full lane is paused only while another partition has fetched records waiting (pausing drops the fetch buffer). On
 revoke it drops the queued work, waits for running handlers (80% of the rebalance timeout, then cancels), commits
 synchronously and only then returns from the callback; on a lost partition it cancels and does not commit.
-
-## 5. async-runner integration (optional, `async/kafka/runner`)
-
-- Adds a `consume` helper to the runner script DSL. The consumer is created inside each instance, never in `setup`
-  (which runs before fork).
-- Concurrency uses the job's existing `--jobs` semaphore as the backpressure limit.
-- `job_id` sets `client.id` and the static group instance id, so restarts keep their partitions.
-- `Terminate` and `Interrupt` trigger the shutdown above. A handler exception goes to the job's `rescue_from`: if
-  handled, the offset advances; if unhandled, the instance fails and the offset is not committed, so the message is
-  redelivered.
 
 ## 5. async-runner integration (optional, `async/kafka/runner`)
 
