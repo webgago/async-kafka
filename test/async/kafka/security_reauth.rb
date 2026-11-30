@@ -509,15 +509,16 @@ describe "Async::Kafka re-authentication (KIP-368)" do
     # (the loop ends on the clock, not on a number of collections).
     it "parks the request behind the re-authentication when the timer fiber is held up by real garbage collections" do
       reauth_broker(lifetime_ms: 300) do |broker|
+        ballast = Array.new(300_000) {|i| "ballast #{i}"} # before connecting: a slow machine must not eat the window
         conn = reauth_connection(broker, mechanism: :plain).connect
-        ballast = Array.new(300_000) {|i| "ballast #{i}"}
         limit = conn.instance_variable_get(:@authenticated_at) + 0.3 + 0.05
         collections = GC.count
         longest = 0.0
-        while sec_now < limit
+        loop do # at least one collection, however late we got here
           started = sec_now
           GC.start(full_mark: true, immediate_sweep: true)
           longest = [longest, sec_now - started].max
+          break if sec_now >= limit
         end
         expect(GC.count - collections).to be >= 1
         expect(longest).to be > 0.001 # a real pause, not a no-op
