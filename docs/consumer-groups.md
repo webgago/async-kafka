@@ -335,7 +335,7 @@ Ruby and RE2: literals, `.`, `^`, `$`, `|`, `( )` and `(?: )`, character classes
 `[:alpha:]` style classes), the greedy and lazy quantifiers `* + ? {n} {n,} {n,m}` (up to 1000), escaped punctuation, and
 the option `i` (sent as `(?i:...)`). Several patterns are joined into one alternation. Everything else makes the member
 **resolve the pattern itself, as it does with the classic protocol**, and logs the reason once (a warning, naming the
-pattern): the options `m` and `x`, lookahead and lookbehind, atomic and named groups, inline flags (which
+pattern): a pattern that could match internal topics (see below), the options `m` and `x`, lookahead and lookbehind, atomic and named groups, inline flags (which
 `/#{other_regexp}/` produces), backreferences, possessive quantifiers, escapes such as `\A \z \b \h \p{..}`, a `{` that is
 not a quantifier, non-ASCII characters. If one pattern of a subscription cannot be translated, none of them is sent as a
 regex. The member also resolves on the client when the coordinator does not speak ConsumerGroupHeartbeat v1 (an info
@@ -344,9 +344,14 @@ the rest of that subscription).
 
 How the two ways differ:
 
-- Internal topics: the client never matches `__consumer_offsets` and the like. The broker's regex is matched against
-  every topic it knows; on Kafka 4.0.0 `/.*/` assigned `__consumer_offsets` and `__transaction_state` partitions in a
-  check run by hand. Write patterns that cannot match them (for example `/orders-.*/`) when you use `.*`.
+- Internal topics: the client never matches `__consumer_offsets` and the like, but the broker's regex is matched against
+  every topic it knows (on Kafka 4.0.0 `/.*/` was assigned `__consumer_offsets` and `__transaction_state` partitions in
+  a check run by hand). So a pattern is sent to the broker only when it cannot match a name starting with `_`: every
+  top-level alternative must begin, after an optional `^`, with a literal character that is not optional
+  (`/orders\..*/`, `/^payments-/`, `/a|b/`); a pattern that starts with `_` itself asks for such topics and is sent.
+  A leading `.`, `.*`, a character class, a group, `\w`, or an optional first character (`/.*-events/`, `/[a-z]+/`,
+  `/a?b/`) is resolved on the client instead (warning in the log), so the same code never starts consuming internal
+  topics because `group_protocol` changed. With several patterns, every one must qualify.
 - Timing: new and deleted topics are noticed on the broker's schedule, not every `metadata_max_age`; the integration
   test (`test/integration/consumer_groups.rb`) allows a minute and a half and needed tens of seconds against 4.0.0.
 - Explicit names next to a pattern work as before (the broker subscribes to their union); a name stays subscribed even

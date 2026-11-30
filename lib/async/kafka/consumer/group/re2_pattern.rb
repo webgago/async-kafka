@@ -7,6 +7,8 @@ module Async
         # Ruby Regexp -> the regex of ConsumerGroupHeartbeat v1 (`SubscribedTopicRegex`), which the broker compiles with
         # RE2/J and matches against the WHOLE topic name (like Java's `Pattern.matches`).
         #
+        # A pattern is also sent only when it cannot match an internal topic (see internal_topic_risk).
+        #
         # The translation is deliberately conservative: it accepts a small subset whose meaning is the same in Ruby
         # (Onigmo) and RE2, and gives a reason for anything else, so the member resolves such a pattern itself. Topic
         # names are ASCII letters, digits, `.`, `_` and `-` only, which is why differences about other characters (the
@@ -47,7 +49,58 @@ module Async
             return [nil, "#{pattern.inspect} has non-ASCII characters"] unless source.ascii_only?
             body, reason = scan(source)
             return [nil, "#{pattern.inspect} #{reason}"] unless body
+            unsafe = internal_topic_risk(body)
+            return [nil, "#{pattern.inspect} #{unsafe}"] if unsafe
             [(pattern.options & Regexp::IGNORECASE).zero? ? body : "(?i:#{body})", nil]
+          end
+
+          # The broker matches a regex against every topic, internal ones included (`__consumer_offsets`), while the member
+          # never matches those. A pattern is sent only when it cannot match a name that starts with "_" unless the
+          # pattern itself starts with "_": every top-level alternative must begin (after an optional `^`) with a literal
+          # character other than "_" that is not optional, or with a literal "_". Returns nil when that holds, else the
+          # reason.
+          def self.internal_topic_risk(body)
+            alternatives(body).each do |alt|
+              text = alt.delete_prefix("^")
+              first = text[0]
+              literal = if first == "\\" then text[1]
+              elsif first && !".[(*+?{|)^$".include?(first) then first
+              end
+              rest = text[(first == "\\" ? 2 : 1)..].to_s
+              if literal.nil? || literal.match?(/[A-Za-z0-9]/) && first == "\\" || rest.start_with?("?", "*", "{0")
+                return "does not start with a plain literal character, so the broker could match internal topics " \
+                  "(names starting with _); begin the pattern with a literal such as orders or ^orders"
+              end
+            end
+            nil
+          end
+
+          # The top-level `|` alternatives of `body`.
+          def self.alternatives(body)
+            parts = [+""]
+            depth = 0
+            in_class = false
+            i = 0
+            while i < body.length
+              c = body[i]
+              if c == "\\"
+                parts.last << c << body[i + 1].to_s
+                i += 2
+                next
+              end
+              if in_class then in_class = false if c == "]"
+              elsif c == "[" then in_class = true
+              elsif c == "(" then depth += 1
+              elsif c == ")" then depth -= 1
+              elsif c == "|" && depth.zero?
+                parts << +""
+                i += 1
+                next
+              end
+              parts.last << c
+              i += 1
+            end
+            parts
           end
 
           # [translated source, nil] or [nil, reason].

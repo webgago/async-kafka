@@ -362,6 +362,7 @@ module Async
                   "broker: #{reason}")
               end
               @server_regex = nil
+              @sent_regex = nil if version < REGEX_VERSION # (a v0 request cannot carry the field, not even to clear it)
               @topics = resolve_topics
             end
           end

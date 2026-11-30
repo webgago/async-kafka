@@ -17,7 +17,7 @@ describe "Async::Kafka::Consumer::Group::Re2Pattern" do
   end
 
   it "accepts classes, POSIX classes, groups and greedy and lazy quantifiers" do
-    [/[a-z0-9._-]+/, /[^x]\d*/, /[[:alpha:]]+/, /(?:ab|cd){2,3}/, /(a)+?b*?c??/, /^t\.\w+$/, /\//].each do |pattern|
+    [/t[a-z0-9._-]+/, /x[^x]\d*/, /y[[:alpha:]]+/, /a(?:ab|cd){2,3}/, /b(a)+?b*?c??/, /^t\.\w+$/, /\//].each do |pattern|
       regex, reason = translated(pattern)
       expect([pattern, reason]).to be == [pattern, nil]
       expect(regex).not.to be_nil
@@ -37,6 +37,18 @@ describe "Async::Kafka::Consumer::Group::Re2Pattern" do
     end
   end
 
+  it "sends a pattern only when it cannot match an internal topic (a name starting with _)" do
+    [/orders\..*/, /^payments-/, /a|b/, /orders-.*/i, /_audit.*/, /__consumer_.*/, /\.x/].each do |pattern|
+      expect([pattern, translated(pattern).last]).to be == [pattern, nil]
+    end
+    [/.*/, /.*-events/, /[a-z]+/, /\w+/, /a|.*/, /(a|b)c/, /a?b/, /a*b/, /a{0,2}b/, /^.*x/].each do |pattern|
+      regex, reason = translated(pattern)
+      expect([pattern, regex]).to be == [pattern, nil]
+      expect([pattern, reason.include?("internal topics")]).to be == [pattern, true]
+    end
+    expect(translated(/orders.*/, /.*x/).first).to be_nil # every pattern must qualify
+  end
+
   it "refuses the whole set when one pattern cannot be translated" do
     regex, reason = translated(/ok.*/, /(?=x)y/)
     expect(regex).to be_nil
@@ -45,7 +57,7 @@ describe "Async::Kafka::Consumer::Group::Re2Pattern" do
 
   it "means the same as the Ruby pattern on topic names (full match)" do
     topics = %w[orders orders-eu x-orders orders. a1 a2 b1 Orders-A abc]
-    [/orders/, /orders.*/, /.*orders/, /[ab]\d/, /a|b1/, /orders(-eu)?/, /Orders-a/i, /[[:alpha:]]+/, /\w+-\w+/].each do |pattern|
+    [/orders/, /orders.*/, /orders-?.*/, /a[ab]\d?/, /a|b1/, /orders(-eu)?/, /Orders-a/i, /a[[:alpha:]]+/, /a\w+-\w+/].each do |pattern|
       regex, = translated(pattern)
       theirs = Regexp.new("\\A(?:#{regex})\\z")
       expected = topics.select {|t| /\A(?:#{pattern.source})\z/i.match?(t) == true && (pattern.options & 1).positive? || /\A(?:#{pattern.source})\z/.match?(t) && (pattern.options & 1).zero?}
@@ -168,6 +180,20 @@ describe "Async::Kafka::Consumer groups: broker-side regex subscriptions (KIP-84
         expect(warning).to be(:include?, text)
         consumer.close
       end
+    end
+  end
+
+  it "resolves a pattern that could match internal topics (/.*/, a leading class) on the client, and logs why" do
+    gt_run(topics: {"a1" => 1, "b1" => 1, "_hidden" => 1}) do |broker, _coordinator, _events|
+      logger = GtRecordingLogger.new
+      consumer = cp_consumer(broker, "c1", logger: logger)
+      consumer.subscribe([/.*/])
+      expect(pump(consumer) {!requests(broker).empty?}).to be == true
+      first = requests(broker).first
+      expect(first.subscribed_topic_regex).to be_nil
+      expect(first.subscribed_topic_names).to be(:include?, "a1")
+      expect(logger.texts(:warn).any? {|line| line.include?("internal topics")}).to be == true
+      consumer.close
     end
   end
 
