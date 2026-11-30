@@ -92,6 +92,8 @@ module Async
       #                             NoOffsetError / OffsetOutOfRangeError from poll instead)
       # fetch_min_bytes, fetch_max_wait::  the broker answers when this many bytes are ready or this many seconds
       #                             passed (fetch_max_wait must be shorter than request_timeout)
+      # fetch_sessions::            true (default): use incremental fetch sessions (KIP-227), so that a Fetch lists only
+      #                             the partitions that changed; false: list every partition in every Fetch
       # fetch_max_bytes::           upper bound of one Fetch response (soft: the first batch is always sent)
       # max_partition_fetch_bytes:: per partition and request; also the size at which a partition's own buffer
       #                             counts as full. A batch larger than this makes the consumer ask for more for

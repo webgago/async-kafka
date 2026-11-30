@@ -192,8 +192,18 @@ to `fetch_max_wait` for the poll to end, so a broker has at most two Fetches (an
 
 The consumer uses Fetch v13, negotiated down: v4-v12 brokers work too. From v13 a Fetch names each topic by its id
 (KIP-516, taken from the cached metadata); a topic that was deleted and created again gets a new id, which the consumer
-picks up from refreshed metadata. Older versions name topics. It does not use fetch sessions yet
-(`session_id` 0), so every request lists its partitions in full.
+picks up from refreshed metadata. Older versions name topics.
+
+Fetch requests use incremental fetch sessions (KIP-227, Fetch v7+) by default. Each fetch connection of a broker (the
+two lanes above) has its own session: the first request lists every partition and asks the broker for a session; the
+next ones list only the partitions that changed (a new partition, a new fetch offset or size, a resumed partition) and
+name the ones that are no longer fetched (paused, buffer full, revoked, moved to another broker) as forgotten. The broker
+answers only for partitions that have news, so a partition missing from an answer is simply unchanged. A session the broker
+dropped (`FETCH_SESSION_ID_NOT_FOUND`, `INVALID_FETCH_SESSION_EPOCH`) is replaced by a full request at once. A lost
+connection starts over: the first request on the new connection closes the old session on the broker and the one after
+it opens a new one. `close` asks the brokers to drop the sessions (best effort). With `fetch_sessions: false` every
+request lists its partitions in full, as before. This matters on a consumer with many partitions per broker: an
+unchanged partition costs nothing in a request.
 
 ### Follower fetching
 

@@ -19,7 +19,7 @@ module Async
       Settings = Data.define(:read_committed, :auto_offset_reset, :fetch_min_bytes, :fetch_max_wait,
         :fetch_max_bytes, :max_partition_fetch_bytes, :max_buffered_bytes, :max_buffered_records, :request_timeout,
         :retry_backoff, :retry_backoff_max, :metadata_wait, :api_timeout, :runtime, :connections_max_idle,
-        :compression_registry, :client_rack) do
+        :compression_registry, :client_rack, :fetch_sessions) do
         def clock = runtime.clock
         def random = runtime.random
         def logger = runtime.logger
@@ -232,6 +232,7 @@ module Async
           @tracker.unsubscribe(@tracker_round)
           @tracker.unwatch(@watching.to_a) # one release per watch: other clients of the cluster keep theirs
           @watching.clear
+          @brokers.each_value(&:close_sessions)
           @root.stop
           # Nothing can drain the buffers any more; do not keep the payloads alive with the closed consumer.
           @positions.states.each {|state| state.buffer.clear}

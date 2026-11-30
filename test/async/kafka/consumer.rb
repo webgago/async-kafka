@@ -129,8 +129,8 @@ describe "Async::Kafka::Consumer" do
       end
     end
 
-    it "asks for fetch v13 with the configured limits, session id 0 and the current position and epoch" do
-      ct_run(fetch_min_bytes: 7, fetch_max_bytes: 123_456, max_partition_fetch_bytes: 4321, fetch_max_wait: 0.05,
+    it "asks for fetch v13 with the configured limits, no session (fetch_sessions: false) and the current position and epoch" do
+      ct_run(fetch_sessions: false, fetch_min_bytes: 7, fetch_max_bytes: 123_456, max_partition_fetch_bytes: 4321, fetch_max_wait: 0.05,
         isolation_level: :read_committed) do |consumer, broker|
         ct_log(broker).append(%w[a b])
         consumer.assign([TP["t", 0]])

@@ -32,7 +32,11 @@ class FakeBroker
   # a partition's records ({[topic, partition] => count or ->(part, size) {count}}, a truncated trailing batch).
   FetchFault = Struct.new(:codes, :cut, keyword_init: true)
   # What the broker received in one Fetch / ListOffsets request.
-  FetchCall = Struct.new(:request, :broker, :partitions, :at, keyword_init: true)
+  # `partitions` are the ones the request carried (all of them, or only the changed ones in a fetch session),
+  # `forgotten` the [topic name or id, partition] pairs it dropped from its session.
+  FetchCall = Struct.new(:request, :broker, :partitions, :forgotten, :at, keyword_init: true)
+  # A fetch session of the fake broker: `parts` {[topic or id, partition] => FetchPart}, `reported` the marks last answered.
+  FetchSessionState = Struct.new(:epoch, :parts, :reported, keyword_init: true)
   # `topic_id` is the id a v13+ request named (the broker maps it to `topic`; nil `topic`: the id is not hosted here).
   FetchPart = Struct.new(:topic, :partition, :offset, :max_bytes, :epoch, :last_epoch, :topic_id)
   # What the broker received in one Produce request, with the batches decoded by the project's own codec.
@@ -234,6 +238,11 @@ class FakeBroker
   attr_reader :port, :requests, :max_pending, :connections_accepted, :node_id, :directory, :produce_calls,
     :fetch_calls, :list_offsets_calls, :epoch_calls, :sasl, :tls_failures, :tls_handshakes
   attr_accessor :tls
+  # Fetch sessions (KIP-227): the sessions by id; `fetch_session_slots` caps how many exist (nil: unlimited; at the cap a
+  # request that asks for a session gets none, like a broker with a full cache); `fetch_session_fault` is an error code
+  # answered once to the next incremental request.
+  attr_reader :fetch_sessions
+  attr_accessor :fetch_session_slots, :fetch_session_fault
   # leader_hints: answer NOT_LEADER_OR_FOLLOWER to Produce with the new leader and its epoch (KIP-951);
   # hint_endpoints: the node ids whose endpoints go into the answer's node_endpoints (default: none).
   attr_accessor :produce_hook, :fetch_hook, :throttle_ms, :leader_hints, :hint_endpoints
@@ -249,6 +258,8 @@ class FakeBroker
     @directory.add(self)
     @produce_calls = []
     @fetch_calls = []
+    @fetch_sessions = {}
+    @next_session_id = 100
     @list_offsets_calls = []
     @epoch_calls = []
     @api_versions_max = api_versions_max
@@ -874,36 +885,89 @@ class FakeBroker
 
   def fetch(request, hook:)
     message = request.message
-    parts = message.topics.flat_map do |topic|
-      by_id = request.version >= 13
+    parts = fetch_parts(message.topics, request.version)
+    forgotten = fetch_forgotten(message.forgotten_topics_data, request.version)
+    call = FetchCall.new(request: request, broker: self, partitions: parts, forgotten: forgotten,
+      at: Process.clock_gettime(Process::CLOCK_MONOTONIC))
+    @fetch_calls << call if hook
+    action = hook ? @fetch_hook&.call(call) : nil
+    return action if action && !action.is_a?(FetchFault)
+
+    session, session_id, error = fetch_session(request, parts, forgotten)
+    return Messages::FetchResponse.new(error_code: error, session_id: 0) if error
+    all = session ? session.parts.values : parts
+    deadline = call.at + message.max_wait_ms / 1000.0
+    loop do
+      response, bytes, errors = build_fetch_response(message, all, action.is_a?(FetchFault) ? action : nil, request.version, session)
+      done = errors || bytes >= [message.min_bytes, 1].max || message.max_wait_ms.zero? ||
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+      if done
+        response.session_id = session_id
+        return response
+      end
+      sleep 0.005
+    end
+  end
+
+  def fetch_parts(topics, version)
+    topics.flat_map do |topic|
+      by_id = version >= 13
       name = by_id ? @directory.topic_name(topic.topic_id) : topic.topic
       topic.partitions.map do |p|
         FetchPart.new(name, p.partition, p.fetch_offset, p.partition_max_bytes, p.current_leader_epoch,
           p.last_fetched_epoch, by_id ? topic.topic_id : nil)
       end
     end
-    call = FetchCall.new(request: request, broker: self, partitions: parts, at: Process.clock_gettime(Process::CLOCK_MONOTONIC))
-    @fetch_calls << call if hook
-    action = hook ? @fetch_hook&.call(call) : nil
-    return action if action && !action.is_a?(FetchFault)
+  end
 
-    deadline = call.at + message.max_wait_ms / 1000.0
-    loop do
-      response, bytes, errors = build_fetch_response(message, parts, action.is_a?(FetchFault) ? action : nil, request.version)
-      done = errors || bytes >= [message.min_bytes, 1].max || message.max_wait_ms.zero? ||
-        Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
-      return response if done
-      sleep 0.005
+  def fetch_forgotten(topics, version)
+    topics.flat_map do |topic|
+      key = version >= 13 ? topic.topic_id : topic.topic
+      topic.partitions.map {|partition| [key, partition]}
     end
   end
 
-  # [response, bytes of records, whether any partition carries an error]
-  def build_fetch_response(message, parts, fault, version = 12)
+  # The session of a Fetch request (KIP-227), as [session, session id for the answer, error code]. Epoch -1 is a full
+  # request without a session (it closes the one it names), 0 a full request that asks for one, anything else
+  # continues session `session_id`, whose partitions it changes (the request's partitions are added or updated, the
+  # forgotten ones removed). Before Fetch v7 there are no sessions.
+  def fetch_session(request, parts, forgotten)
+    message = request.message
+    return [nil, 0, nil] if request.version < 7
+    epoch = message.session_epoch
+    if epoch == -1
+      @fetch_sessions.delete(message.session_id)
+      return [nil, 0, nil]
+    end
+    if epoch == 0
+      return [nil, 0, nil] if @fetch_session_slots && @fetch_sessions.size >= @fetch_session_slots
+      session = FetchSessionState.new(epoch: 1, parts: {}, reported: {})
+      parts.each {|part| session.parts[[part.topic_id || part.topic, part.partition]] = part}
+      id = (@next_session_id += 1)
+      @fetch_sessions[id] = session
+      return [session, id, nil]
+    end
+    if (code = @fetch_session_fault)
+      @fetch_session_fault = nil
+      return [nil, 0, code]
+    end
+    session = @fetch_sessions[message.session_id] or return [nil, 0, 70] # FETCH_SESSION_ID_NOT_FOUND
+    return [nil, 0, 71] unless message.session_epoch == session.epoch # INVALID_FETCH_SESSION_EPOCH
+    session.epoch = session.epoch == 2**31 - 1 ? 1 : session.epoch + 1
+    forgotten.each {|key| session.parts.delete(key)}
+    parts.each {|part| session.parts[[part.topic_id || part.topic, part.partition]] = part}
+    [session, message.session_id, nil]
+  end
+
+  # [response, bytes of records, whether any partition carries an error]. With a session only the partitions that
+  # have news are in the answer: records, an error, a diverging epoch, or another high watermark, last stable
+  # offset or log start offset than the session last reported.
+  def build_fetch_response(message, parts, fault, version = 12, session = nil)
     read_committed = message.isolation_level == 1
     total = 0
     errors = false
     topics = parts.group_by {|part| [part.topic, part.topic_id]}.map do |(name, id), group|
-      partitions = group.map do |part|
+      partitions = group.filter_map do |part|
         tp = [part.topic, part.partition]
         leader = part.topic && @directory.leader(*tp)
         log = part.topic ? @directory.log(*tp) : FakeLog.new # an unknown id has no log (it answers UNKNOWN_TOPIC_ID)
@@ -933,21 +997,29 @@ class FakeBroker
           bytes = bytes.byteslice(0, bytes.bytesize - cut) if cut&.positive?
         end
         code ||= 0 # a diverging answer carries no error
+        marks = [log.high_watermark, log.last_stable_offset, log.start_offset]
+        if session
+          key = [part.topic_id || part.topic, part.partition]
+          news = code != 0 || !bytes.empty? || diverged || session.reported[key] != marks
+          session.reported[key] = marks
+          next unless news
+        end
         errors ||= code != 0
         total += bytes.bytesize
         preferred = (message.rack_id.to_s.empty? || leader != @node_id) ? nil : @directory.preferred_replica(*tp)
         Messages::FetchResponse::PartitionData.new(partition_index: part.partition, error_code: code,
-          high_watermark: log.high_watermark, last_stable_offset: log.last_stable_offset,
-          log_start_offset: log.start_offset, diverging_epoch: diverging, records: bytes, preferred_read_replica: preferred || -1,
+          high_watermark: marks[0], last_stable_offset: marks[1],
+          log_start_offset: marks[2], diverging_epoch: diverging, records: bytes, preferred_read_replica: preferred || -1,
           aborted_transactions: aborted.map {|a| Messages::FetchResponse::AbortedTransaction.new(producer_id: a.producer_id, first_offset: a.first_offset)})
       end
+      next if partitions.empty? && session
       if version >= 13
         Messages::FetchResponse::FetchableTopicResponse.new(topic_id: id, partitions: partitions)
       else
         Messages::FetchResponse::FetchableTopicResponse.new(topic: name, partitions: partitions)
       end
     end
-    [Messages::FetchResponse.new(responses: topics), total, errors]
+    [Messages::FetchResponse.new(responses: topics.compact), total, errors]
   end
 
   def list_offsets(request)

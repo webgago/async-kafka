@@ -71,6 +71,7 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`
 | `fetch_max_wait` | 0.5 | seconds | fetch.max.wait.ms | see fetch_min_bytes; must be shorter than request_timeout |
 | `fetch_max_bytes` | 52428800 | bytes | fetch.max.bytes | upper bound of one Fetch response (soft: the first batch is always sent) |
 | `max_partition_fetch_bytes` | 1048576 | bytes | max.partition.fetch.bytes | per partition and request; also the size at which a partition's buffer counts as full. A larger batch makes the consumer ask for more (doubling) before RecordTooLargeError |
+| `fetch_sessions` | true | true or false |  | use incremental fetch sessions (KIP-227): after a full first Fetch, a request carries only the partitions that changed, which cuts the request size and the broker's work on a consumer with many partitions per broker. false sends every partition in every Fetch (the Java client has no option for this) |
 | `max_buffered_bytes` | 67108864 | bytes |  | bound on decoded records not yet returned by poll (an estimate: key + value + headers + 128 per record; soft) |
 | `max_buffered_records` | 50000 | records |  | bound on decoded records not yet returned by poll (soft) |
 | `connections_max_idle` | 600 | seconds | connections.max.idle.ms (here only for brokers that lead none of the assigned partitions; Java's default is 540 s) | a broker that led none of the assigned partitions for this long gets its fetch fiber and connection released (they come back if it leads one again) |
