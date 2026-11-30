@@ -24,7 +24,8 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
     out, err, status = Open3.capture3("docker", "exec", "-i", IS_CONTAINER, "/opt/kafka/bin/#{tool}", *args,
       stdin_data: stdin.to_s)
     raise "#{tool} failed (#{status.exitstatus}): #{err[-400..]}" unless status.success?
-    out
+    # Kafka 4.4's CLI tools print "Option --x is deprecated ..." on stdout for options 4.0 still needs.
+    out.lines.reject {|line| line.start_with?("Option --") && line.include?("is deprecated")}.join
   end
 
   def is_unique(prefix) = "#{prefix}-#{Process.pid}-#{rand(1_000_000)}"
