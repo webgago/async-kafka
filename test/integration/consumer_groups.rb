@@ -72,14 +72,33 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
       "--members", "--verbose", allow_failure: true)
     lines = out.lines(chomp: true).reject(&:empty?)
     header = lines.shift&.split || []
+    # Kafka 4.0 prints CURRENT-ASSIGNMENT ("topic:0,1;..."); 3.x prints ASSIGNMENT without topic names ("(0,1)"),
+    # so there the partitions come from the per-partition rows of the plain --describe.
+    by_member = header.include?("CURRENT-ASSIGNMENT") ? nil : ig_assignments_by_member(group)
     lines.map do |line|
       row = header.zip(line.split).to_h
-      assignment = row["CURRENT-ASSIGNMENT"].to_s.split(";").flat_map do |entry|
-        topic, parts = entry.split(":")
-        parts.to_s.split(",").map {|p| IT::TopicPartition[topic, p.to_i]}
+      assignment = if by_member
+        by_member.fetch(row["CONSUMER-ID"], [])
+      else
+        row["CURRENT-ASSIGNMENT"].to_s.split(";").flat_map do |entry|
+          topic, parts = entry.split(":")
+          parts.to_s.split(",").map {|p| IT::TopicPartition[topic, p.to_i]}
+        end
       end
       {consumer_id: row["CONSUMER-ID"], instance: row["GROUP-INSTANCE-ID"], client: row["CLIENT-ID"],
        assignment: assignment}
+    end
+  end
+
+  def ig_assignments_by_member(group)
+    out = ig_cli("kafka-consumer-groups.sh", "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
+      allow_failure: true)
+    lines = out.lines(chomp: true).reject(&:empty?)
+    header = lines.shift&.split || []
+    lines.each_with_object({}) do |line, by_member|
+      row = header.zip(line.split).to_h
+      next unless row["CONSUMER-ID"] && row["PARTITION"]
+      (by_member[row["CONSUMER-ID"]] ||= []) << IT::TopicPartition[row["TOPIC"], row["PARTITION"].to_i]
     end
   end
 
@@ -100,8 +119,10 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
     out = ig_cli("kafka-consumer-groups.sh", "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
       "--state", allow_failure: true)
     lines = out.lines(chomp: true).reject(&:empty?)
-    header = lines.shift&.split(/\s{2,}/) || []
-    header.zip((lines.first || "").split(/\s{2,}/)).to_h
+    # Kafka 3.x pads the coordinator as "host:port  (id)", 4.0 as "host:port (id)": keep "(id)" with its host.
+    cells = ->(line) {line.to_s.gsub(/\s+\((-?\d+)\)/, " (\\1)").split(/\s{2,}/)}
+    header = cells.call(lines.shift)
+    header.zip(cells.call(lines.first)).to_h
   end
 
   def ig_consumer(group, client, **options)
