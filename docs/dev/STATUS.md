@@ -3,7 +3,8 @@
 The current state of `async-kafka`: what exists, what does not, where things live and how to run them. Facts only;
 open work is in [`BACKLOG.md`](BACKLOG.md), detailed findings in [`INVESTIGATIONS.md`](INVESTIGATIONS.md), design in
 [`PLAN.md`](PLAN.md). Code references are `file:line` relative to the repository root and were checked against the tree
-at version 0.2.0 (`07c3069`); lines move, the file and symbol names are the stable part.
+at version 0.2.0 (`07c3069`) and updated for the changes merged since (PRs #37 to #42, `ef88fbb`) only where a
+row says so; lines move, the file and symbol names are the stable part.
 
 ## 1. Release state
 
@@ -164,7 +165,7 @@ every pull request and manual dispatch. The `integration` job runs only on pushe
 runs `KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration`. The `examples`, `security` and `restart` jobs
 (same triggers as `integration`, one runner each) run `rake test:integration:examples` against the examples compose
 file, `test/integration/security/up.sh` plus `rake test:integration:security`, and `rake test:integration:restart`
-(B-40; first run of these jobs not yet seen). The results of CI runs are not visible from the repository.
+(B-40; green on `main` since PR #42, see B-40 for the first runs). The results of CI runs are not visible from the repository.
 
 ### Environment variables
 
