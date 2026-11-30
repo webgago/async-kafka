@@ -1,6 +1,6 @@
 # Backlog
 
-One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`) plus the changes merged since (PRs #37 to #68, main at `b1ea123`, the merge of #68). It records facts, not priorities:
+One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`) plus the changes merged since (PRs #37 to #78, main at `388d28c`, the merge of #76). It records facts, not priorities:
 the order is by area, the ids are stable (`B-01`, ...), and nothing here says what to do first. Flaky tests are not
 listed unless one was seen failing in CI (B-47): the test suite is otherwise treated as stable.
 
@@ -20,20 +20,20 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-03 | Follower fetching, rack-aware fetch | DONE | Protocol/Fetch |
 | B-04 | Fetch v13+ and Produce v12+ (topic ids) | NOT BUILT | Protocol/Fetch |
 | B-05 | A long poll is not interrupted when the assignment changes | DONE | Protocol/Fetch |
-| B-06 | No lag metrics | PARTIAL | Protocol/Fetch |
+| B-06 | No client metrics (lag API, `instrumentation:`, `Metrics`) | DONE | Protocol/Fetch |
 | B-07 | Snappy, LZ4 and ZSTD codecs | DONE | Protocol/Fetch |
 | B-08 | The consumer always decodes with the default compression registry | DONE | Protocol/Fetch |
 | B-09 | `Cluster#metadata` can still force a full refresh | KNOWN LIMIT | Protocol/Fetch |
-| B-10 | OUT_OF_ORDER_SEQUENCE_NUMBER retry loop | PARTIAL | Producer |
+| B-10 | OUT_OF_ORDER_SEQUENCE_NUMBER retry loop | DONE | Producer |
 | B-11 | acks=0 records are lost when the broker rejects the request | KNOWN LIMIT | Producer |
-| B-12 | Producer transactions | NOT BUILT | Producer |
+| B-12 | Producer transactions | PARTIAL | Producer |
 | B-13 | Broker-side MESSAGE_TOO_LARGE batch splitting | DONE | Producer |
 | B-14 | Produce response leader hints and adaptive partitioning | PARTIAL | Producer |
 | B-15 | Retired senders are never removed | DONE | Producer |
 | B-16 | `Partitioner::RoundRobin` cursor never shrinks and is not wired in | KNOWN LIMIT | Producer |
-| B-17 | Stale-leader handling was never audited | UNVERIFIED | Producer |
-| B-18 | KIP-848 (new group protocol) | NOT BUILT | Consumer/Groups |
-| B-19 | Sticky and cooperative-sticky assignors | PARTIAL | Consumer/Groups |
+| B-17 | Stale-leader handling was never audited | DONE | Producer |
+| B-18 | KIP-848 (new group protocol) | PARTIAL | Consumer/Groups |
+| B-19 | Sticky and cooperative-sticky assignors | DONE | Consumer/Groups |
 | B-20 | Rack-aware assignment | DONE | Consumer/Groups |
 | B-21 | Pattern subscriptions | DONE | Consumer/Groups |
 | B-22 | Only `Async::Kafka.consume` starts its own reactor | KNOWN LIMIT | Consumer/Groups |
@@ -47,7 +47,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-30 | Accepted behaviour limits carried over from the 2026-11 handoff | KNOWN LIMIT / UNVERIFIED | Consumer/Groups |
 | B-31 | GSSAPI/Kerberos | NOT BUILT | Security |
 | B-32 | SASLprep for SCRAM | DONE | Security |
-| B-33 | OAUTHBEARER: token acquisition (OIDC) and `authzid` | NOT BUILT | Security |
+| B-33 | OAUTHBEARER: token acquisition (OIDC) and `authzid` | DONE | Security |
 | B-34 | TLS context reload, session resumption tuning, per-broker overrides, delegation tokens | NOT BUILT | Security |
 | B-35 | The re-authentication late-timer fix was tested with a CPU spin only | UNVERIFIED | Security |
 | B-36 | Admin: `describe_group` and `delete_group` | DONE | Admin |
@@ -59,11 +59,13 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-42 | The examples broker is unsuitable for the group integration tests | PARTIAL | Tooling/Environment |
 | B-43 | Kafka 3.x was never exercised | PARTIAL | Compatibility |
 | B-44 | Snappy Xerial framing and the lz4 gem choice | DONE | Compatibility |
-| B-45 | Default `group.version` for KIP-848 on 4.0 brokers | UNVERIFIED | Compatibility |
+| B-45 | Default `group.version` for KIP-848 on 4.0 brokers | DONE | Compatibility |
 | B-46 | Research sources not read in full | UNVERIFIED | Compatibility |
 | B-47 | A SASL re-authentication ordering test failed once in CI | DONE | Security |
 | B-48 | A second Metadata round when the fetcher's "no leader yet" mark races the tracker's first round | DONE | Protocol/Fetch |
 | B-49 | Producer retries reach the old leader while a metadata round is in flight | DONE | Producer |
+| B-50 | A connection loss to a producer leader does not hold the retry for the metadata round | KNOWN LIMIT | Producer |
+| B-51 | Admin has no general retry budget (only NOT_CONTROLLER and coordinator lookups retry) | KNOWN LIMIT | Admin |
 
 ## Protocol/Fetch
 
@@ -80,7 +82,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-02. KIP-320 truncation detection
 
-- **Status:** DONE (unreleased, PR #63), with the limits below
+- **Status:** DONE (unreleased, PR #63; checked on a real three-broker cluster by PR #78), with the limits below
 - **What:** Each partition tracks the leader epoch of the last record batch it read (`PartitionState#position_epoch` and
   `#fetch_epoch`, fed by `PartitionBuffer#epoch` and `FetchParser::Parsed#epoch`). Fetch v12 sends it as
   `last_fetched_epoch` (it was always -1; a broker below v12 still gets -1). A `diverging_epoch` in a Fetch answer drops
@@ -99,21 +101,29 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
   `position_epoch`, `fetch_epoch`), `consumer/offsets.rb` (`epoch_ends`), `errors.rb` (`LogTruncationError`),
   `versions.rb` (`"OffsetForLeaderEpoch" => 4`), `protocol/codegen/apis.rb` (key 23); tests in
   `test/async/kafka/consumer_truncation.rb` (13 tests on the fake broker, which keeps an epoch history in
-  `fake_logs.rb`) and `consumer_buffers.rb`; `docs/consumer.md` ("Log truncation"), `docs/errors.md`.
+  `fake_logs.rb`) and `consumer_buffers.rb`; `test/integration/cluster/log_truncation.rb` (PR #78); `docs/consumer.md` ("Log truncation"), `docs/errors.md`.
 - **Origin:** PLAN 6a notes; PLAN section 3 item 3.
 - **Known / not known:** Known limits (PR #63 body; the first two also in `docs/consumer.md`): a position restored from a
   committed offset has no epoch, because OffsetFetch's `committed_leader_epoch` is not read by the consumer and
   OffsetCommit sends -1 (`consumer/group/committer.rb`), so such a position is validated only after its first fetched
-  batch; a partition that moved to another broker is validated only after the failure of its next request re-routes it,
-  not on the metadata alone (from the PR text, not re-read in the code); fetch sessions are still unused (B-01). Not
-  verified: any real broker. The unit tests use the fake broker, and `test/integration/` has no truncation test (the
-  PR says the integration job was not run for it). The `diverging_epoch` and `OffsetsForLeaderEpoch` answers follow the
-  fake broker's reading of KIP-320.
-- **Repro:** `bundle exec sus test/async/kafka/consumer_truncation.rb`.
+  batch; fetch sessions are still unused (B-01). The earlier limit "a partition that moved to another broker is
+  validated only after the failure of its next request" is gone since PR #71: `Fetcher#refresh_epochs` unroutes a
+  partition when the metadata names another known leader at a newer epoch, and `route` validates the position again.
+- **Update (PR #78):** `test/integration/cluster/log_truncation.rb` runs the deterministic recipe on Kafka 4.0.0 with
+  three brokers: a topic with `min.insync.replicas=1` and `unclean.leader.election.enable=true`, both followers
+  stopped, the ISR shrinks to the leader, 30 more records go to it only, two consumers read 50, the leader is stopped
+  and a stale follower (log end 20) is elected. The consumer with `auto_offset_reset: :none` gets `LogTruncationError`
+  (offset 50, divergent offset 20); the one with `:earliest` logs the truncation warning and reads the new records from
+  offset 20. So the `diverging_epoch` and OffsetsForLeaderEpoch handling is shown against a real broker, and the note
+  "the answers follow the fake broker's reading of KIP-320" is closed for this path. Not run: the committed-epoch
+  restore (not built) and a broker below Fetch v12 or OffsetsForLeaderEpoch v3 (the unit tests cover the skip).
+  The cluster job ran green once, on the PR's dispatch run; it is not run on pull requests.
+- **Repro:** `bundle exec sus test/async/kafka/consumer_truncation.rb`; on a real cluster `bundle exec rake test:integration:cluster` (needs
+  `docker compose -f test/integration/cluster/docker-compose.yml up -d --wait`).
 
 ### B-03. Follower fetching, rack-aware fetch
 
-- **Status:** DONE (unreleased, PR #51), with the limits below
+- **Status:** DONE (unreleased, PR #51; checked on a real three-broker cluster by PR #78), with the limits below
 - **What:** The consumer option `client_rack` (String, default nil, Java `client.rack`) is sent as the Fetch `rack_id`
   (it was always `""`) and as `rack_id` in the group subscription (ConsumerProtocolSubscription v3, written only when the
   option is set; without it the subscription is still v0). `preferred_read_replica` (Fetch v11+, we negotiate up to v12)
@@ -128,13 +138,19 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
   `consumer/fetcher.rb` (`follow_preferred_replica`, `back_to_leader`, `expire_replicas`, `from_replica?`),
   `consumer/positions.rb` (`prefer_replica`, `fetch_node`), `consumer/group/member.rb` (subscription blob),
   `protocol/consumer_protocol.rb`; tests in `test/async/kafka/consumer_follower_fetching.rb` (the fake broker has replicas
-  that serve a shared log); the option guide section "Follower fetching" is in `docs/consumer.md`.
+  that serve a shared log) and `test/integration/cluster/follower_fetching.rb` (PR #78, real brokers); the option guide section "Follower fetching" is in `docs/consumer.md`.
 - **Origin:** PLAN 6a and 6b notes.
 - **Known / not known:** Known: since PR #63 the position is validated when a replica answers OFFSET_OUT_OF_RANGE
   (`last_fetched_epoch` is sent and OffsetsForLeaderEpoch asks the leader, B-02); the follower gap listed here earlier
   is closed, with the limits of B-02. `rack_id` is sent in subscriptions and, since PR #59, used by the Range and Sticky
-  assignors (B-20). Not verified: a real broker running `replica.selector.class=RackAwareReplicaSelector` (the unit
-  tests use the fake broker only).
+  assignors (B-20).
+- **Update (PR #78):** `test/integration/cluster/follower_fetching.rb` runs three Kafka 4.0.0 brokers (`broker.rack`
+  r1 to r3, `replica.selector.class=RackAwareReplicaSelector`, RF 3). A consumer with the `client_rack` of a follower
+  gets that follower as its position's `preferred_replica`; Fetch requests for new records, counted per connection
+  port, go to the follower and none to the leader; after the follower's container is stopped the consumer keeps reading
+  from the leader. This closes "not verified against a real broker" for the preferred replica and the fall-back to the
+  leader on a replica failure. Not shown on a real broker: the OFFSET_OUT_OF_RANGE-from-replica path and the
+  `metadata_max_age` expiry of a replica (unit tests only).
 - **Repro:** `bundle exec sus test/async/kafka/consumer_follower_fetching.rb`.
 
 ### B-04. Fetch v13+ and Produce v12+ (topic ids)
@@ -175,20 +191,43 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
   tested for it specifically (the integration suite passed on main with it, see B-43).
 - **Repro:** `bundle exec sus test/async/kafka/consumer_assignment_fetch.rb`.
 
-### B-06. No lag metrics
+### B-06. No client metrics (lag API, `instrumentation:`, `Metrics`)
 
-- **Status:** PARTIAL (unreleased: the lag API exists, general client metrics do not)
-- **What:** `Consumer#lag(partitions = nil)` and `#total_lag` give `end_offsets - position` per partition and in total
-  (blocking, asks the brokers); `Consumer#fetched_lag` gives the same from the last Fetch responses without I/O and
-  `ProcessorStats#lag` reports it. There are still no client metrics in general (no counters, no per-fetch latency,
-  no `records-lag-max`-style gauges).
+- **Status:** DONE (unreleased: the lag API and PR #75's instrumentation), with the limits below
+- **What:** Lag: `Consumer#lag(partitions = nil)` and `#total_lag` give `end_offsets - position` per partition and in
+  total (blocking, asks the brokers); `Consumer#fetched_lag` gives the same from the last Fetch responses without I/O
+  and `ProcessorStats#lag` reports it. Instrumentation (PR #75): the option `instrumentation:` (default nil) of
+  `Producer`, `Consumer`, `Processor`, `Admin` and `Cluster` takes anything that answers `call(event, payload)` or
+  `instrument(event, payload)` (`call` wins; a lambda, `Metrics` and `ActiveSupport::Notifications` all work). A receiver
+  that raises is logged as a warning and ignored. It travels with `Runtime#instrumenter`, like `logger:`. Events are
+  named `"<area>.<event>.async_kafka"` (constants in `Instrumentation::Events`): `request`,
+  `connection.connect|auth|disconnect`, `producer.batch_sent|delivery|retry|buffer_wait`,
+  `consumer.fetch|poll|commit|rebalance|lag`, `processor.handler|queue`; one per request, batch, fetch, commit or
+  handler, never per record (the handler event is one per message). `Async::Kafka::Metrics` is an opt-in subscriber
+  (counters, gauges, histograms with count, sum, min, max, mean, p50 and p99 from a 256-entry reservoir, per event and
+  label set; `#snapshot` returns a plain Hash, `#reset!`; mutex protected). With a request/connection event, a shared
+  `cluster:` reports to the cluster's receiver and the client's own events to the client's. The payload keys are in
+  `docs/metrics.md`.
 - **Evidence:** `consumer.rb` (`lag`, `total_lag`, `fetched_lag`), `consumer/fetcher.rb` (`fetched_lag`),
-  `processor.rb` (`ProcessorStats#lag`); tests in `test/async/kafka/consumer_lag.rb`. Rules (paused, unassigned,
-  empty log, no position, read_committed) are in `docs/consumer.md`.
+  `processor.rb` (`ProcessorStats#lag`); `instrumentation.rb` (`Instrumentation::Events`, `.build`, `CHECK`),
+  `metrics.rb` (`Metrics`, `Metrics::Histogram`, `#call`, `#snapshot`), `runtime.rb` (`instrumenter`),
+  `consumer/group/committer.rb` and `consumer/group/member.rb` (`instrument_rebalance`); tests in
+  `test/async/kafka/consumer_lag.rb` and `test/async/kafka/instrumentation.rb` (option validation on all five schemas,
+  both receiver shapes, a raising receiver, no allocation with `nil`, the events against the fake broker, shared
+  cluster routing, `Metrics` aggregation); `docs/metrics.md`, `docs/OPTIONS.md`.
 - **Origin:** PLAN 6a notes.
 - **Known / not known:** Known: `fetched_lag` uses the high watermark, so under `:read_committed` it differs from
   `lag` (last stable offset); it is stale for a paused partition and `{}` after the processor's consumer was closed.
-- **Repro:** n/a.
+  With `instrumentation: nil` a call site tests one reference and builds no payload (PR #75's micro-benchmark on a
+  loaded laptop: about 38 ns over an empty loop, 0 objects; a no-op receiver 483 ns and 2 objects per event; `Metrics`
+  2182 ns and 3 objects). Limits: the KIP-848 member (`group_protocol: :consumer`, B-18) emits no
+  `consumer.rebalance` event yet (`ConsumerProtocolMember` has no instrumenter; only `Member` and `Committer` do);
+  `Committer` and `Member` read the instrumenter only when their settings respond to `runtime`; the receiver runs inline
+  in the producing fiber, so a slow one slows the client; there are no Java-named metrics (`records-lag-max` and so
+  on), no exporter, and the percentiles come from a sample, not from every value. Not measured: the cost on a real
+  workload; the PR ran the new tests and a subset of the unit suite, the full suite was left to CI because the machine
+  was loaded.
+- **Repro:** `bundle exec sus test/async/kafka/instrumentation.rb`.
 
 ### B-07. Snappy, LZ4 and ZSTD codecs
 
@@ -249,18 +288,45 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-10. OUT_OF_ORDER_SEQUENCE_NUMBER retry loop
 
-- **Status:** PARTIAL
-- **What:** An idempotent batch answered with error 45 whose `base_sequence` differs from `queue.acked_sequence` goes to
-  `retry_or_fail` unchanged: same bytes, same producer id, same sequence, until `delivery_timeout`. Only the equal case
-  resets the producer id. Later batches of the partition queue behind it. Whether a real broker sends 45 in the
-  "behind" case was not shown.
-- **Evidence:** `producer/sender.rb:230-258` (`handle_partition`, the branch at 239-246), `:302-313` (`retry_or_fail`),
-  `:315-318` (`reset_and_retry`), `producer/dispatcher.rb:134-139` (expiry resets the id), `producer/batch.rb:18`
-  (`Sequence.later?`, used only at `sender.rb:273`).
+- **Status:** DONE (unreleased, PR #72), with the limits below
+- **What:** An idempotent batch answered with error 45 used to be retried unchanged (same bytes, producer id and
+  sequence) until `delivery_timeout` when its `base_sequence` differed from `queue.acked_sequence`, with later batches
+  of the partition queued behind it. Now `Sender#out_of_order` decides. If an earlier sequenced batch of the partition
+  is still unacknowledged (in flight or waiting for a resend) and the batch is not the next expected one, it only
+  arrived too early and is retried unchanged. Otherwise the sequence state is unrecoverable and the epoch is bumped
+  (KIP-360): `Idempotence#bump_epoch!` shares the state machine and `MAX_RESETS_WITHOUT_PROGRESS` (5) with a producer id
+  reset; once nothing is in flight InitProducerId v3+ is sent with the current producer id and epoch, whatever the
+  broker returns is installed (a higher epoch, or a new id as Kafka 4.0 does for a producer without a transactional
+  id), every partition restarts at sequence 0 and the queued batches are re-encoded and resent in their old order. If
+  the broker refuses the epoch (47, 90, 59) the producer falls back to a new id; a broker whose negotiated
+  InitProducerId version is below 3 gets the id renewal of the equal case (request with -1/-1), which also ends the
+  stall there. Which records are resent: the 45 means this attempt was rejected before anything was appended, so a batch
+  that no earlier attempt started to write (`Batch#written_before` false, set in `Sender#retry_or_fail`) is resent with
+  its new sequence; a batch an earlier attempt had started to write may be stored already and is failed with the
+  broker's OUT_OF_ORDER_SEQUENCE_NUMBER error instead of being resent. Other queued batches keep the rule of every
+  producer id renewal. Behaviour change: the old equal case (batch == acked) always resent the batch, now the same rule
+  applies to it.
+- **Evidence:** `producer/sender.rb` (`handle_partition`, `out_of_order`, `retry_or_fail`), `producer/idempotence.rb`
+  (`bump_epoch!`, `reset!`, `request_reset`, `epoch_bump_supported?`, `MAX_RESETS_WITHOUT_PROGRESS`),
+  `producer/batch.rb` (`written_before`), `producer/accumulator.rb` (`earlier_unacknowledged?`); tests in
+  `test/async/kafka/producer_epoch_bump.rb` (behind and ahead delivered in under 1 s with two InitProducerId and
+  sequences `[1]` then `[0]`, a broker that always answers 45 ends in at most 8 requests instead of 40, order kept
+  across a same-id epoch bump, a possibly-written batch failed and a later record delivered, a never-written batch
+  resent, another partition untouched, an old broker falls back to id renewal, a refused bump falls back to a new id);
+  `docs/producer.md` ("Recovering from OUT_OF_ORDER_SEQUENCE_NUMBER"); the fake broker keeps sequence state per
+  producer id and epoch and can bump (`bump_epochs: true`).
 - **Origin:** investigation of 2026-11 (INVESTIGATIONS section 1).
-- **Known / not known:** Known: measured behaviour in the fake broker (40 or 41 retries, `DeliveryTimeoutError` at
-  2.0 s). Not known: a real broker producing that state; what the Java client does exactly (labelled recollection).
-- **Repro:** `docs/dev/repro/oosn_repro.rb`.
+- **Known / not known:** Known: the stall of the old repro is gone: `docs/dev/repro/oosn_repro.rb` now ends after about
+  0.17 s with `ProducerFatalError` after 5 resets (6 InitProducerId requests, sequences `[1]` then `[0]`) because its
+  scripted broker answers 45 forever; the repro was rewritten to assert that. Not known: a real broker producing 45 in
+  the "behind" case was never shown, and this fix was not run against any real broker (integration tests were not
+  dispatched for PR #72); what the Java client does exactly (labelled recollection; the PR says Java bumps the epoch
+  locally for a non-transactional producer, this follows the brief with InitProducerId and the current id and epoch).
+  A queued batch whose earlier attempt has an unknown outcome can still be stored twice after a reset (PR #72 did not
+  tighten that rule). The transactional producer (B-12) goes through `Transaction#sequence_error!` instead of this
+  path.
+- **Repro:** `bundle exec sus test/async/kafka/producer_epoch_bump.rb`; the old stall as a record, now a passing
+  characterisation of the new outcome: `bundle exec sus docs/dev/repro/oosn_repro.rb`.
 
 ### B-11. acks=0 records are lost when the broker rejects the request
 
@@ -280,16 +346,49 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-12. Producer transactions
 
-- **Status:** NOT BUILT
-- **What:** `transactional_id` is always `nil`; `InitProducerId` (v4) is used for idempotence only, and there are no
-  `AddPartitionsToTxn`, `EndTxn` or `AddOffsetsToTxn` messages in the generated API list. Reading transactional data
-  (`isolation_level: :read_committed`) works.
-- **Evidence:** `producer/idempotence.rb:160`, `producer/sender.rb:193`, `protocol/codegen/apis.rb:9-28`,
-  `consumer/config.rb:26`.
+- **Status:** PARTIAL (unreleased, PR #76: phase 1, transaction protocol v1; the gaps below are open)
+- **What:** Phase 1 is a port of Java's TransactionManager. Options `transactional_id:` and `transaction_timeout:`
+  (60 s). A transactional id implies idempotence; `idempotent: false`, an `acks` other than `:all`, `retries: 0` or
+  `max_in_flight` above 5 raise `ConfigError`. APIs AddPartitionsToTxn (24), AddOffsetsToTxn (25), EndTxn (26) and
+  TxnOffsetCommit (28) are generated (preferred versions 3, 4, 4, 4: the KIP-890 part 2 versions are held back);
+  FindCoordinator is asked with key type 1 (`key_type:` on `Consumer::Group::Coordinator`). `Producer::Transaction` is the
+  state machine (uninitialized, initializing, ready, in_transaction, committing, aborting, abortable_error,
+  fatal_error). `PRODUCER_FENCED` and `INVALID_PRODUCER_EPOCH` raise `ProducerFencedError` (a `ProducerFatalError`);
+  authorization failures and `INVALID_TRANSACTION_TIMEOUT` are `ProducerFatalError`; failed records,
+  `UNKNOWN_PRODUCER_ID`, topic or group authorization and `TRANSACTION_ABORTABLE` give `TransactionAbortableError`
+  (cleared by an abort); `CONCURRENT_TRANSACTIONS` and a coordinator that moved are retried. An abort fails unsent
+  records with `TransactionAbortedError` and bumps the epoch (KIP-360) when the sequences are unclear; an empty
+  transaction sends no EndTxn. API: `init_transactions`, `begin_transaction` (also initialises, which is more lenient
+  than Java and documented), `commit_transaction`, `abort_transaction`, `transaction { }` (aborts and re-raises on an
+  error), `send_offsets_to_transaction(offsets, group_metadata)` (AddOffsetsToTxn plus TxnOffsetCommit; new
+  `Async::Kafka::GroupMetadata` and `Consumer#group_metadata`), `transaction_state`, `transactional?`; blocking calls
+  take `timeout:`. `produce` outside a transaction raises `StateError`. AddPartitionsToTxn is sent batched in the
+  background before a partition's first send and the accumulator holds that partition until it is confirmed; Produce
+  carries `transactional_id` and the transactional batch bit. Behaviour without a transactional id is unchanged.
+  Reading transactional data (`isolation_level: :read_committed`) worked before.
+- **Evidence:** `producer.rb` (`init_transactions`, `begin_transaction`, `commit_transaction`, `abort_transaction`,
+  `transaction`, `send_offsets_to_transaction`, `transaction_state`, `transactional?`), `producer/transaction.rb`
+  (`Transaction`, `FENCED_CODES`, `sequence_error!`), `producer/idempotence.rb` (delegates a reset to
+  `@transaction.sequence_error!`), `producer/sender.rb` (`handle_partition`, the `@transaction` branches),
+  `group_metadata.rb`, `consumer.rb` (`group_metadata`), `errors.rb` (`ProducerFencedError`,
+  `TransactionAbortableError`, `TransactionAbortedError`), `versions.rb` (the four preferred versions),
+  `protocol/codegen/apis.rb` (keys 24, 25, 26, 28); tests `test/async/kafka/producer_transactions.rb` (a fake
+  transaction coordinator: epoch bump, fencing, state checks, simulated markers) and
+  `test/integration/transactions.rb` (commit, abort, multi-partition, fencing, `send_offsets_to_transaction`; the PR
+  ran them locally against Kafka 4.0.0, 5 of 5); `docs/producer.md` ("Transactions").
 - **Origin:** PLAN milestone 10 (10a).
-- **Known / not known:** Not known: nothing beyond that the transaction code of other clients was not read in full
-  (B-46).
-- **Repro:** n/a.
+- **Known / not known:** Judgement: PARTIAL, not DONE, because the entry's own scope ("transactions") still has stated
+  gaps and nobody has shown the producer on anything but a single Kafka 4.0.0 broker. Gaps: transaction protocol v2
+  (KIP-890 part 2: EndTxn v5, TxnOffsetCommit v5, an epoch bump on every transaction, `transaction.version=2`) is not
+  implemented, so on a 4.0 broker the producer runs protocol v1 (`docs/producer.md` says so); brokers older than 4.0
+  were not tested (the CI integration matrix also runs 3.9.2 since PR #66, and the file `transactions.rb` is part of
+  `rake test:integration`, but no run on 3.9.2 is recorded here); fiber cancellation inside `transaction { }` was not
+  verified; the transaction tests need a broker with fast transaction settings or they wait 40 to 45 s
+  (`docs/TESTING.md`). The PR reported one load-only failure in the full unit run (`security_clients.rb:184`, passes
+  alone). Not known: behaviour with several brokers (the cluster suite, PR #78, has no transaction test) and coordinator
+  failover on a real cluster.
+- **Repro:** `bundle exec sus test/async/kafka/producer_transactions.rb`; against a broker,
+  `KAFKA_CONTAINER=... bundle exec sus test/integration/transactions.rb`.
 
 ### B-13. Broker-side MESSAGE_TOO_LARGE batch splitting
 
@@ -309,7 +408,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-14. Produce response leader hints and adaptive partitioning
 
-- **Status:** PARTIAL (unreleased, PR #60: the leader hint is used, adaptive partitioning is not built)
+- **Status:** PARTIAL (unreleased, PR #60: the leader hint is used, adaptive partitioning is not built; PR #78 ran a leader change on a real cluster, which did not prove the hint)
 - **What:** On `NOT_LEADER_OR_FOLLOWER` in a Produce v10+ answer (we negotiate up to v11), `current_leader` and
   `node_endpoints` (KIP-951) are used: when the hinted epoch is newer than the cached one and the leader is a known
   broker or one listed in `node_endpoints` (an unknown broker is added), `Cluster#apply_leader_hint` (with
@@ -321,11 +420,19 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 - **Evidence:** `producer/sender.rb` (`leader_hinted?`), `cluster.rb` (`apply_leader_hint`), `metadata.rb`
   (`with_leader`), `partitioner.rb` (sticky only); tests in `test/async/kafka/producer_delivery.rb` (a hint with no
   Metadata request, a hint that adds a broker from `node_endpoints`, an equal-epoch hint ignored, the `apply_leader_hint`
-  rules) on the fake broker; `docs/producer.md` ("Leader changes").
+  rules) on the fake broker, and `test/integration/cluster/producer_leader_change.rb` (PR #78, real brokers); `docs/producer.md` ("Leader changes").
 - **Origin:** PLAN milestone 5 notes.
 - **Known / not known:** Known: with the lib changes of the PR removed, the changed and new tests fail (PR body: 3 failed,
-  1 errored). Not verified: any real broker. The fake broker's hint follows the PR author's reading of KIP-951, not a
-  broker's behaviour. A hint is applied only to the cached metadata; a later refresh replaces it.
+  1 errored). A hint is applied only to the cached metadata; a later refresh replaces it.
+- **Update (PR #78):** `test/integration/cluster/producer_leader_change.rb` writes about 900 records with an idempotent
+  `acks: :all` producer to a 3-partition, RF 3 topic on three Kafka 4.0.0 brokers while the container of partition 0's
+  leader is `docker stop`ped: every record is acknowledged, read back exactly once and in offset order per partition,
+  and the producer id is never reset. So the producer rides out a real leader change (with B-49's hold). The KIP-951 hint
+  itself was not proven: `docker stop` is a controlled shutdown (leadership moves first), so the old leader answers
+  NOT_LEADER_OR_FOLLOWER only if it is still reachable, and the test prints the Metadata request count around the stop
+  instead of asserting it, because the count depends on which path the stop takes. Still not verified: that a real broker
+  sends `current_leader` and `node_endpoints` in a Produce answer and that the client then needs no Metadata round; the
+  fake broker's hint follows the PR author's reading of KIP-951, not a broker's behaviour.
 - **Repro:** `bundle exec sus test/async/kafka/producer_delivery.rb`.
 
 ### B-15. Retired senders are never removed
@@ -353,55 +460,133 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-17. Stale-leader handling was never audited
 
-- **Status:** UNVERIFIED
-- **What:** A bot review summary of PR #9 said "stale leader handling" without any detail; it was never investigated.
-  The producer classifies `NOT_LEADER_OR_FOLLOWER`, `LEADER_NOT_AVAILABLE`, `UNKNOWN_TOPIC_OR_PARTITION` and a few
-  more as "our leader is stale" and requests a metadata refresh with the retry; whether that covers every case (and the
-  consumer side) was not reviewed.
-- **Evidence:** `producer/sender.rb:23-28` (`STALE_METADATA_CODES`), `:250` (use in `handle_partition`).
+- **Status:** DONE (unreleased, PR #71: audit and fixes), with the follow-ups B-50 and B-51
+- **What:** PR #71 audited 16 paths (producer, metadata cache, consumer Fetch, ListOffsets, KIP-320 validation, admin)
+  against the protocol and, labelled recollection, the Java client (not checked against its source). Six rows needed a
+  fix (1, 5, 7, 10, 13, 15), row 2 became the follow-up B-50, the others needed none (or, for row 16, cannot be fixed
+  on the client). The fixes: (1) a Metadata answer from a lagging broker no longer takes the cache back to an older leader:
+  `ClusterMetadata#without_epoch_regressions` keeps the cached entry of a partition whose new leader epoch is older (full
+  and partial refresh; epoch -1, a topic-level error and a changed topic id are taken as they are; a kept leader the new
+  broker list lacks is added to it); it is called in `Cluster#fly` and so covers the producer, fetcher, ListOffsets and
+  admin. (2) `UNKNOWN_LEADER_EPOCH` on Fetch (the broker is behind our newer metadata) is retried on the same leader after
+  the backoff without a Metadata round, and after 3 consecutive answers (`Fetcher::UNKNOWN_EPOCH_TRIES`) falls back to
+  refresh and reroute; `FENCED_LEADER_EPOCH` still refreshes. On brokers without topic ids a re-created topic cannot be
+  told apart, so after 3 `UNKNOWN_LEADER_EPOCH` answers (Fetch or ListOffsets) `Cluster#forget_leader_epochs(topic)`
+  makes the next refresh of that topic accepted as it is (a Codex review fix). (3) `Fetcher#refresh_epochs` unroutes a
+  partition when the metadata names another known leader at a newer epoch, so a deposed leader that still answers stops
+  serving it. (4) `KAFKA_STORAGE_ERROR` is in the producer's `STALE_METADATA_CODES` (it was retried to the same broker
+  without a refresh). (5) `Offsets#lookup` sends the cached leader epoch as `current_leader_epoch` in ListOffsets (it
+  sent -1; the reset path already sent it), and the fake broker answers 74 and 75 for ListOffsets too. (6) Admin
+  `with_controller` retries NOT_CONTROLLER up to `CONTROLLER_ATTEMPTS = 5` times with a pause growing from 0.1 s to 1 s,
+  and also a `ConnectionError` that proves nothing was sent (`safe_to_resend?`); it was one retry with no pause.
+- **Evidence:** `metadata.rb` (`ClusterMetadata#without_epoch_regressions`), `cluster.rb` (`fly`,
+  `forget_leader_epochs`), `consumer/fetcher.rb` (`fail_partition`, `UNKNOWN_EPOCH_TRIES`, `unknown_leader_epoch?`,
+  `refresh_epochs`), `consumer/offsets.rb` (`lookup`, the `unknown_epochs` counter), `producer/sender.rb`
+  (`STALE_METADATA_CODES`), `admin.rb` (`with_controller`, `CONTROLLER_ATTEMPTS`); tests in
+  `test/async/kafka/stale_metadata.rb` (epoch regression on full and partial refresh, topic id change, a deposed leader
+  that keeps answering, UNKNOWN versus FENCED on Fetch with zero Metadata requests for UNKNOWN, ListOffsets epoch sent
+  and fenced retry, KAFKA_STORAGE_ERROR refresh, admin NOT_CONTROLLER x3 then success and x5 then failure; the PR
+  checked that they fail without the lib change); `docs/admin.md`.
 - **Origin:** the 2026-11 handoff (section 5.3).
-- **Known / not known:** Known: handling exists. Not known: whether it is complete; the lead is "probably look at how the
-  producer reacts to NOT_LEADER responses and metadata that names a stale leader" (the earlier handoff's words).
-- **Repro:** n/a.
+- **Known / not known:** Known: the 16-row table is in the body of PR #71 (not copied here). Rows not changed:
+  producer connection loss (no hold, B-50), KIP-951 hints, dispatcher topic errors, the other consumer transient
+  errors, replica fall-back, OFFSET_NOT_AVAILABLE. The admin controller id cannot regress-guard (Metadata has no
+  controller epoch), the NOT_CONTROLLER retry covers it. Not known: the Java comparison is recollection; none of the
+  fixes ran against a real broker (the PR ran the unit suite, 1872 passed, not the integration tests; the cluster suite
+  of PR #78 stops a leader but asserts none of these paths).
+- **Repro:** `bundle exec sus test/async/kafka/stale_metadata.rb`.
 
 ## Consumer/Groups
 
 ### B-18. KIP-848 (new group protocol)
 
-- **Status:** NOT BUILT
-- **What:** Only the classic group protocol (JoinGroup/SyncGroup/Heartbeat) exists. No `ConsumerGroupHeartbeat` message
-  is generated.
-- **Evidence:** `protocol/codegen/apis.rb:9-28`; the only mention is an error text at `errors/codes.rb:130`.
+- **Status:** PARTIAL (unreleased, PR #77: phase 1, opt-in and experimental; the out-of-scope items below are not built)
+- **What:** `Consumer.new(group_protocol: :classic | :consumer, group_remote_assignor: nil | "uniform" | "range")` (Java
+  `group.protocol`, `group.remote.assignor`); the default stays `:classic`. `:consumer` together with
+  `partition_assignors`, or a remote assignor without `:consumer`, is a `ConfigError`. ConsumerGroupHeartbeat (68) and
+  ConsumerGroupDescribe (69) are generated (preferred versions 1 and 1). `Consumer::Group::ConsumerProtocolMember`
+  has the interface of the classic `Member`; the factory is `Consumer#group_member`, and `member.rb` is untouched. It
+  joins with epoch 0 and a client-generated member id, takes the heartbeat interval from the broker's answer, sends the
+  subscription when it changes and the owned partitions as the acknowledgement after a reconciliation; the target
+  assignment arrives as topic ids and is mapped through the metadata topic ids (a full refresh when an id is unknown,
+  reconciliation waits for it). Reconciliation is incremental: `on_revoked` gets only the partitions that leave (commit,
+  then drop), offsets are fetched for the added ones, `on_assigned` gets only those, and retained partitions keep
+  fetching. FENCED_MEMBER_EPOCH, UNKNOWN_MEMBER_ID or silence for `session_timeout` holds the partitions at once, calls
+  `on_lost` and rejoins with epoch 0; a refused join backs off. `close` and `unsubscribe` heartbeat with epoch -1, or -2
+  for a static member (UNRELEASED_INSTANCE_ID and FENCED_INSTANCE_ID are fatal). A broker without API 68 (ApiVersions)
+  or UNSUPPORTED_VERSION gives a `ConfigError` that suggests `group_protocol: :classic` (the `cause` of the
+  `ConsumerFatalError` that `poll` raises). Commits: `commit_identity` carries the member epoch as the generation;
+  FENCED_MEMBER_EPOCH and STALE_MEMBER_EPOCH are membership errors (`CommitFailedError`). **For every consumer, classic
+  included:** OffsetCommit and OffsetFetch are now negotiated up to v9 (member epoch fields); the classic path is
+  unchanged on the wire apart from the version (`versions.rb`, `group_basic.rb` updated).
+- **Evidence:** `consumer/group/consumer_protocol_member.rb` (`commit_identity`, `unsupported_error`),
+  `consumer.rb` (`group_member`), `consumer/config.rb` (`group_protocol`, `group_remote_assignor` and their checks),
+  `consumer/group/committer.rb` (member id and epoch in OffsetFetch), `versions.rb` (`"OffsetCommit" => 9`,
+  `"OffsetFetch" => 9`, `"ConsumerGroupHeartbeat" => 1`, `"ConsumerGroupDescribe" => 1`), `protocol/codegen/apis.rb`
+  (keys 68, 69); tests `test/async/kafka/group_consumer_protocol.rb` on `fake_consumer_protocol.rb` (join, interval
+  from the broker, two members with only the difference revoked and assigned, leave, FENCED_MEMBER_EPOCH,
+  UNKNOWN_MEMBER_ID, stale commit, static -2 and takeover, no API 68, UNSUPPORTED_VERSION, subscription change, option
+  validation); `test/integration/consumer_groups.rb` (two of our `:consumer` members plus the Java console consumer with
+  `group.protocol=consumer`; the test skips itself on 3.9); `docs/consumer-groups.md` ("The consumer group protocol
+  (KIP-848, experimental)"), `docs/TESTING.md`.
 - **Origin:** PLAN milestone 9.
-- **Known / not known:** See B-45 for the unverified broker default.
-- **Repro:** n/a.
+- **Known / not known:** Known: run by hand against Kafka 4.0.0 in PR #77: one member got all 6 partitions in 0.7 s, a
+  second joined, each got 3 with only [3,4,5] revoked and assigned, `kafka-consumer-groups.sh` showed both members with
+  their epochs and "uniform", close left cleanly; the integration test passed locally against the 4.0.0 container with a
+  5 s heartbeat. B-45 has the broker facts. Follow-up note, out of scope of phase 1 and not built: client-side assignors
+  with the new protocol (sticky, roundrobin, custom; only the broker's `uniform` and `range`); server-side regex
+  subscriptions (a pattern is resolved on the client against the cluster's topics every `metadata_max_age` and the names
+  are sent); upgrade or downgrade of a live group between the protocols, and mixing `group_protocol`s in one group (not
+  supported, not tested); the LeaveGroup `reason` is only logged (the heartbeat has no field); `Admin` does not use
+  ConsumerGroupDescribe; the member emits no instrumentation events (B-06). Not verified: Kafka 3.9.2 (it does not
+  advertise API 68; the integration test skips there), the 5 s default heartbeat on CI (docker-compose sets 1 s for
+  speed), any broker above 4.0.0.
+- **Repro:** `bundle exec sus test/async/kafka/group_consumer_protocol.rb`; against a broker,
+  `KAFKA_CONTAINER=... bundle exec sus test/integration/consumer_groups.rb`.
 
 ### B-19. Sticky and cooperative-sticky assignors
 
-- **Status:** PARTIAL (unreleased, PR #49: the eager sticky assignor is built, cooperative-sticky is not; PR #59 made it rack-aware, PR #67 checked it against a real broker and a Java member)
-- **What:** `Assignors::Sticky` (protocol name `sticky`, eager, selected with `partition_assignors: [:sticky]` or a
-  `Sticky.new` instance) keeps each member's previous partitions while they are still valid (still subscribed, the
-  partition exists), settles conflicting claims by the highest generation (a tie goes to the smaller member id), gives
-  unowned partitions to the least-loaded eligible member, then moves partitions, directly or along a chain of members,
-  until the counts differ by at most one where the subscriptions allow. It is deterministic. `Group::Member` remembers
-  its last assignment and generation and, for an assignor that answers `#subscription_metadata`, sends them as owned
-  partitions and generation in a v2 subscription (v3 with a `client_rack`) plus a user-data blob in the layout of Java's
-  `StickyAssignor` (`Sticky.encode_user_data`), which the assignor also reads when a Java member sends no owned
-  partitions. Racks (B-20) break ties for unowned partitions and balancing moves only; stickiness and balance come
-  first. Still missing: cooperative-sticky (incremental cooperative rebalancing; rebalances stay eager and revoke
-  everything), and the other assignors are unchanged (`Range`, `RoundRobin`).
-- **Evidence:** `consumer/assignors.rb` (`Sticky`, `Sticky.encode_user_data` / `.decode_user_data`, `Member`),
-  `consumer/group/member.rb` (`subscription_metadata` use), `protocol/consumer_protocol.rb` (`encode_subscription`
-  with `owned_partitions:`, `generation_id:`); tests `test/async/kafka/group_sticky_assignor.rb`, `group_assignors.rb`,
-  `group_basic.rb` (two-member sticky group); real broker: `test/integration/consumer_groups.rb` (PR #67).
+- **Status:** DONE (unreleased: the eager sticky assignor PR #49, rack-aware PR #59, checked against a real broker and a Java member PR #67, cooperative-sticky PR #73)
+- **What:** `Assignors::Sticky` (protocol name `sticky`, eager, `partition_assignors: [:sticky]` or a `Sticky.new`
+  instance) keeps each member's previous partitions while they are still valid, settles conflicting claims by the highest
+  generation (a tie goes to the smaller member id), gives unowned partitions to the least-loaded eligible member, then
+  moves partitions until the counts differ by at most one where the subscriptions allow; it is deterministic. `Group::Member`
+  remembers its last assignment and generation and, for an assignor that answers `#subscription_metadata`, sends them as
+  owned partitions and generation in a v2 subscription (v3 with a `client_rack`) plus a user-data blob in the layout of
+  Java's `StickyAssignor` (`Sticky.encode_user_data`), which the assignor also reads when a Java member sends no owned
+  partitions. Racks (B-20) break ties for unowned partitions and balancing moves only.
+  Since PR #73, `Assignors::CooperativeSticky` (`:cooperative_sticky`, protocol name `cooperative-sticky`, KIP-429):
+  the Sticky assignment plus the two-phase rule. A partition that moves from one owner to another is left unassigned
+  in the rebalance that revokes it (Java's `partitionsTransferringOwnership` logic) and assigned by the follow-up
+  rebalance; the user data carries only the generation and the owned partitions travel in the v2 subscription, as in
+  Java. `Group::Member` is cooperative when every configured assignor answers `cooperative?` (one eager assignor keeps it
+  eager, as in Java). A cooperative member rejoins without giving up anything, sends its held partitions as owned,
+  and after SyncGroup computes `revoked = held - assigned` (`on_revoked`, a commit of those, drop) and
+  `added = assigned - held` (`on_assigned`), then rejoins at once if it revoked anything. Kept partitions are never
+  held or seeked, so their positions and buffers are untouched. UNKNOWN_MEMBER_ID with partitions still held reports
+  them all as lost; a dropped topic is revoked before the rejoin; a cooperative member may commit while JoinGroup is
+  pending (old generation). The broker picks the protocol (the first one all members support, most votes): the Java
+  upgrade path (`[range, cooperative-sticky]`, then `[cooperative-sticky]`) is documented and tested. `Processor` needed no
+  change: it works per partition and now receives the smaller lists. Range, RoundRobin and Sticky behave as before.
+- **Evidence:** `consumer/assignors.rb` (`Sticky`, `Sticky.encode_user_data` / `.decode_user_data`, `CooperativeSticky`,
+  `cooperative?`), `consumer/group/member.rb` (cooperative join and reconciliation, `subscription_metadata` use),
+  `protocol/consumer_protocol.rb`; tests `test/async/kafka/group_sticky_assignor.rb`, `group_assignors.rb`,
+  `group_basic.rb`, `group_cooperative.rb` (assignor rules, incremental join, a member leaves, mixed protocols and the
+  upgrade, lost, a dropped topic, kept partitions keep delivering) and `processor_cooperative.rb` (kept partitions keep
+  processing during a slow `on_revoked`, only revoked ones are drained and committed, no duplicates); real broker:
+  `test/integration/consumer_groups.rb` (PR #67 sticky; PR #73 cooperative: three of our members, and two of ours plus
+  a Java console consumer with `CooperativeStickyAssignor`); `docs/consumer-groups.md` ("Cooperative rebalancing"),
+  `docs/processing.md`.
 - **Origin:** PLAN milestones 6b notes and 9; README status line.
-- **Known / not known:** Verified against Kafka 4.0.0 (PR #67, CI run 46350100515): two `sticky` members split 6
-  partitions 3/3 and the group tool reports `sticky`; a third joiner gives 2/2/2 and the old members only gave
-  partitions away; a group with the Java console consumer (`partition.assignment.strategy=...StickyAssignor`) works in
-  both join orders and through a second rebalance (ours leaves, Java holds all six, a newcomer joins): 3/3, strategy
-  `sticky`. So the user-data layout is accepted by a Java member and a Java member's is read here. Not known: how it
-  behaves on a very large group (never measured); how Java's tie-breaking compares (see B-20).
-- **Repro:** `bundle exec sus test/async/kafka/group_sticky_assignor.rb`.
+- **Known / not known:** Verified against Kafka 4.0.0 for sticky (PR #67, CI run 46350100515): two `sticky` members
+  split 6 partitions 3/3 and the group tool reports `sticky`; a third joiner gives 2/2/2 and the old members only gave
+  partitions away; a group with the Java console consumer (`StickyAssignor`) works in both join orders and through a
+  second rebalance. For cooperative-sticky PR #73 says the integration tests (three of ours; two of ours and a Java
+  member) "run by CI dispatch"; this audit did not look up that run, so the real-broker result for cooperative-sticky is
+  taken from the PR text and the existence of the tests, not from a recorded run. Not known: behaviour on a very large
+  group (never measured); how Java's tie-breaking compares (see B-20); the KIP-848 member (B-18) has no client-side
+  assignor, so cooperative-sticky does not apply to it (it is incremental by design).
+- **Repro:** `bundle exec sus test/async/kafka/group_sticky_assignor.rb test/async/kafka/group_cooperative.rb`.
 
 ### B-20. Rack-aware assignment
 
@@ -637,13 +822,34 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-33. OAUTHBEARER: token acquisition (OIDC) and `authzid`
 
-- **Status:** NOT BUILT
-- **What:** The token is a user-supplied callable (`token:`), called on every (re-)authentication and never cached; the
-  library fetches no tokens itself. `authzid` is rejected for OAUTHBEARER.
-- **Evidence:** `security/sasl.rb:49,79-80,131`.
+- **Status:** DONE (unreleased, PR #74), with the limits below
+- **What:** `Async::Kafka::Security::OAuth::ClientCredentials` is an OAuth 2.0 client-credentials token provider (RFC 6749
+  section 4.4): it POSTs `grant_type=client_credentials` (with `scope` and extra `params`) with HTTP Basic client
+  authentication by default (`client_auth: :body` is the alternative); `client_secret` is a String or a callable;
+  `ca_file`, `ca_path`, `verify`, timeouts and `extensions` are options. It caches the token (lifetime from `expires_in`,
+  else the JWT `exp`, else not cached), refreshes at `refresh_ratio` (0.8) of the lifetime, is single flight (Mutex), and
+  `invalidate(token)` drops only the rejected token; on a broker SaslAuthenticate rejection the SASL layer invalidates
+  the token of any `token:` callable that responds to `invalidate`. A failure raises `OAuth::TokenError`, which the
+  authenticator turns into an `AuthenticationError` without the secret. Plain `http://` is accepted for loopback hosts
+  only. It uses stdlib `Net::HTTP` under the fiber scheduler (a test shows other fibers run during a slow endpoint); no new
+  dependency. `OAuth::Jwt` (`claims`, `expires_at`, `subject`) reads the base64 payload only and verifies no signature.
+  `authzid:` is accepted for OAUTHBEARER and sent in the GS2 header `n,a=<authzid>,` with RFC 5801 escaping (`=` as `=3D`,
+  `,` as `=2C`). The user-supplied `token:` callable still works as before.
+- **Evidence:** `security/oauth/client_credentials.rb` (`ClientCredentials#call`, `#invalidate`, `TokenError`),
+  `security/oauth/jwt.rb` (`claims`, `expires_at`, `subject`), `security/sasl.rb` (`authzid`, `@token_source`),
+  `security/sasl/authenticator.rb` (`rescue OAuth::TokenError`); tests `test/async/kafka/security_oauth.rb` (a fake token
+  endpoint; the credential-leak tests extended to a secret echoed by the endpoint and to the issued token),
+  `test/integration/security.rb` (the provider against a local endpoint issuing an `alg=none` JWT, accepted by the
+  security broker's unsecured-JWS validator, with and without `authzid: "alice"`); `docs/SECURITY.md` (OAUTHBEARER,
+  with a Java `sasl.oauthbearer.*` and `sasl.login.*` mapping).
 - **Origin:** PLAN milestone 8 notes.
-- **Known / not known:** n/a.
-- **Repro:** n/a.
+- **Known / not known:** Not verified: a real TLS token endpoint (the `ca_file`, `ca_path` and `verify` paths have no
+  test); a real identity provider (Keycloak, Okta, Azure AD) was never used, the integration test uses an unsecured JWT
+  from a local fake; the broker-side OIDC validator (`sasl.oauthbearer.jwks.endpoint.url`) was not exercised. Other
+  grant types (JWT bearer assertion, `private_key_jwt`, `client_assertion`) are not built, and the claims are not
+  validated by the client (documented). The PR ran the unit suite (1879 passed) and relied on CI dispatch for the
+  integration test; this audit did not look up that run.
+- **Repro:** `bundle exec sus test/async/kafka/security_oauth.rb`.
 
 ### B-34. TLS context reload, session resumption tuning, per-broker overrides, delegation tokens
 
@@ -813,7 +1019,11 @@ default should follow Java. PR #44 did not re-fetch the Java defaults from kafka
   fail for its own reasons (see B-47 for one flaky unit test).
 - **Update (PR #66):** the `integration` job matrix also has a `kafka` dimension: 4.0.0 on Ruby 3.3 and 3.4, plus 3.9.2
   on Ruby 3.4 (job name `integration (ruby X, kafka Y)`, `KAFKA_VERSION` exported to Compose). See B-43.
-- **Evidence:** `.github/workflows/test.yaml`; `Rakefile` (`test:integration:examples`, `:security`, `:restart`);
+- **Update (PR #78):** a `cluster` job (push to `main` and manual dispatch, Ruby 3.4) starts
+  `test/integration/cluster/docker-compose.yml` (a KRaft controller and three Kafka 4.0.0 brokers) and runs
+  `rake test:integration:cluster` (`producer_leader_change`, `follower_fetching`, `log_truncation`, one process per
+  file). Its first dispatch run was green.
+- **Evidence:** `.github/workflows/test.yaml`; `Rakefile` (`test:integration:examples`, `:security`, `:restart`, `:cluster`);
   `examples/README.md:23-34`; `examples/consume_standalone.rb`.
 - **Origin:** the 2026-11 handoff (sections 5.2 and 5.6).
 - **Known / not known:** Known: all eight numbered examples and `consume_standalone.rb` run against a 4.0.0 broker.
@@ -874,7 +1084,8 @@ default should follow Java. PR #44 did not re-fetch the Java defaults from kafka
   tests, including the compression interop of B-44 and the tests of PR #67) and at the merge of #66; it failed once at
   the merge of #67 on `test/integration/consumer.rb:492` (the compacted-topic test; the same assertion failed on the 4.0.0
   job at the merge of #63; PR #68, merged, changed that test to wait for an interior hole). Not known: Kafka 3.0 to 3.8,
-  Kafka 4.1 and later (B-04), any broker that is not the `apache/kafka` KRaft image.
+  Kafka 4.1 and later (B-04), any broker that is not the `apache/kafka` KRaft image. Since PR #77 the KIP-848 integration test
+  skips itself on 3.9.2 (no API 68, B-45), and the transaction tests (B-12) were run locally on 4.0.0 only.
 - **Repro:** `KAFKA_VERSION=3.9.2 docker compose up -d`, then `KAFKA_VERSION=3.9.2 bundle exec rake test:integration`.
 
 ### B-44. Snappy Xerial framing and the lz4 gem choice
@@ -924,13 +1135,23 @@ default should follow Java. PR #44 did not re-fetch the Java defaults from kafka
 
 ### B-45. Default `group.version` for KIP-848 on 4.0 brokers
 
-- **Status:** UNVERIFIED
-- **What:** Not looked up; moot until B-18 is picked up. The broker settings observed on the examples broker include
-  `group.coordinator.rebalance.protocols=classic,consumer` (INVESTIGATIONS section 3).
-- **Evidence:** none in the tree.
+- **Status:** DONE (answered by PR #77)
+- **What:** PR #77 checked the local `apache/kafka:4.0.0` container with `kafka-broker-api-versions.sh`,
+  `kafka-features.sh` and `kafka-configs.sh --describe --all`. Kafka 4.0.0 advertises ConsumerGroupHeartbeat (68) and
+  ConsumerGroupDescribe (69) at v0 to v1, `group.version` is finalized at level 1, and
+  `group.coordinator.rebalance.protocols` defaults to `classic,consumer`: the consumer protocol works on the CI broker
+  with no enabling. Defaults that matter for tests: `group.consumer.heartbeat.interval.ms=5000` (minimum 5000),
+  `group.consumer.session.timeout.ms=45000` (minimum 45000), assignors `uniform,range`,
+  `group.consumer.migration.policy=bidirectional`. `docker-compose.yml` therefore sets
+  `KAFKA_GROUP_CONSUMER_MIN_HEARTBEAT_INTERVAL_MS=500` and `KAFKA_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS=1000`, only for
+  speed (classic groups ignore them).
+- **Evidence:** `docker-compose.yml` (the two `KAFKA_GROUP_CONSUMER_*` lines), `docs/TESTING.md`; the broker output is in
+  the body of PR #77, not in the tree. The earlier note about the examples broker is in INVESTIGATIONS section 3.
 - **Origin:** PLAN section 7.
-- **Known / not known:** n/a.
-- **Repro:** n/a.
+- **Known / not known:** Known: the facts above for 4.0.0. Not known: the defaults of 4.1 and later; on 3.9.2 the broker
+  does not advertise API 68 (the integration test skips itself), not confirmed by a CI run when the PR was written.
+- **Repro:** `kafka-broker-api-versions.sh --bootstrap-server localhost:9092 | grep -E 'ConsumerGroup'` inside the broker's
+  container.
 
 ### B-46. Research sources not read in full
 
@@ -1035,6 +1256,9 @@ default should follow Java. PR #44 did not re-fetch the Java defaults from kafka
   through a 300 ms round, release after a failed round. Not measured: a real broker after a leader change. Together with
   the leader hints of B-14 a hinted `NOT_LEADER_OR_FOLLOWER` needs no round at all. The text below is the state before
   the fix.
+- **Update (PR #78):** a real three-broker leader change was run (B-14, `producer_leader_change.rb`): nothing lost or
+  duplicated, no producer id reset; the number of stale Produce calls and Metadata requests is printed, not asserted.
+  The text below is still the state before PR #60.
 - **What:** After a `NOT_LEADER_OR_FOLLOWER`, the producer asks for a metadata round and retries the batch after
   `retry_backoff`. The retry does not wait for that round: when the backoff is shorter than the round, the batch goes to
   the old leader again, fails again, and spends another of its `retries`. A failure sent after the round began rightly
@@ -1058,3 +1282,29 @@ default should follow Java. PR #44 did not re-fetch the Java defaults from kafka
   defect, so it has no entry of its own.
 - **Repro:** delay the Metadata response of the fake brokers (for example by 300 ms) and run the producer_delivery test
   above with the default test `retry_backoff` (0.01 s).
+
+### B-50. A connection loss to a producer leader does not hold the retry for the metadata round
+
+- **Status:** KNOWN LIMIT (a follow-up of B-17, row 2 of PR #71's audit)
+- **What:** When the connection to a leader fails (`Sender#connection_failed`), the producer asks for a metadata round and
+  retries the batches after the backoff, but does not hold them for that round as it does after a stale-leader code (B-49).
+  The first retry may therefore reach the dead leader once more. The Java client treats a network error as invalid
+  metadata too and does not hold either (PR #71's recollection, not checked against its source), so this is the same as Java.
+- **Evidence:** `producer/sender.rb` (`connection_failed` calls `retry_or_fail` without `refresh: true`),
+  `producer/accumulator.rb` (`hold`).
+- **Origin:** PR #71 follow-ups ("small, but it is in the part of sender.rb the OOSN track is changing, so it should go
+  after that merges"; PR #72 has merged).
+- **Known / not known:** Known: the code path. Not known: how many wasted requests it costs after a broker crash (PR #78's
+  leader-change test prints Metadata counts but does not count Produce calls to the dead leader).
+- **Repro:** n/a.
+
+### B-51. Admin has no general retry budget
+
+- **Status:** KNOWN LIMIT (a follow-up of B-17, PR #71)
+- **What:** `Admin` retries only NOT_CONTROLLER and a connection failure to the controller (`with_controller`, 5 attempts)
+  and the group-coordinator lookups (8 attempts, B-37). Other retriable errors of an admin call surface at once. The Java
+  `AdminClient` retries every retriable error within `default.api.timeout.ms`. A general budget would be a larger change.
+- **Evidence:** `admin.rb` (`with_controller`, `CONTROLLER_ATTEMPTS`, the coordinator retry).
+- **Origin:** PR #71 follow-ups.
+- **Known / not known:** Known: the code. Not known: which admin calls hit other retriable errors in practice.
+- **Repro:** n/a.

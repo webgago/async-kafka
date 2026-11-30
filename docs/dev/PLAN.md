@@ -7,9 +7,10 @@ see "Unverified" at the end.
 
 ## Status as of 0.2.0
 
-Version 0.2.0 is prepared and not yet released (`CHANGELOG.md`). Milestones 1 to 8 are done; milestone 9 (KIP-848,
-cooperative-sticky) is not built (an eager sticky assignor exists, B-19); milestone 10 is split into 10a (producer
-transactions, not built) and 10b (Admin, partial: topics, groups, configs and partitions, B-37). The notes below were written while the milestones were built: where the code
+Version 0.2.0 is prepared and not yet released (`CHANGELOG.md`). Milestones 1 to 8 are done; milestone 9 is built
+(cooperative-sticky and incremental rebalancing, B-19, PR #73; KIP-848 phase 1, opt-in, B-18, PR #77, with its
+out-of-scope items open); milestone 10 is split into 10a (producer transactions, phase 1 built: protocol v1, B-12, PR #76)
+and 10b (Admin, partial: topics, groups, configs and partitions, B-37). The notes below were written while the milestones were built: where the code
 has moved on, a **Today** line says so. What is open is listed once, in [`BACKLOG.md`](BACKLOG.md), and the notes point
 to its ids instead of repeating it. How to run things and where they live: [`STATUS.md`](STATUS.md). The review that
 reshaped the code after 0.0.1 is [`RECOMMENDATIONS.md`](RECOMMENDATIONS.md).
@@ -59,7 +60,7 @@ reshaped the code after 0.0.1 is [`RECOMMENDATIONS.md`](RECOMMENDATIONS.md).
 
 API versions to target (confirmed against the JSON definitions and fixed in `ClientVersions::PREFERRED_MAX`,
 `lib/async/kafka/versions.rb`): Metadata v12, Produce up to v11 (v13 needs Kafka 4.1+ brokers), Fetch v12, JoinGroup v7,
-OffsetCommit v8, OffsetFetch v8, ApiVersions v3 (B-04).
+OffsetCommit v8, OffsetFetch v8 (**today** both v9 for every consumer, PR #77), ApiVersions v3 (B-04).
 
 ## 4. Consumer semantics
 
@@ -112,9 +113,12 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
 7. Runner integration and `examples/consume.rb`, tested with `--forked` and `--threaded`. **Done in 6c.**
 8. TLS and SASL (PLAIN, SCRAM, OAUTHBEARER, re-authentication). **Done** (see notes below). The compression codecs for
    snappy, lz4 and zstd were not built (B-07).
-9. KIP-848 (new group protocol), then cooperative-sticky rebalancing if needed. **Not built** (B-18, B-19).
+9. KIP-848 (new group protocol), then cooperative-sticky rebalancing if needed. **Built:** cooperative-sticky and
+   incremental rebalancing (B-19, PR #73); KIP-848 phase 1, opt-in with `group_protocol: :consumer` (B-18, PR #77;
+   client-side assignors, server-side regex, live protocol migration and the LeaveGroup reason are not built).
 10. Transactions and admin, now two items:
-    - 10a. Producer transactions. **Not built** (B-12).
+    - 10a. Producer transactions. **Phase 1 built** (PR #76, B-12): transaction protocol v1 with
+      `send_offsets_to_transaction`; protocol v2 (KIP-890 part 2) and brokers older than 4.0 are open.
     - 10b. Admin. **Partial:** `Admin` creates, lists and deletes topics, lists, describes and deletes groups, reads
       configs, creates partitions, alters configs and handles group offsets (`lib/async/kafka/admin.rb`); the rest is B-37 (B-36 and B-38 are
       done).
@@ -166,7 +170,7 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
   our Murmur2; reports' offsets match console-consumer and `kafka-dump-log` output; idempotent batches carry a real
   producerId with contiguous baseSequence per partition; gzip batches are flagged; 20 fibers x 500 records keep
   order; a broker restart in the middle of a run loses and duplicates nothing (no producer id reset needed).
-- Not done at the time: transactions (B-12), using `current_leader`/`node_endpoints` from Produce responses (v10+) to
+- Not done at the time: transactions (B-12; **today** phase 1 is built, PR #76; an OUT_OF_ORDER_SEQUENCE_NUMBER the batch cannot be explained by now bumps the epoch, PR #72, B-10), using `current_leader`/`node_endpoints` from Produce responses (v10+) to
   skip a metadata round trip (**today** done for `NOT_LEADER_OR_FOLLOWER`, PR #60) and sticky partitioner load
   statistics (still not built; B-14), batch splitting after a broker
   MESSAGE_TOO_LARGE (B-13; records fail instead). SASL/TLS was done in milestone 8. A client-side split of a batch whose
@@ -194,7 +198,7 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
   (KIP-320, always -1 at the time; **today built**, PR #63, B-02), follower fetching (**today built**: `client_rack`, `preferred_read_replica`, B-03), fetch v13+ (topic ids,
   B-04), interrupting a long poll when the assignment changes (a new partition on a broker waited for that broker's
   current Fetch, at most `fetch_max_wait`; **today** it is fetched on a second connection, PR #64, B-05), consumer-level compression registry (uses `Compression.default`,
-  B-08), lag metrics (B-06).
+  B-08), lag metrics (B-06; **today** the lag API and the `instrumentation:` option with `Metrics` exist, PR #75).
 - Hooks for 6b/6c: `Fetcher#assign(tps, offsets)`, `Fetcher#revoke(tps)` (drops buffers, stops fetching, late
   answers ignored), `Fetcher#snapshot` / `Consumer#positions` (`{tp => next offset}`, i.e. what a commit stores),
   `PartitionState#seek`. 6b still needs: FindCoordinator, JoinGroup/SyncGroup/Heartbeat (own fiber), OffsetCommit/
@@ -215,7 +219,7 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
   `consumer/assignors.rb`, the subscription/assignment blobs in `protocol/consumer_protocol.rb` on top of two generated
   messages (the codegen learned API-less `"type": "data"` definitions and `zeroCopy`).
 - Versions: FindCoordinator v4, JoinGroup v7, SyncGroup v5, Heartbeat v4, LeaveGroup v4, OffsetCommit v8, OffsetFetch v8
-  (`require_stable`), all through the existing negotiation (the Committer and Member also handle the pre-v4/v8 shapes).
+  (`require_stable`; **today** LeaveGroup v5, OffsetCommit and OffsetFetch v9), all through the existing negotiation (the Committer and Member also handle the pre-v4/v8 shapes).
   Subscription blobs are written as consumer protocol v0 and decoded up to v3 (a newer version is read as v3, like
   Java); assignment blobs the same.
 - Assignors are ports of `RangeAssignor` / `RoundRobinAssignor` (4.0.0, no rack awareness; **today** `Range` and
@@ -257,7 +261,9 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
 - Not done at the time: cooperative/sticky assignors (B-19), rack-aware assignment (B-20), pattern subscriptions (B-21),
   KIP-848 (B-18), follower fetching (B-03), LeaveGroup reasons beyond a fixed text (B-29), a per-consumer compression
   registry (B-08). Since then B-08, B-21, B-03 and B-29 are built, the eager sticky assignor of B-19 exists
-  (cooperative-sticky does not), B-20 is built (rack-aware Range and Sticky, PR #59), and B-18 is still not built. **Today** the member's state is a transition table (`Member::TRANSITIONS`, `transition!`) and a `TopicWatch`
+  (cooperative-sticky does not), B-20 is built (rack-aware Range and Sticky, PR #59), and B-18 is still not built. **Since then** cooperative-sticky
+  and incremental rebalancing are built (PR #73, B-19) and KIP-848 phase 1 is built as a second member class,
+  `ConsumerProtocolMember` (PR #77, B-18). **Today** the member's state is a transition table (`Member::TRANSITIONS`, `transition!`) and a `TopicWatch`
   object notices partition-count changes (RECOMMENDATIONS I-H3, I-H1).
 
 ### Milestone 6c notes (processing layer, runner integration)
@@ -297,7 +303,8 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
   tasks children of the calling task (Barrier without a parent), which is why the scheduler outlives the handlers.
 - Not done at the time of 6c (since then TLS/SASL, milestone 8, and a topic `Admin` exist): KIP-848 (B-18),
   cooperative-sticky rebalancing, revokes are eager (B-19), compression gems for snappy/lz4/zstd (B-07), transactions
-  (B-12) and the rest of admin (B-36, B-37).
+  (B-12) and the rest of admin (B-36, B-37). Since then KIP-848 phase 1, cooperative-sticky and transactions phase 1
+  are built (PRs #77, #73, #76) and the compression gems work (B-07).
 
 ### Milestone 8 notes (TLS, SASL, re-authentication)
 
@@ -335,7 +342,7 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
   OAUTHBEARER with the broker's default unsecured JWT validator, mutual TLS, wrong CA, wrong host name, protocol
   mismatches, three or more re-authentications with a 5 s lifetime, ACL denial; see the milestone report for numbers.
 - Not done at the time: GSSAPI (B-31), SASLprep (B-32; since then an opt-in, `sasl: {saslprep: true}`), OAUTHBEARER token acquisition (OIDC) and `sasl_authzid` for OAUTHBEARER
-  (B-33), delegation tokens, TLS context reload, session resumption tuning and per-broker overrides (B-34), compression
+  (B-33; since then built, PR #74: `OAuth::ClientCredentials`, `authzid:`), delegation tokens, TLS context reload, session resumption tuning and per-broker overrides (B-34), compression
   gems (B-07), KIP-848 (B-18).
 
 ## 7. Unverified
@@ -345,5 +352,6 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
 - CRC-32C: resolved with a table-driven slice-by-8 in pure Ruby (`CRC32C.implementation=` can swap in a native one),
   verified against real Kafka 4.0.0 segments (`test/async/kafka/broker_fixtures.rb`). **Today** an installed `digest-crc`
   is picked up automatically and `ASYNC_KAFKA_PURE_CRC32C` keeps pure Ruby (`record_batch/crc32c.rb`).
-- The default `group.version` for KIP-848 on 4.0 brokers (B-45).
+- The default `group.version` for KIP-848 on 4.0 brokers (B-45). **Today** answered from the 4.0.0 container (PR #77):
+  finalized at level 1, `classic,consumer` protocols enabled by default.
 - The kafkajs consumer and the transaction code were not read in full (B-46).
