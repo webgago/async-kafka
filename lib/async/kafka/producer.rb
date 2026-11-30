@@ -88,7 +88,7 @@ module Async
       #                      included; the first attempt always runs, so 0 means a single attempt)
       def initialize(bootstrap_servers: nil, cluster: nil, **options)
         resolved = setup_cluster!("Producer", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
-          options: options, forward: %i[client_id max_in_flight clock random logger])
+          options: options, forward: %i[client_id max_in_flight clock random logger instrumentation])
         @config = Config.from_resolved(resolved)
         @runtime = @config.runtime
         @tracker = @cluster.metadata_tracker
@@ -100,7 +100,7 @@ module Async
           max_records: @config.max_buffered_records, max_bytes: @config.max_buffered_bytes,
           delivery_timeout: @config.delivery_timeout, compression: @config.compression, clock: @config.clock, wake: -> {@dispatcher.wake}, leader_lookup: method(:leader_of),
           on_settled: method(:entry_settled), on_batch_failed: @transaction&.method(:batch_failed),
-          transactional: !@transaction.nil?)
+          transactional: !@transaction.nil?, instrumenter: @runtime.instrumenter)
         @idempotence = Idempotence.new(@config.idempotent).bind(accumulator: @accumulator, cluster: @cluster,
           owner: self, backoff: @config.backoff, on_refresh: ->(topics) {@dispatcher.stale_metadata(topics)},
           known_topics: -> {@known_topics.keys}, on_fatal: method(:fatal!), wake: -> {@dispatcher.wake},

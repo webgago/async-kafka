@@ -31,6 +31,9 @@ module Async
         SERIAL_STEP = 2**32
 
         attr_reader :topic, :partition, :created_at, :bytes, :entries
+        # Produce requests that started to write this batch (what `producer.delivery` reports as attempts).
+        attr_writer :sends
+        def sends = @sends || 0
         attr_accessor :serial, :gap, :attempts, :retry_at, :last_error, :sent_at, :encoded, :producer_id,
           :producer_epoch, :base_sequence,
           :await_epoch

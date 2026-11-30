@@ -6,6 +6,7 @@ require_relative "../../errors"
 require_relative "../../retry"
 require_relative "../../deadline"
 require_relative "../../wakeup"
+require_relative "../../instrumentation"
 require_relative "../../protocol"
 require_relative "../assignors"
 require_relative "settings"
@@ -122,6 +123,7 @@ module Async
             @coordinator = coordinator
             @committer = committer
             @settings = settings
+            @instrumenter = settings.runtime.instrumenter if settings.respond_to?(:runtime)
             @backoff = Retry::Backoff.from(settings)
             @group = group
             @parent = parent
@@ -468,6 +470,9 @@ module Async
             @rejoin_reason = nil
             transition!(:rebalancing)
             lost = reason == :lost
+            instrumenter = @instrumenter
+            @rebalance_started = instrumenter && @clock.call
+            held = instrumenter ? @fetcher.positions.assignment.size : 0
             if cooperative? && !lost
               # incremental: the partitions stay (and keep being fetched) through the rebalance; only those of topics
               # that are no longer subscribed go now, the rest is decided by the new assignment (finish_cooperative)
@@ -476,7 +481,18 @@ module Async
               give_up_assignment(callback: lost ? :on_lost : :on_revoked, commit: !lost && @group.enable_auto_commit)
               reset_identity if lost
             end
+            instrument_rebalance(:revoked, reason, revoked: held - @fetcher.positions.assignment.size) if instrumenter
             join_and_sync
+            instrument_rebalance(:assigned, reason, assigned: @owned.size) if instrumenter
+          end
+
+          # `consumer.rebalance` at the end of each phase: `duration` is the time since the rebalance began.
+          def instrument_rebalance(phase, reason, revoked: 0, assigned: 0)
+            @instrumenter.call(Instrumentation::Events::CONSUMER_REBALANCE, {
+              group_id: @group.group_id, phase: phase, reason: reason, generation: @generation, member_id: @member_id,
+              leader: @leader, cooperative: cooperative?, revoked: revoked, assigned: assigned,
+              duration: @clock.call - @rebalance_started
+            })
           end
 
           # Whether this member runs the cooperative protocol (KIP-429): every configured assignor does. As in Java, one
@@ -793,6 +809,7 @@ module Async
               # generation, which the committer accepts in this state)
               transition!(:rebalancing)
               give_up_partitions(revoked, callback: :on_revoked, commit: @group.enable_auto_commit)
+              instrument_rebalance(:revoked, :rebalance, revoked: revoked.size) if @instrumenter
               return if membership_lost? # the rebalance that follows runs on_lost for what is left
               transition!(:stable)
             end

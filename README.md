@@ -73,6 +73,7 @@ Using it:
 
 Operating it:
 
+- [Instrumentation and metrics](docs/metrics.md): events for requests, batches, fetches, commits, rebalances and handlers, and an in-memory `Metrics` to export.
 - [Errors](docs/errors.md): which classes the library raises and which ones to retry.
 - [Security](docs/SECURITY.md): connect with TLS and SASL.
 - [Options](docs/OPTIONS.md): every option with its default, unit and Java equivalent.
@@ -87,8 +88,8 @@ Reference:
 ## Status
 
 This is work in progress; the internal notes (current status, backlog, design plan) are indexed in
-[`docs/dev/`](docs/dev/README.md). Not supported yet: the new group protocol
-(KIP-848) and GSSAPI/Kerberos.
+[`docs/dev/`](docs/dev/README.md). Not supported yet: GSSAPI/Kerberos. The new group protocol
+(KIP-848) is an experiment (`group_protocol: :consumer`, see [Consumer groups](docs/consumer-groups.md)).
 
 ## Contributing
 

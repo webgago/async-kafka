@@ -17,7 +17,7 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 - Options marked "test hook" (`clock:`, `random:`, `owner_check_interval:`, `logger:`, `parent:`) are
   `@api private`: they exist for the test suite, are not listed in the tables and may change without notice.
   They are listed under each table.
-- A client builds one runtime (`logger:`, `clock:`, `random:`) and passes it to everything it creates, the `Cluster` it
+- A client builds one runtime (`logger:`, `clock:`, `random:`, `instrumentation:`) and passes it to everything it creates, the `Cluster` it
   builds included. With a shared `cluster:`, the client's own runtime serves the client's components (accumulator,
   fetcher, group member, ...), while the connections, metadata tracker and metadata ages of that cluster keep the
   runtime the cluster was created with.
@@ -53,6 +53,7 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 | `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay between retries (jittered, exponential up to retry_backoff_max) |
 | `retry_backoff_max` | 1.0 | seconds | retry.backoff.max.ms | largest delay between retries |
 | `metadata_wait` | 60 | seconds | max.block.ms (Java also uses it for the metadata wait) | how long `produce` waits for the metadata of a topic it has not seen yet (the first attempt always runs, so 0 means a single attempt) |
+| `instrumentation` | nil | callable |  | receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); nil (the default) costs nothing; see docs/metrics.md |
 
 Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`.
 
@@ -81,12 +82,15 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`
 | `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay between retries (jittered, exponential up to retry_backoff_max) |
 | `retry_backoff_max` | 1.0 | seconds | retry.backoff.max.ms | largest delay between retries |
 | `metadata_wait` | 60 | seconds |  | seconds a partition may stay without a leader (or its topic be unknown) before poll raises UnknownTopicOrPartition / LeaderNotAvailable for it |
+| `instrumentation` | nil | callable |  | receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); nil (the default) costs nothing; see docs/metrics.md |
 
 ### Groups
 
 | Option | Default | Unit | Java | Description |
 |---|---|---|---|---|
 | `group_id` | nil | string | group.id | enables `subscribe`, and `commit` / `committed` (also with `assign`) |
+| `group_protocol` | :classic | :classic or :consumer | group.protocol | the group membership protocol: :classic (JoinGroup/SyncGroup, client-side assignors) or :consumer, the next-generation protocol of KIP-848 (ConsumerGroupHeartbeat, broker-side assignment, incremental rebalancing; experimental, needs Kafka 4.0+ with the protocol enabled). With :consumer the broker decides the assignment, the session timeout and the heartbeat interval: partition_assignors must stay unset, heartbeat_interval only paces the first heartbeat, and session_timeout only bounds how long the client waits for an answer before it treats the membership as lost |
+| `group_remote_assignor` | nil | string or nil | group.remote.assignor | with group_protocol: :consumer, the name of the broker-side assignor ("uniform" or "range"; nil: the broker's default, uniform) |
 | `group_instance_id` | nil | string | group.instance.id | static membership: restarting with the same id within session_timeout keeps the partitions without a rebalance |
 | `session_timeout` | 45 | seconds | session.timeout.ms | seconds without a heartbeat after which the broker drops the member |
 | `heartbeat_interval` | 3 | seconds | heartbeat.interval.ms | seconds between heartbeats; must be below session_timeout |
@@ -125,6 +129,7 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`
 | `on_lost` | nil | callable |  | called when the membership was lost, after the processor's own work |
 | `key_deserializer` | nil | callable |  | applied to message keys (see Consumer) |
 | `value_deserializer` | nil | callable |  | applied to message values (see Consumer) |
+| `instrumentation` | nil | callable |  | receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); nil (the default) costs nothing; see docs/metrics.md |
 
 Test hooks (`@api private`): `logger`, `clock`, `random`.
 
@@ -139,6 +144,7 @@ Test hooks (`@api private`): `logger`, `clock`, `random`.
 | `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay before the coordinator of a group is looked up again (jittered, exponential up to retry_backoff_max) |
 | `retry_backoff_max` | 1.0 | seconds | retry.backoff.max.ms | largest delay between retries |
 | `metadata_wait` | 30 | seconds |  | how long `create_topic`, `delete_topic` and `create_partitions` wait for the change to show in the metadata; the call then fails with the topic's own error |
+| `instrumentation` | nil | callable |  | receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); nil (the default) costs nothing; see docs/metrics.md |
 
 Test hooks (`@api private`): `clock`, `random`, `logger`.
 
@@ -160,6 +166,7 @@ Test hooks (`@api private`): `clock`, `random`, `logger`.
 | `security_protocol` | nil |  | security.protocol | :plaintext, :ssl, :sasl_plaintext or :sasl_ssl (see Security) |
 | `ssl` | nil |  |  | Hash of TLS options (see Security) |
 | `sasl` | nil |  |  | Hash of SASL options (see Security) |
+| `instrumentation` | nil | callable |  | receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); nil (the default) costs nothing; see docs/metrics.md |
 
 Test hooks (`@api private`): `parent`, `clock`, `random`, `logger`.
 

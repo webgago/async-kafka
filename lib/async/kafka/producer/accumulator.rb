@@ -7,6 +7,7 @@ require_relative "../waiting"
 require_relative "batch"
 require_relative "timer_heap"
 require_relative "../errors"
+require_relative "../instrumentation"
 
 module Async
   module Kafka
@@ -52,7 +53,8 @@ module Async
         # `leader_lookup` (->(topic, partition) { node_id or nil }) and `on_settled` (->(entry) {}) are
         # collaborators from the producer; `wake` is called when a sender should look again.
         def initialize(max_batch_bytes:, linger:, max_records:, max_bytes:, delivery_timeout:, compression:,
-          clock:, wake:, leader_lookup:, on_settled: nil, on_batch_failed: nil, transactional: false)
+          clock:, wake:, leader_lookup:, on_settled: nil, on_batch_failed: nil, transactional: false,
+          instrumenter: nil)
           @max_batch_bytes = max_batch_bytes
           @linger = linger
           @max_records = max_records
@@ -66,6 +68,7 @@ module Async
           # ->(error) a batch settled with an error (a transactional producer turns it into an abortable error)
           @on_batch_failed = on_batch_failed
           @transactional = transactional
+          @instrumenter = instrumenter
           @queues = {}
           # Queues without a leader (an ordered set), so a wakeup does not look at all the others.
           @unled = {}
@@ -113,14 +116,32 @@ module Async
         def reserve(size, max_block: nil)
           deadline = max_block && @clock.call + max_block
           if over_limit?(size)
-            # The block runs before every wait: it raises when the producer stopped accepting records.
-            Waiting.wait(@space, deadline && deadline - @clock.call) {yield; !over_limit?(size)} or
-              raise BufferFullError, buffer_full_message(max_block)
+            waited_from = @instrumenter && @clock.call
+            admitted = false
+            failure = nil
+            begin
+              # The block runs before every wait: it raises when the producer stopped accepting records.
+              admitted = Waiting.wait(@space, deadline && deadline - @clock.call) {yield; !over_limit?(size)}
+              raise BufferFullError, buffer_full_message(max_block) unless admitted
+            rescue Exception => e # rubocop:disable Lint/RescueException
+              failure = e
+              raise
+            ensure
+              instrument_wait(waited_from, admitted, failure) if waited_from
+            end
           end
           yield
           @buffered_records += 1
           @buffered_bytes += size
         end
+
+        def instrument_wait(started, admitted, error)
+          @instrumenter.call(Instrumentation::Events::PRODUCER_BUFFER_WAIT, {
+            wait: @clock.call - started, admitted: admitted, buffered_records: @buffered_records,
+            buffered_bytes: @buffered_bytes, error: error&.class&.name
+          })
+        end
+        private :instrument_wait
 
         # Gives a claim back (the record never made it into the buffer).
         def release(size)
@@ -423,15 +444,27 @@ module Async
         # entry index to a DeliveryReport; otherwise every record fails with a copy of `error`.
         def settle_batch(batch, error: nil)
           @on_batch_failed&.call(error) if error
+          count = 0
           batch.entries.each_with_index do |entry, index|
             report = error ? nil : yield(entry, index)
             settled = entry.handle.settle(report: report, error: error && copy_of(error))
             next unless settled
+            count += 1
             entry_settled(entry)
           end
+          instrument_delivery(batch, count, error) if @instrumenter
           @space.signal
           @settled.signal
         end
+
+        def instrument_delivery(batch, count, error)
+          @instrumenter.call(Instrumentation::Events::PRODUCER_DELIVERY, {
+            topic: batch.topic, partition: batch.partition, succeeded: error ? 0 : count, failed: error ? count : 0,
+            error: error&.class&.name, error_code: error.respond_to?(:code) ? error.code : nil,
+            attempts: batch.sends
+          })
+        end
+        private :instrument_delivery
 
         # Forgets a settled record. Its buffer room is freed here, unless `on_settled` returns true: the owner
         # then keeps the room reserved and gives it back with `release` (the producer does this for a record

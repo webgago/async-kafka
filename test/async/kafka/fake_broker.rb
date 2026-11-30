@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "socket"
+require "digest"
 require "openssl"
 require "async"
 require "async/kafka"
@@ -456,7 +457,7 @@ class FakeBroker
           Messages::MetadataResponse::MetadataResponsePartition.new(partition_index: i, leader_id: leader,
             error_code: leader.negative? ? 5 : 0, leader_epoch: @directory.log(name, i).leader_epoch, replica_nodes: [leader], isr_nodes: [leader])
         end
-        Messages::MetadataResponse::MetadataResponseTopic.new(name: name, topic_id: ("\x01" * 16).b,
+        Messages::MetadataResponse::MetadataResponseTopic.new(name: name, topic_id: Digest::MD5.digest(name),
           is_internal: @directory.internal_topics.include?(name), partitions: partitions)
       end
     end

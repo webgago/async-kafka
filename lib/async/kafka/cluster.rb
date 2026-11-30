@@ -55,7 +55,7 @@ module Async
         schema.option :sasl, default: nil, doc: "Hash of SASL options (see Security)"
         schema.option :parent, default: nil, api_private: true, default_label: "the creating task",
           doc: "the task that owns the connection reader fibers"
-        schema.import Options::COMMON, :clock, :random, :logger
+        schema.import Options::COMMON, :clock, :random, :logger, :instrumentation
       end
 
       # `parent` is the task that owns connection reader fibers (default: the task constructing the cluster).

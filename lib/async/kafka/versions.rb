@@ -9,8 +9,8 @@ module Async
     # This table is the one place to change when a newer version of an API becomes worth using.
     module ClientVersions
       PREFERRED_MAX = {
-        "Metadata" => 12, "Produce" => 11, "Fetch" => 12, "ListOffsets" => 7, "OffsetForLeaderEpoch" => 4, "OffsetCommit" => 8,
-        "OffsetFetch" => 8, "FindCoordinator" => 4, "JoinGroup" => 7, "SyncGroup" => 5, "Heartbeat" => 4,
+        "Metadata" => 12, "Produce" => 11, "Fetch" => 12, "ListOffsets" => 7, "OffsetForLeaderEpoch" => 4, "OffsetCommit" => 9,
+        "OffsetFetch" => 9, "FindCoordinator" => 4, "JoinGroup" => 7, "SyncGroup" => 5, "Heartbeat" => 4,
         "LeaveGroup" => 5, "InitProducerId" => 4, "SaslHandshake" => 1, "SaslAuthenticate" => 2,
         "CreateTopics" => 5, "DeleteTopics" => 6, "DescribeConfigs" => 4, "ApiVersions" => 3,
         # Admin group operations: the newest version that adds something the admin API returns (DescribeGroups v5
@@ -25,7 +25,10 @@ module Async
         # Transactions: the newest versions of the classic protocol (KIP-98 / KIP-890 part 1). AddPartitionsToTxn
         # v4+ is for brokers only; EndTxn v5 and TxnOffsetCommit v5 belong to transaction protocol v2 (KIP-890
         # part 2), which bumps the epoch on every transaction and is not implemented.
-        "AddPartitionsToTxn" => 3, "AddOffsetsToTxn" => 4, "EndTxn" => 4, "TxnOffsetCommit" => 4
+        "AddPartitionsToTxn" => 3, "AddOffsetsToTxn" => 4, "EndTxn" => 4, "TxnOffsetCommit" => 4,
+        # The next-generation consumer group protocol (KIP-848): ConsumerGroupHeartbeat v1 adds the regex
+        # subscription (not used yet); ConsumerGroupDescribe v1 is the newest generated.
+        "ConsumerGroupHeartbeat" => 1, "ConsumerGroupDescribe" => 1
       }.freeze
 
       # Supported version range for an API key.

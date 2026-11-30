@@ -65,6 +65,10 @@ require_relative "incremental_alter_configs_request"
 require_relative "incremental_alter_configs_response"
 require_relative "offset_delete_request"
 require_relative "offset_delete_response"
+require_relative "consumer_group_heartbeat_request"
+require_relative "consumer_group_heartbeat_response"
+require_relative "consumer_group_describe_request"
+require_relative "consumer_group_describe_response"
 
 module Async
   module Kafka
@@ -100,7 +104,9 @@ module Async
           37 => {name: "CreatePartitions", request: CreatePartitionsRequest, response: CreatePartitionsResponse}.freeze,
           42 => {name: "DeleteGroups", request: DeleteGroupsRequest, response: DeleteGroupsResponse}.freeze,
           44 => {name: "IncrementalAlterConfigs", request: IncrementalAlterConfigsRequest, response: IncrementalAlterConfigsResponse}.freeze,
-          47 => {name: "OffsetDelete", request: OffsetDeleteRequest, response: OffsetDeleteResponse}.freeze
+          47 => {name: "OffsetDelete", request: OffsetDeleteRequest, response: OffsetDeleteResponse}.freeze,
+          68 => {name: "ConsumerGroupHeartbeat", request: ConsumerGroupHeartbeatRequest, response: ConsumerGroupHeartbeatResponse}.freeze,
+          69 => {name: "ConsumerGroupDescribe", request: ConsumerGroupDescribeRequest, response: ConsumerGroupDescribeResponse}.freeze
         }.freeze
       end
     end
