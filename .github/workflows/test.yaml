@@ -150,3 +150,27 @@ jobs:
       - name: Stop the broker
         if: always()
         run: docker compose down -v
+
+  # Three brokers and a controller (ports 19092/29092/39092), whose containers the tests stop and start: a runner of its own.
+  cluster:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Start the three-broker cluster
+        run: docker compose -f test/integration/cluster/docker-compose.yml up -d --wait
+      - name: Cluster integration tests
+        run: bundle exec rake test:integration:cluster
+      - name: Broker logs
+        if: failure()
+        run: docker compose -f test/integration/cluster/docker-compose.yml logs --tail 200
+      - name: Stop the cluster
+        if: always()
+        run: docker compose -f test/integration/cluster/docker-compose.yml down -v
