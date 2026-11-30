@@ -21,7 +21,10 @@ docker compose down -v
 
 CI runs these integration tests automatically on pushes to `main` (not on pull requests), against the broker from
 the repo's `docker-compose.yml`, with `KAFKA_CONTAINER` set and the `runner` bundler group enabled; see
-`.github/workflows/test.yaml`.
+`.github/workflows/test.yaml`. The same workflow has three more jobs with the same triggers, each on its own runner
+(so the brokers do not clash on port 9092): `examples` (`rake test:integration:examples` against
+`examples/docker-compose.yml`; locally `EXAMPLES_RUNNER=1` also runs `examples/consume.rb` with async-runner),
+`security` (`security/up.sh` and `rake test:integration:security`) and `restart` (`rake test:integration:restart`).
 
 Any broker works (`KAFKA_BOOTSTRAP=host:port`); the tests create the 3-partition topic `async-kafka-it`
 (`KAFKA_TEST_TOPIC` to rename) themselves and assume the broker advertises `localhost:9092`.
@@ -32,8 +35,11 @@ integration file in its own process with the flag (a restarted broker is awaited
 The consumer group tests (`test/integration/consumer_groups.rb`) compare the group's view with
 `kafka-consumer-groups.sh --describe` and share groups with Kafka's own `kafka-console-consumer.sh`; they need
 `KAFKA_CONTAINER` and a broker with `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000` and
-`KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0` (both are set in `docker-compose.yml`); some of them wait 15 s on
-purpose (a handler much longer than the session timeout).
+`KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0` (both are set in `docker-compose.yml` and in
+`examples/docker-compose.yml`; a broker started from an older copy of the examples file lacks the first one and
+answers `INVALID_SESSION_TIMEOUT` (code 26) to the 3-4 s session timeouts, so recreate it); some of them wait 15 s
+on purpose (a handler much longer than the session timeout). With the examples file the container is
+`async-kafka-examples-kafka-1`, so pass `KAFKA_CONTAINER` explicitly.
 
 The consumer integration tests (`test/integration/consumer.rb`) compare what the consumer returns with the broker's
 `kafka-console-consumer.sh` and `kafka-get-offsets.sh`, generate transactions with `kafka-producer-perf-test.sh` (one

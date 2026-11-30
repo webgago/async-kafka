@@ -258,6 +258,33 @@ module Async
           rekey(queue)
         end
 
+        # The broker rejected an in-flight batch as too large (MESSAGE_TOO_LARGE): puts its two halves back at its
+        # place in send order. Nothing was stored, so with idempotence the halves take over the sequence numbers of
+        # the batch (the first its base, the second the rest): later batches keep theirs and `next_sequence` does
+        # not move. Returns false for a batch of one record, which cannot be split.
+        def split_rejected(batch)
+          return false if batch.size < 2
+          queue = queue_of(batch)
+          inflight_done(batch)
+          halves = [batch, halve(batch)]
+          if batch.sequenced?
+            id, epoch, sequence = batch.producer_id, batch.producer_epoch, batch.base_sequence
+            halves.each do |part|
+              bytes = RecordBatch.build(part.entries.map(&:record), compression: @compression, producer_id: id,
+                producer_epoch: epoch, base_sequence: sequence)
+              part.encode!(bytes, id, epoch, sequence)
+              sequence = Sequence.add(sequence, part.size)
+            end
+          else
+            halves.each(&:drop_encoding!)
+          end
+          halves.each {|part| part.written = false}
+          index = queue.ready.index {|other| other.serial > batch.serial} || queue.ready.size
+          queue.ready.insert(index, *halves)
+          rekey(queue)
+          true
+        end
+
         # Forgets the sequence numbers after a new producer id was installed: every queued batch is encoded
         # again from sequence 0 in its existing order. Only valid when nothing is in flight.
         def reset_sequences
@@ -443,7 +470,7 @@ module Async
             @unled[queue] = true if leader.nil? # a new queue
             return
           end
-          @by_leader[queue.leader].delete(queue) if queue.leader
+          retire_from_leader(queue) if queue.leader
           queue.leader = leader
           if leader
             @by_leader[leader] << queue
@@ -451,6 +478,14 @@ module Async
           else
             @unled[queue] = true
           end
+        end
+
+        # Takes the queue off its leader's list; a leader left without partitions is forgotten (so that its sender
+        # can be retired, see Dispatcher#retire_senders).
+        def retire_from_leader(queue)
+          list = @by_leader[queue.leader]
+          list.delete(queue)
+          @by_leader.delete(queue.leader) if list.empty?
         end
 
         # Brings the queue's entries in the heaps up to date after its open batch or its head changed.
@@ -530,7 +565,7 @@ module Async
               producer_id: identity ? identity.id : -1, producer_epoch: identity ? identity.epoch : -1,
               base_sequence: sequence || -1)
             if bytes.bytesize > @max_batch_bytes && batch.size > 1
-              split(queue, batch)
+              queue.ready.insert(1, halve(batch))
               next
             end
             batch.encode!(bytes, identity&.id, identity&.epoch, sequence)
@@ -539,14 +574,15 @@ module Async
           end
         end
 
-        def split(queue, batch)
+        # Moves the second half of the batch's records into a new batch and returns it.
+        def halve(batch)
           half = (batch.size + 1) / 2
           gap = batch.gap / 2
           second = Batch.new(batch.topic, batch.partition, batch.serial + gap, batch.created_at)
           second.gap = batch.gap = gap
           batch.entries[half..].each {|entry| second.add(entry)}
           batch.entries = batch.entries[0, half]
-          queue.ready.insert(1, second)
+          second
         end
       end
     end

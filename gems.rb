@@ -14,3 +14,11 @@ group :runner, optional: true do
     gem "async-runner", github: "webgago/async-runner"
   end
 end
+
+# Optional compression codecs (lib/async/kafka/record_batch/compression/). They are never runtime dependencies of
+# the gem; applications add the ones they need. They are installed here so the codec tests can run.
+group :development, :test do
+  gem "snappy", "~> 0.5"
+  gem "extlz4", "~> 0.3"
+  gem "zstd-ruby", "~> 2.0"
+end

@@ -21,15 +21,15 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-04 | Fetch v13+ and Produce v12+ (topic ids) | NOT BUILT | Protocol/Fetch |
 | B-05 | A long poll is not interrupted when the assignment changes | PARTIAL | Protocol/Fetch |
 | B-06 | No lag metrics | NOT BUILT | Protocol/Fetch |
-| B-07 | Snappy, LZ4 and ZSTD codecs | NOT BUILT | Protocol/Fetch |
+| B-07 | Snappy, LZ4 and ZSTD codecs | PARTIAL | Protocol/Fetch |
 | B-08 | The consumer always decodes with the default compression registry | PARTIAL | Protocol/Fetch |
 | B-09 | `Cluster#metadata` can still force a full refresh | KNOWN LIMIT | Protocol/Fetch |
 | B-10 | OUT_OF_ORDER_SEQUENCE_NUMBER retry loop | PARTIAL | Producer |
 | B-11 | acks=0 records are lost when the broker rejects the request | KNOWN LIMIT | Producer |
 | B-12 | Producer transactions | NOT BUILT | Producer |
-| B-13 | Broker-side MESSAGE_TOO_LARGE batch splitting | NOT BUILT | Producer |
+| B-13 | Broker-side MESSAGE_TOO_LARGE batch splitting | DONE | Producer |
 | B-14 | Produce response leader hints and adaptive partitioning | NOT BUILT | Producer |
-| B-15 | Retired senders are never removed | PARTIAL | Producer |
+| B-15 | Retired senders are never removed | DONE | Producer |
 | B-16 | `Partitioner::RoundRobin` cursor never shrinks and is not wired in | KNOWN LIMIT | Producer |
 | B-17 | Stale-leader handling was never audited | UNVERIFIED | Producer |
 | B-18 | KIP-848 (new group protocol) | NOT BUILT | Consumer/Groups |
@@ -54,9 +54,9 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-37 | Admin: everything beyond create/list/delete topic | PARTIAL | Admin |
 | B-38 | Admin is outside `ClientLifecycle`, `Options` and `KAFKA_BOOTSTRAP_SERVERS` | DONE | Admin |
 | B-39 | Java option-name accuracy notes in the option schemas | PARTIAL | Docs |
-| B-40 | Examples, security suite and restart suite are not run by CI | KNOWN LIMIT | Tooling/Environment |
+| B-40 | Examples, security suite and restart suite are not run by CI | PARTIAL | Tooling/Environment |
 | B-41 | async-runner 0.2.0 is GitHub-only; no `--commit` CLI flag | KNOWN LIMIT | Tooling/Environment |
-| B-42 | The examples broker is unsuitable for the group integration tests | KNOWN LIMIT | Tooling/Environment |
+| B-42 | The examples broker is unsuitable for the group integration tests | PARTIAL | Tooling/Environment |
 | B-43 | Kafka 3.x was never exercised | UNVERIFIED | Compatibility |
 | B-44 | Snappy Xerial framing and the lz4 gem choice | UNVERIFIED | Compatibility |
 | B-45 | Default `group.version` for KIP-848 on 4.0 brokers | UNVERIFIED | Compatibility |
@@ -132,13 +132,28 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-07. Snappy, LZ4 and ZSTD codecs
 
-- **Status:** NOT BUILT
-- **What:** Only `none` and `gzip` are registered. A user can register other codecs (`Compression.register`) with a gem
-  of their choice; the library ships none and reading a batch with an unregistered codec fails.
-- **Evidence:** `record_batch/compression.rb:100-101` (registry), `:13-25` (registration example), `:34` (`KNOWN_IDS`).
+- **Status:** PARTIAL
+- **What:** Built: `Compression.default` (and `Compression::Registry.standard`) register snappy (id 2), lz4 (id 3) and
+  zstd (id 4). Each codec is optional and lazy: it needs its gem (`snappy`, `extlz4`, `zstd-ruby`), loaded on first use;
+  without the gem the codec raises `Protocol::UnsupportedCompressionError` naming the gem (the producer reports it as a
+  `ConfigError` at start-up, the consumer as a `RecordDecodeError`). None of the gems is a runtime dependency
+  (`async-kafka.gemspec` is unchanged; they are in the `development, test` group of `gems.rb`). Missing: no test ever
+  ran these codecs against a real broker or a batch written by the Java client (see B-44 for what was checked); no
+  integration test; a bare `Registry.new` still has only `none` and `gzip` (call `register_optional_codecs`, or use
+  `Registry.standard`).
+- **Evidence:** `record_batch/compression.rb` (`Registry.standard`, `#register_optional_codecs`, `#id_for`),
+  `record_batch/compression/{optional,snappy_codec,lz4_codec,zstd_codec}.rb`, `test/async/kafka/compression_codecs.rb`.
 - **Origin:** PLAN milestone 8 ("Compression codecs ... remain"), the 2026-11 handoff (section 5.6).
-- **Known / not known:** See B-44 for the unverified framing and gem questions.
-- **Repro:** n/a.
+- **Known / not known:** Known: the gem names and versions below were looked up on rubygems; round trips and
+  size-limit and corruption handling are unit tested. Size limit: snappy refuses a block whose declared size exceeds the
+  limit before inflating, zstd refuses a frame whose header declares too much; lz4 (no declared size to read) and a zstd
+  frame without a declared size are checked only after decompression, so their peak memory is not bounded by
+  `max_decompressed_size`. Not known: behaviour on very large batches (never measured), `extlz4` on platforms without a
+  system `liblz4` (on macOS it was built with `bundle config set --local build.extlz4 --with-opt-dir=$(brew --prefix lz4)`).
+- **Gems (rubygems, 2026-11-29):** `snappy` 0.5.2 (MIT), `extlz4` 0.3.5 (BSD-2-Clause, published 2025-05-27),
+  `zstd-ruby` 2.0.10 (BSD-3-Clause). `extlz4` emits "literal string will be frozen" warnings from its own
+  `lib/extlz4.rb` on Ruby 3.4 when loaded with warnings on; they do not come from async-kafka.
+- **Repro:** `bundle exec sus test/async/kafka/compression_codecs.rb`.
 
 ### B-08. The consumer always decodes with the default compression registry
 
@@ -212,12 +227,16 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-13. Broker-side MESSAGE_TOO_LARGE batch splitting
 
-- **Status:** NOT BUILT
-- **What:** When the broker answers `MESSAGE_TOO_LARGE` (non-retriable) the batch fails with it. The producer only splits
-  a batch on its own when its compressed encoding exceeds `max_batch_bytes` (client side), like Java does for its own
-  estimate, but does not split and resend after the broker's rejection.
-- **Evidence:** `producer/sender.rb:236-257` (no special case for code 10), `errors/codes.rb:27,162`,
-  `producer/accumulator.rb:525-548` (the client-side split).
+- **Status:** DONE
+- **What:** When the broker answers `MESSAGE_TOO_LARGE` (non-retriable) for a batch of two or more records,
+  `Sender#handle_partition` now calls `Accumulator#split_rejected`: the batch is split in half and both halves go back to
+  the head of the partition's queue (a half that is still too large is split again on its next rejection). The rejection
+  does not count as a retry. With idempotence the halves take over the rejected batch's sequence numbers (first half its
+  base sequence, second half the rest), so `next_sequence` and later in-flight batches stay valid. A batch of one record
+  still fails with the broker's error. The client-side split of an oversized compressed batch (`Accumulator#prepare`)
+  is unchanged.
+- **Evidence:** `producer/sender.rb` (`handle_partition`), `producer/accumulator.rb` (`split_rejected`, `halve`); tests in
+  `test/async/kafka/producer_hardening.rb`.
 - **Origin:** PLAN milestone 5 notes ("Not done").
 - **Known / not known:** Not known: how often a real broker rejects a batch the client considered within limits.
 - **Repro:** n/a.
@@ -234,14 +253,15 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-15. Retired senders are never removed
 
-- **Status:** PARTIAL
-- **What:** `Dispatcher#ensure_senders` creates one sender (one fiber) per leader node id and only stops them when the
-  producer stops; a long-running producer on a cluster that keeps replacing broker ids slowly accumulates idle sender
-  fibers. The earlier handoff suggested removing empty leader buckets and stopping senders without partitions or in-flight
-  requests.
-- **Evidence:** `producer/dispatcher.rb:45,95,107,128-131` (`@senders` is only added to at 130).
+- **Status:** DONE
+- **What:** `Dispatcher#retire_senders` (run on every scheduling round) stops and forgets a sender whose broker leads no
+  partition any more and that has no request in flight. `Accumulator` drops a leader's bucket when its last queue leaves
+  it, so `Accumulator#leaders` lists only brokers that lead something. A broker that leads again gets a new sender. The
+  sender's throttle deadline is not carried over to the new one.
+- **Evidence:** `producer/dispatcher.rb` (`retire_senders`), `producer/accumulator.rb` (`retire_from_leader`),
+  `producer/sender.rb` (`idle?`); test in `test/async/kafka/producer_hardening.rb`.
 - **Origin:** the 2026-11 handoff (section 5.3) (a bot comment on PR #5 that was merged unfixed).
-- **Known / not known:** Known: no code removes an entry. Not known: the real-world growth rate.
+- **Known / not known:** n/a.
 - **Repro:** n/a.
 
 ### B-16. `Partitioner::RoundRobin` cursor never shrinks and is not wired in
@@ -545,11 +565,15 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-40. Examples, security suite and restart suite are not run by CI
 
-- **Status:** KNOWN LIMIT
+- **Status:** PARTIAL
 - **What:** CI runs `bundle exec sus` for every push and pull request, and `rake test:integration` on pushes to `main`
   (Ruby 3.3 and 3.4). It does not run `rake test:integration:security`, `rake test:integration:restart` or any script in
   `examples/` (eight numbered scripts, `consume.rb`, `consume_standalone.rb`); the examples were never run against a
   broker as part of an automated check.
+- **Update:** branch `ci-suites` adds the jobs `examples` (new `rake test:integration:examples`, the examples compose
+  file), `security` (`security/up.sh`, `rake test:integration:security`) and `restart` (`rake test:integration:restart`)
+  to `.github/workflows/test.yaml`, on pushes to `main` and manual dispatch, one runner each. Status PARTIAL until they
+  have run green once in CI: they were written and checked by reading only (the YAML parses; nothing was executed).
 - **Evidence:** `.github/workflows/test.yaml:10-21,23-61`; `Rakefile:13,30,39`; `examples/README.md:23-34`.
 - **Origin:** the 2026-11 handoff (sections 5.2 and 5.6).
 - **Known / not known:** Not known: whether all examples still run against 4.0.0 after PRs #20 to #34 (they use `Admin`,
@@ -570,11 +594,14 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-42. The examples broker is unsuitable for the group integration tests
 
-- **Status:** KNOWN LIMIT
+- **Status:** PARTIAL
 - **What:** A broker started from `examples/docker-compose.yml` lacks `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000`, so
   the dead-member test in `consumer_groups.rb` and the two crash tests in `processing.rb` (session timeouts of 3 to
   4 s) fail with `INVALID_SESSION_TIMEOUT`. The root `docker-compose.yml` is the one the tests need.
-- **Evidence:** `docker-compose.yml:21-22`, `examples/docker-compose.yml` (no such setting),
+- **Update:** the file is fixed (a broker created from the old file still fails until recreated): `examples/docker-compose.yml` now sets `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS: 1000` (the examples use
+  a 10 s session timeout, so it changes nothing for them); `docs/TESTING.md` and STATUS section 5 say so. A broker
+  created from the old file must be recreated.
+- **Evidence:** `docker-compose.yml:21-22`, `examples/docker-compose.yml` (no such setting before the fix),
   `test/integration/consumer_groups.rb:385`, `docs/TESTING.md:34-36`.
 - **Origin:** investigation of 2026-11 (INVESTIGATIONS section 3).
 - **Known / not known:** Known and verified with a temporary broker. Not known: the full pass totals on the misconfigured
@@ -597,12 +624,37 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 ### B-44. Snappy Xerial framing and the lz4 gem choice
 
 - **Status:** UNVERIFIED
-- **What:** Kafka's Java client writes snappy with the Xerial `SnappyOutputStream` framing; a snappy codec must add and
-  strip it. It was never checked against a real Xerial payload. Which lz4 gem to use was not decided.
-- **Evidence:** `record_batch/compression.rb:18-21`.
+- **What:** Kafka's Java client writes snappy with the Xerial `SnappyOutputStream` framing; `Compression::SnappyCodec`
+  adds and strips it. The gem for lz4 is `extlz4` (decided with B-07).
+- **Evidence:** `record_batch/compression/snappy_codec.rb`, `record_batch/compression/lz4_codec.rb`,
+  `test/async/kafka/compression_codecs.rb` (describe "snappy Xerial framing" and "lz4 frames as the Java client writes
+  them").
 - **Origin:** PLAN section 7.
-- **Known / not known:** n/a.
-- **Repro:** n/a.
+- **Known / not known:**
+  - Checked against source (read, not run): Kafka 4.0.0 `compress/SnappyCompression.java` uses
+    `org.xerial.snappy.SnappyOutputStream` / `SnappyInputStream`; snappy-java `SnappyCodec.java` (magic
+    `0x82 "SNAPPY" 0x00`, version 1, minimum compatible version 1), `SnappyInputStream.java` (int32 big-endian chunk
+    length then a raw snappy block; a header in the middle of the stream means concatenated streams; input without the
+    magic is read as one raw snappy block). The codec follows that, writes blocks of at most 32 KiB
+    (`SnappyOutputStream` default) and reads concatenated streams and header-less input.
+  - Checked by test: a hand-built Xerial stream (header, two literal-only raw snappy blocks written by hand from the
+    snappy format, so they do not depend on the gem) decodes to the expected bytes; the codec's own output has the
+    Xerial header and length-prefixed blocks and round-trips.
+  - Kafka 4.0.0 LZ4: `compress/Lz4BlockOutputStream.java` writes the standard frame (magic, FLG `0x60`, BD `0x40`, header
+    checksum, size-prefixed independent blocks, end mark, no content checksum); `Lz4BlockInputStream.java` also accepts a
+    content size and content checksum. The "broken" header checksum is used for message format v0 only, so record
+    batches use the standard one. `extlz4` with `checksum: false` writes byte-for-byte the same header (`04 22 4d 18 60
+    40 82`) and decodes a hand-built Java-style frame with a compressed and a stored block (tested). `extlz4` cannot
+    decode a frame with no blocks; the codec special-cases that exact frame.
+  - NOT verified: no payload captured from a real Kafka segment exists for snappy, lz4 or zstd (the fixtures under
+    `test/fixtures/` are `kafka-4.0.0-plain.log` and `kafka-4.0.0-gzip.log` only); the hand-built blobs were written by
+    the same author as the codec, from the documented formats. No snappy-java or lz4-java run, no broker run (Docker
+    and brokers are out of scope for the unit tests). A batch written by the Java client, or one written here and read
+    by it, has not been exercised. Kafka's zstd (zstd-jni streams, usually a frame with no declared content size) was
+    not checked beyond a round trip through the same gem.
+- **Repro:** `bundle exec sus test/async/kafka/compression_codecs.rb`; to close the gap, produce with
+  `compression: :snappy` / `:lz4` / `:zstd` to a 4.0.0 broker and read with the Java console consumer, and the other way
+  round.
 
 ### B-45. Default `group.version` for KIP-848 on 4.0 brokers
 

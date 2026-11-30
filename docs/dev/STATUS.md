@@ -26,10 +26,10 @@ Derived from the code at `07c3069`. Paths are under `lib/async/kafka/` unless th
 | Area | What exists | Where |
 |---|---|---|
 | Protocol | Codecs generated from the Kafka 4.0.0 message JSON for 21 APIs (Produce, Fetch, ListOffsets, Metadata, OffsetCommit, OffsetFetch, FindCoordinator, JoinGroup, Heartbeat, LeaveGroup, SyncGroup, DescribeGroups, ListGroups, SaslHandshake, ApiVersions, CreateTopics, DeleteTopics, InitProducerId, DescribeConfigs, SaslAuthenticate, DeleteGroups) and the two consumer-protocol blobs; header quirks and golden-byte tests; per-broker version choice `min(client preferred max, broker max)` | `protocol/`, `protocol/codegen/apis.rb:9-28`, `versions.rb:11-16` |
-| Record batches | RecordBatch v2 (build, decode, control batches), CRC-32C (pure Ruby slice-by-8, native `digest-crc` picked up when installed, `ASYNC_KAFKA_PURE_CRC32C` forces pure Ruby), gzip built in, plug-in registry for other codecs | `record_batch.rb`, `record_batch/crc32c.rb`, `record_batch/compression.rb:100-101` |
+| Record batches | RecordBatch v2 (build, decode, control batches), CRC-32C (pure Ruby slice-by-8, native `digest-crc` picked up when installed, `ASYNC_KAFKA_PURE_CRC32C` forces pure Ruby), gzip built in, optional snappy / lz4 / zstd codecs (need the `snappy`, `extlz4` or `zstd-ruby` gem; B-07, B-44), plug-in registry for other codecs | `record_batch.rb`, `record_batch/crc32c.rb`, `record_batch/compression.rb:100-101` |
 | Connection | Pipelined requests (`max_in_flight`), one reader fiber and writes serialised by a mutex, per-request deadlines, ApiVersions with the v0 fallback, pool keyed by node and purpose (`normal`, `fetch`, `produce`, `group`), TLS, SASL PLAIN / SCRAM-SHA-256 / SCRAM-SHA-512 / OAUTHBEARER, in-place re-authentication (KIP-368) through `Connection::ReauthGate` | `connection.rb`, `connection/reauth_gate.rb`, `connection_pool.rb`, `security.rb`, `security/` |
 | Cluster | Metadata cache with per-topic freshness; `Cluster::MetadataTracker` (one coalescing refresher, epochs, backoff); the one-flight primitive `SingleFlight` | `cluster.rb`, `cluster/metadata_tracker.rb`, `single_flight.rb` |
-| Producer | Bounded accumulator with linger, Java-compatible Murmur2 partitioner plus sticky partitioning for keyless records, idempotence by default (producer id, per-partition sequences, reset on sequence errors), `acks` 0/1/all, retries bounded by `delivery_timeout`, one sender fiber per leader, client-side batch splitting when a compressed batch exceeds the limit, delivery handles, bounded callback queue, `produce_many`, serializers | `producer.rb`, `producer/` (`Config`, `RecordInput`, `Lifecycle`, `Dispatcher`, `Sender`, `Idempotence`, `Accumulator`, `Batch`, `TimerHeap`, `delivery.rb`), `partitioner.rb` |
+| Producer | Bounded accumulator with linger, Java-compatible Murmur2 partitioner plus sticky partitioning for keyless records, idempotence by default (producer id, per-partition sequences, reset on sequence errors), `acks` 0/1/all, retries bounded by `delivery_timeout`, one sender fiber per leader (retired when the broker leads nothing and has nothing in flight), batch splitting on the client when a compressed batch exceeds the limit and after a broker's MESSAGE_TOO_LARGE (B-13, B-15 resolved), delivery handles, bounded callback queue, `produce_many`, serializers | `producer.rb`, `producer/` (`Config`, `RecordInput`, `Lifecycle`, `Dispatcher`, `Sender`, `Idempotence`, `Accumulator`, `Batch`, `TimerHeap`, `delivery.rb`), `partitioner.rb` |
 | Consumer | Manual assignment and classic (eager) consumer groups: Range and RoundRobin assignors, static membership, heartbeat fiber, auto and manual commits, `read_committed`, `offsets_for_times`, pause/resume, seek, per-partition state with tokens against late responses | `consumer.rb`, `consumer/` (`Fetcher`, `BrokerFetcher`, `Positions`, `PartitionBuffer`, `FetchParser`, `Offsets`, `Config`, `assignors.rb`), `consumer/group/` (`Coordinator`, `Committer`, `Heartbeat`, `Member`, `TopicWatch`, `CommitHandle`, `Settings`) |
 | Processing | `Async::Kafka.consume` / `Processor`: handler per message, `commit:` `:batch` (default) or `:message`, `ordering:` `:partition` (default), `:key` or `:none`, backpressure, `on_error:`, graceful stop, stats | `processor.rb:110`, `processing/` |
 | async-runner | `consume` helper in the runner DSL, `kafka_defaults`, `ASYNC_KAFKA_COMMIT` | `runner.rb:55` |
@@ -42,7 +42,7 @@ Each line was re-checked with a search of `lib/` at `07c3069`; the ids point to 
 
 | Not built | Evidence | Backlog |
 |---|---|---|
-| Snappy, LZ4 and ZSTD codecs (only the registry; `none` and `gzip` are registered) | `record_batch/compression.rb:100-101` | B-07 |
+| Snappy, LZ4 and ZSTD codecs verified against a real broker or Java client (the codecs exist and are unit tested; B-44 lists what was and was not verified) | `record_batch/compression/` | B-07, B-44 |
 | KIP-848 (new group protocol): no `ConsumerGroupHeartbeat` message is generated, the only mention is an error-code text | `protocol/codegen/apis.rb:9-28`, `errors/codes.rb:130` | B-18 |
 | Sticky and cooperative-sticky assignors (only `Range` and `RoundRobin`; revokes are eager) | `consumer/assignors.rb:43,66` | B-19 |
 | Rack-aware assignment (`rack_id` is carried in the member record but unused) | `consumer/assignors.rb:22-24` | B-20 |
@@ -51,7 +51,6 @@ Each line was re-checked with a search of `lib/` at `07c3069`; the ids point to 
 | GSSAPI/Kerberos (refused with a message), SASLprep, OIDC token acquisition (the OAUTHBEARER token is a user callable) | `security/sasl.rb:13,109`, `security/sasl/scram.rb` (comment on SASLprep), `security/sasl.rb:49` | B-31, B-32, B-33 |
 | Admin: no alter/incremental configs, partition changes, ACLs, group offset operations or transactions (create/list/delete topic, group list/describe/delete and `describe_configs` exist) | `admin.rb:105-206`, `protocol/codegen/apis.rb:9-28` | B-37 |
 | Fetch sessions, KIP-320 truncation detection, follower fetching, fetch v13+, lag metrics, interrupting a long poll when the assignment changes | `consumer/broker_fetcher.rb:93,100,105-106`, `versions.rb:12` | B-01 to B-06 |
-| Broker-side `MESSAGE_TOO_LARGE` batch splitting (a rejected batch fails; only a client-side split of an oversized compressed batch exists) | `producer/accumulator.rb:525-533,542`, no handling of the code in `producer/sender.rb` | B-13 |
 | Kafka 3.x was never exercised (CI and the codegen use 4.0.0 only) | `docker-compose.yml:6`, `protocol/codegen/apis.rb:34` | B-43 |
 
 ## 4. Repository and documentation layout
@@ -145,15 +144,16 @@ docker compose down -v
 | For | the integration tests | the examples |
 | Project name | none (taken from the directory) | `name: async-kafka-examples` |
 | Port | `9092:9092` | `127.0.0.1:${KAFKA_PORT:-9092}` |
-| `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS` | `1000` (line 22) | not set (Kafka 4.0 default 6000) |
+| `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS` | `1000` (line 22) | `1000` (B-42 fix) |
 | `KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS` | `0` | `0` |
 | `KAFKA_NUM_PARTITIONS` | not set | `3` |
 | Healthcheck | none | yes |
 | Container for `docker exec` | `docker compose ps -q kafka` | `async-kafka-examples-kafka-1` (rake does not auto-discover it) |
 
-Do not run the consumer-group and processing integration tests against a broker started from the examples file: the
-dead-member test in `test/integration/consumer_groups.rb` and the two crash tests in `test/integration/processing.rb`
-use session timeouts of 3 to 4 s, which that broker rejects with `INVALID_SESSION_TIMEOUT` (code 26). Details, the
+The examples file now sets the minimum session timeout too (B-42), so the group and processing integration tests also
+work against it (pass `KAFKA_CONTAINER=async-kafka-examples-kafka-1`). A broker started from an older copy of the file
+rejects the dead-member test in `test/integration/consumer_groups.rb` and the two crash tests in
+`test/integration/processing.rb` (session timeouts of 3 to 4 s) with `INVALID_SESSION_TIMEOUT` (code 26): recreate it. Details, the
 verification and the fix in [`INVESTIGATIONS.md`](INVESTIGATIONS.md#3-shared-local-broker-configuration).
 
 ### CI
@@ -161,8 +161,10 @@ verification and the fix in [`INVESTIGATIONS.md`](INVESTIGATIONS.md#3-shared-loc
 `.github/workflows/test.yaml`: the `test` job runs `bundle exec sus` on Ruby 3.3 and 3.4 for every push to `main`,
 every pull request and manual dispatch. The `integration` job runs only on pushes to `main` and manual dispatch
 (Ruby 3.3 and 3.4, `BUNDLE_WITH=runner`, `LANG=C.UTF-8`): it starts the root compose broker, waits up to 90 s for it and
-runs `KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration`. The security and restart
-suites and the examples are not run by CI. The results of CI runs are not visible from the repository.
+runs `KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration`. The `examples`, `security` and `restart` jobs
+(same triggers as `integration`, one runner each) run `rake test:integration:examples` against the examples compose
+file, `test/integration/security/up.sh` plus `rake test:integration:security`, and `rake test:integration:restart`
+(B-40; first run of these jobs not yet seen). The results of CI runs are not visible from the repository.
 
 ### Environment variables
 

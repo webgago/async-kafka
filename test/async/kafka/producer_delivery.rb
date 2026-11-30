@@ -329,15 +329,15 @@ describe "Async::Kafka::Producer delivery" do
       end
     end
 
-    it "surfaces a broker MESSAGE_TOO_LARGE for every record of the batch, each with its own error" do
+    it "splits a batch the broker keeps rejecting as MESSAGE_TOO_LARGE down to single records, each failing with its own error" do
       pt_run(topics: {"t" => 1}, linger: 0.05, idempotent: false) do |producer, broker|
-        pt_script(broker, pt_fail(10))
+        broker.produce_hook = ->(_call) {pt_fail(10)}
         handles = 3.times.map {|i| producer.produce("t", "v#{i}")}
         errors = pt_wait_all(handles)
         expect(errors.map(&:class).uniq).to be == [PK::Errors::MessageTooLarge]
         expect(errors.map(&:object_id).uniq.size).to be == 3
-        expect(errors.first.message).to be(:include?, "t-0 (3 records)")
-        expect(broker.produce_calls.size).to be == 1
+        expect(errors.first.message).to be(:include?, "t-0 (1 records)")
+        expect(broker.produce_calls.size).to be > 1
       end
     end
 
