@@ -54,8 +54,10 @@ module Async
         # collaborators from the producer; `wake` is called when a sender should look again.
         def initialize(max_batch_bytes:, linger:, max_records:, max_bytes:, delivery_timeout:, compression:,
           clock:, wake:, leader_lookup:, on_settled: nil, on_batch_failed: nil, transactional: false,
-          instrumenter: nil)
+          instrumenter: nil, availability_timeout: 0)
           @max_batch_bytes = max_batch_bytes
+          @availability_timeout = availability_timeout
+          @node_stall = {} # node id => since when it has had batches queued that no drain took (availability_timeout only)
           @linger = linger
           @max_records = max_records
           @max_bytes = max_bytes
@@ -177,6 +179,28 @@ module Async
           end
         end
 
+        # Adaptive partitioning (KIP-794, the stats the Java client's RecordAccumulator#partitionReady builds): {partition =>
+        # batches queued, not yet sent} for the `available` partitions of `topic` (an Array), leaving out those whose broker has
+        # not taken a batch for `availability_timeout`. nil when the logic does not apply: fewer than two partitions, no
+        # queue yet for some partition (so it could never be picked), none left, or every partition has the same load and
+        # none was left out (then the caller's uniform choice is as good).
+        def load_of(topic, partition_count, available, now)
+          return nil if partition_count < 2 || @topic_queues[topic] < partition_count
+          excluded = false
+          sizes = {}
+          available.each do |partition|
+            queue = @queues[[topic, partition]] or return nil
+            if stalled?(queue.leader, now)
+              excluded = true
+              next
+            end
+            sizes[partition] = queue.ready.size + (queue.open.nil? || queue.open.empty? ? 0 : 1)
+          end
+          return nil if sizes.empty?
+          return nil if !excluded && sizes.size == partition_count && sizes.each_value.uniq.size == 1
+          sizes
+        end
+
         # ---- appending ----
 
         # Adds a record (whose room was reserved) to its partition's open batch.
@@ -264,8 +288,26 @@ module Async
             taken << batch
           end
           queues.rotate! unless queues.empty? # do not always start with the same partition
+          note_drain(node_id, queues, now, !taken.empty?) if @availability_timeout.positive?
           taken
         end
+
+        # The broker is stalled (for adaptive partitioning) once it has had batches queued for `availability_timeout`
+        # without a drain taking any (Java: NodeLatencyStats, readyTime - drainTime). The wait begins when a batch is sealed.
+        def stalled?(node, now)
+          return false unless @availability_timeout.positive? && node
+          since = @node_stall[node]
+          !since.nil? && now - since > @availability_timeout
+        end
+
+        def note_drain(node_id, queues, now, drained)
+          if queues.all? {|queue| queue.ready.empty?}
+            @node_stall.delete(node_id) # nothing sealed waits (an open batch is only lingering): the wait starts again with the next one
+          elsif drained
+            @node_stall[node_id] = now
+          end
+        end
+        private :note_drain
 
         # The batch (just requeued after a stale-leader error) is not sent again before the metadata round `epoch` has
         # completed (see #release_held), or it runs out of its delivery_timeout.
@@ -643,6 +685,7 @@ module Async
           batch = queue.open or return
           queue.open = nil
           queue.ready << batch
+          @node_stall[queue.leader] ||= @clock.call if queue.leader && @availability_timeout.positive?
           rekey(queue)
           sticky = @sticky[batch.topic]
           sticky.open = false if sticky && sticky.partition == batch.partition
