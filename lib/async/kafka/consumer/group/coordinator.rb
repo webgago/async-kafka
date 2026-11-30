@@ -34,6 +34,7 @@ module Async
           FENCED_MEMBER_EPOCH = Errors::Code::FENCED_MEMBER_EPOCH
           UNRELEASED_INSTANCE_ID = Errors::Code::UNRELEASED_INSTANCE_ID
           UNSUPPORTED_ASSIGNOR = Errors::Code::UNSUPPORTED_ASSIGNOR
+          INVALID_REGULAR_EXPRESSION = Errors::Code::INVALID_REGULAR_EXPRESSION
           STALE_MEMBER_EPOCH = Errors::Code::STALE_MEMBER_EPOCH
 
           def self.fence_message(group_id, instance_id)
@@ -80,11 +81,12 @@ module Async
           def known? = !@node_id.nil?
 
           # The coordinator's node id, looking it up if needed. `attempts` (nil: until it works) and `deadline`
-          # (seconds) bound the lookup.
-          def ensure!(attempts: nil, deadline: nil)
+          # (seconds) bound the lookup. `abandon` (a callable, e.g. "the consumer closed") ends the lookup with its
+          # last error as soon as it answers true, instead of redialling until the deadline.
+          def ensure!(attempts: nil, deadline: nil, abandon: nil)
             return @node_id if @node_id
             return wait_for(@flight, deadline) if @flight
-            lookup(attempts, deadline)
+            lookup(attempts, deadline, abandon)
           end
 
           # Forget the coordinator (if it is still `node_id`) so the next call looks it up again.
@@ -102,9 +104,13 @@ module Async
 
           # The version the coordinator's broker speaks for `request_class`. The checkout (dial, ApiVersions) is
           # bounded by `budget` seconds when given.
-          def version_for(request_class, budget: nil)
-            Deadline.within(budget, "negotiating the version with the coordinator of #{@what} " \
-              "exceeded #{budget}s") {connection.version_for(request_class)}
+          def version_for(request_class, budget: nil, cap: nil)
+            negotiating(budget) {|conn| conn.version_for(request_class, cap: cap)}
+          end
+
+          # The BrokerVersions (API ranges and finalized features) of the coordinator's broker.
+          def broker_versions(budget: nil)
+            negotiating(budget, &:broker_versions)
           end
 
           # Sends `message` to the coordinator (which must be known). Transport failures forget the coordinator.
@@ -132,6 +138,17 @@ module Async
 
           private
 
+          # Dials the coordinator (bounded by `budget`) and yields its connection. A transport failure forgets the
+          # coordinator, like a failed request does, so the retry looks it up again instead of dialing a dead node.
+          def negotiating(budget)
+            node = @node_id
+            Deadline.within(budget, "negotiating the version with the coordinator of #{@what} " \
+              "exceeded #{budget}s") {yield connection}
+          rescue ConnectionError, NoBrokerAvailableError
+            invalidate!(node)
+            raise
+          end
+
           # Joins a lookup another fiber started (which may retry for much longer than `deadline` allows).
           def wait_for(flight, deadline)
             flight.wait(deadline) do
@@ -150,14 +167,14 @@ module Async
             end
           end
 
-          def lookup(attempts, deadline)
+          def lookup(attempts, deadline, abandon = nil)
             flight = @flight = SingleFlight.new
             done = false
             limit = deadline && Deadline.now + deadline # real time, for the checkouts and requests of find_once
             # The retry loop compares its deadline with the settings clock (injectable), so it gets one on that clock.
             loop_limit = deadline && @settings.clock.call + deadline
             begin
-              node = Retry.until_deadline(loop_limit, backoff: Retry::Backoff.from(@settings), classify: lookup_classifier(attempts),
+              node = Retry.until_deadline(loop_limit, backoff: Retry::Backoff.from(@settings), classify: lookup_classifier(attempts, abandon),
                 clock: @settings.clock,
                 on_retry: ->(error, attempt, delay) {lookup_retry(error, attempt, delay, limit)}) {find_once(limit)}
               @node_id = node
@@ -177,10 +194,11 @@ module Async
 
           # Which lookup failures are tried again: the broker's retriable answers, and (the lookup is idempotent)
           # connection failures after the request was sent. Anything else is raised as it is, as is the failure of the
-          # last of `attempts` attempts (nil: no limit).
-          def lookup_classifier(attempts)
+          # last of `attempts` attempts (nil: no limit), and any failure once `abandon` says so.
+          def lookup_classifier(attempts, abandon = nil)
             lambda do |error, attempt|
               return :raise if attempts && attempt >= attempts
+              return :raise if abandon&.call
               retry_worthy = error.respond_to?(:retriable?) && error.retriable? ||
                 error.respond_to?(:maybe_delivered?) && error.maybe_delivered?
               retry_worthy ? :retry : :raise

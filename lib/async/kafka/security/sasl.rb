@@ -18,7 +18,7 @@ module Async
           plain: "PLAIN", scram_sha_256: "SCRAM-SHA-256", scram_sha_512: "SCRAM-SHA-512", oauthbearer: "OAUTHBEARER"
         }.freeze
         KEYS = %i[mechanism username password authzid token extensions scram_min_iterations scram_max_iterations
-          saslprep].freeze
+          saslprep tokenauth].freeze
         DEFAULT_SCRAM_MIN_ITERATIONS = 4096
         DEFAULT_SCRAM_MAX_ITERATIONS = 1_000_000
         MAX_SCRAM_ITERATIONS = 2**31 - 1 # what OpenSSL's PBKDF2 accepts
@@ -63,14 +63,18 @@ module Async
         # extensions::  OAUTHBEARER extensions (Hash), merged with those of a returned Token
         # saslprep::    SCRAM: prepare the user name and password with SASLprep (RFC 4013) before use (default false:
         #               the raw UTF-8 bytes, exactly as Kafka's Java client and kafka-configs do)
+        # tokenauth::   SCRAM: authenticate with a delegation token (KIP-48): username is the token id, password the
+        #               token's HMAC in Base64 (Admin::DelegationToken#password), and the client-first message carries
+        #               the `tokenauth=true` extension (default false)
         # scram_min_iterations::  refuse a SCRAM server that asks for fewer PBKDF2 iterations (default 4096)
         # scram_max_iterations::  refuse one that asks for more (default 1_000_000, at most 2**31-1): the derivation
         #                         blocks the whole process, so a hostile or misconfigured server could stall it
         class Config
-          attr_reader :mechanism, :username, :authzid, :extensions, :scram_min_iterations, :scram_max_iterations, :saslprep
+          attr_reader :mechanism, :username, :authzid, :extensions, :scram_min_iterations, :scram_max_iterations, :saslprep,
+            :tokenauth
 
           def initialize(mechanism: nil, username: nil, password: nil, authzid: nil, token: nil, extensions: {},
-            scram_min_iterations: DEFAULT_SCRAM_MIN_ITERATIONS, scram_max_iterations: DEFAULT_SCRAM_MAX_ITERATIONS, saslprep: false)
+            scram_min_iterations: DEFAULT_SCRAM_MIN_ITERATIONS, scram_max_iterations: DEFAULT_SCRAM_MAX_ITERATIONS, saslprep: false, tokenauth: false)
             @mechanism = normalize(mechanism)
             @username = username && Sasl.utf8(username, "username").freeze
             @authzid = authzid && Sasl.utf8(authzid, "authzid").freeze
@@ -81,6 +85,7 @@ module Async
             @scram_min_iterations = scram_min_iterations
             @scram_max_iterations = scram_max_iterations
             @saslprep = saslprep
+            @tokenauth = tokenauth
             validate
             prepare_scram_credentials
             freeze
@@ -124,6 +129,7 @@ module Async
             fields << "authzid=#{@authzid.inspect}" if @authzid
             fields << "token=#{Secret::MASK}" if @token
             fields << "extensions=#{@extensions.keys.inspect}" unless @extensions.empty?
+            fields << "tokenauth=true" if @tokenauth
             "#<#{self.class.name} #{fields.join(" ")}>"
           end
 
@@ -171,6 +177,8 @@ module Async
               raise ConfigError, "sasl: token: only applies to OAUTHBEARER" if @token
               raise ConfigError, "sasl: extensions: only apply to OAUTHBEARER" unless @extensions.empty?
             end
+            raise ConfigError, "sasl: tokenauth must be true or false" unless [true, false].include?(@tokenauth)
+            raise ConfigError, "sasl: tokenauth only applies to the SCRAM mechanisms" if @tokenauth && !scram?
             raise ConfigError, "sasl: saslprep must be true or false" unless [true, false].include?(@saslprep)
             raise ConfigError, "sasl: saslprep only applies to the SCRAM mechanisms" if @saslprep && !scram?
             if !scram? && @scram_min_iterations != DEFAULT_SCRAM_MIN_ITERATIONS

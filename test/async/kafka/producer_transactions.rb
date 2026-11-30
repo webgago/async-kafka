@@ -8,6 +8,11 @@ def tx_run(topics: {"t" => 2}, **options, &block)
   pt_run(topics: topics, transactional_id: "tx-1", **options, &block)
 end
 
+# The same against a fake broker that finalized transaction.version 2 (transaction protocol v2, KIP-890 part 2).
+def tx2_run(topics: {"t" => 2}, **options, &block)
+  pt_run(topics: topics, transactional_id: "tx-1", fake: {transaction_version: 2}, **options, &block)
+end
+
 def tx_visible(broker, topic = "t", partition = 0, committed: true)
   broker.directory.visible_records(topic, partition, committed: committed).map(&:value)
 end
@@ -625,6 +630,261 @@ describe "Async::Kafka::Producer transactions" do
         expect(producer.send_offsets_to_transaction({}, tx_group)).to be == producer
         expect(tx_calls(broker)).to be == []
         producer.abort_transaction
+      end
+    end
+  end
+
+  with "transaction protocol selection" do
+    def versions_of(broker, api_key) = broker.requests_for(api_key).map(&:version).uniq
+
+    it "keeps protocol v1 on a broker that reports no finalized features" do
+      tx_run do |producer, broker|
+        producer.transaction {producer.produce("t", "a", partition: 0)}
+        expect(producer.instance_variable_get(:@transaction).protocol_v2?).to be == false
+        expect(versions_of(broker, 26)).to be == [4]
+        expect(versions_of(broker, 0)).to be == [11]
+        expect(tx_calls(broker)).to be == [24, 26]
+        expect(broker.directory.transaction("tx-1").epoch).to be == 0
+      end
+    end
+
+    it "keeps protocol v1 when transaction.version is finalized below 2" do
+      tx_run(fake: {transaction_version: 1}) do |producer, broker|
+        producer.transaction {producer.produce("t", "a", partition: 0)}
+        expect(producer.instance_variable_get(:@transaction).protocol_v2?).to be == false
+        expect(versions_of(broker, 26)).to be == [4]
+        expect(versions_of(broker, 0)).to be == [11]
+        expect(tx_calls(broker)).to be == [24, 26]
+      end
+    end
+
+    it "keeps protocol v1 when transaction.version is 2 but the broker does not offer EndTxn v5" do
+      ranges = PK::Protocol::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+      ranges[26] = (0..4)
+      tx_run(fake: {transaction_version: 2, ranges: ranges}) do |producer, broker|
+        producer.transaction {producer.produce("t", "a", partition: 0)}
+        expect(producer.instance_variable_get(:@transaction).protocol_v2?).to be == false
+        expect(versions_of(broker, 26)).to be == [4]
+        expect(tx_calls(broker)).to be == [24, 26]
+      end
+    end
+
+    it "uses protocol v2 when transaction.version 2 is finalized" do
+      tx2_run do |producer, broker|
+        producer.transaction {producer.produce("t", "a", partition: 0)}
+        expect(producer.instance_variable_get(:@transaction).protocol_v2?).to be == true
+        expect(versions_of(broker, 26)).to be == [5]
+        expect(versions_of(broker, 0)).to be == [12]
+      end
+    end
+
+    it "does not use Produce v12 for a producer that is not transactional" do
+      pt_run(topics: {"t" => 1}, fake: {transaction_version: 2}) do |producer, broker|
+        producer.produce("t", "plain").wait(timeout: 3)
+        expect(versions_of(broker, 0)).to be == [11]
+      end
+    end
+  end
+
+  with "transaction protocol v2" do
+    def versions_of(broker, api_key) = broker.requests_for(api_key).map(&:version).uniq
+
+    def txn_epoch(broker) = broker.directory.transaction("tx-1").epoch
+
+    def idempotence_epoch(producer) = producer.instance_variable_get(:@idempotence).epoch
+
+    it "adds partitions through Produce, with no AddPartitionsToTxn, and bumps the epoch on every commit" do
+      tx2_run do |producer, broker|
+        producer.init_transactions
+        expect(txn_epoch(broker)).to be == 0
+        3.times do |round|
+          producer.begin_transaction
+          handles = [producer.produce("t", "a#{round}", partition: 0), producer.produce("t", "b#{round}", partition: 1)]
+          expect(pt_wait_all(handles).map(&:class).uniq).to be == [PK::DeliveryReport]
+          expect(broker.directory.transaction("tx-1").partitions.sort).to be == [["t", 0], ["t", 1]]
+          producer.commit_transaction
+          expect(txn_epoch(broker)).to be == round + 1
+          expect(idempotence_epoch(producer)).to be == round + 1
+          expect(producer.transaction_state).to be == :ready
+        end
+        expect(tx_calls(broker)).to be == [26, 26, 26] # no AddPartitionsToTxn, no AddOffsetsToTxn
+        expect(broker.directory.init_requests.size).to be == 1
+        expect(tx_visible(broker, "t", 0)).to be == %w[a0 a1 a2]
+        expect(tx_visible(broker, "t", 1)).to be == %w[b0 b1 b2]
+        # every transaction wrote with the epoch the previous EndTxn handed out, the sequence numbers restarted at 0
+        expect(pt_log(broker, "t", 0).map(&:producer_epoch)).to be == [0, 1, 2]
+        expect(pt_log(broker, "t", 0).map(&:base_sequence)).to be == [0, 0, 0]
+      end
+    end
+
+    it "sends EndTxn with the epoch it holds and keeps the producer id the broker answers with" do
+      tx2_run do |producer, broker|
+        producer.transaction {producer.produce("t", "a", partition: 0)}
+        producer.transaction {producer.produce("t", "b", partition: 0)}
+        ends = broker.directory.txn_requests.select {|key, _| key == 26}.map(&:last)
+        expect(ends.map(&:producer_epoch)).to be == [0, 1]
+        expect(ends.map(&:producer_id).uniq).to be == [broker.directory.transaction("tx-1").producer_id]
+      end
+    end
+
+    it "switches to a new producer id when EndTxn answers one (epoch exhausted)" do
+      tx2_run do |producer, broker|
+        producer.begin_transaction
+        producer.produce("t", "a", partition: 0).wait(timeout: 3)
+        txn = broker.directory.transaction("tx-1")
+        old_id = txn.producer_id
+        new_id = broker.directory.new_producer_id
+        broker.on(26) do |request|
+          reply = broker.send(:transaction_request, request)
+          reply.producer_id = new_id
+          reply.producer_epoch = 0
+          txn.producer_id = new_id
+          txn.epoch = 0
+          reply
+        end
+        producer.commit_transaction
+        expect(producer.instance_variable_get(:@idempotence).id).to be == new_id
+        expect(idempotence_epoch(producer)).to be == 0
+        expect(new_id).to be != old_id
+        producer.begin_transaction
+        producer.produce("t", "b", partition: 0).wait(timeout: 3)
+        producer.commit_transaction
+        expect(tx_visible(broker)).to be == %w[a b]
+        expect(pt_log(broker, "t", 0).last.producer_id).to be == new_id
+        expect(pt_log(broker, "t", 0).last.base_sequence).to be == 0
+      end
+    end
+
+    it "makes nothing visible on abort, bumps the epoch, and lets the next transaction commit" do
+      tx2_run do |producer, broker|
+        producer.begin_transaction
+        producer.produce("t", "lost", partition: 0).wait(timeout: 3)
+        producer.abort_transaction
+        expect(tx_visible(broker)).to be == []
+        expect(tx_visible(broker, committed: false)).to be == ["lost"]
+        expect(txn_epoch(broker)).to be == 1
+        expect(idempotence_epoch(producer)).to be == 1
+        producer.begin_transaction
+        producer.produce("t", "kept", partition: 0).wait(timeout: 3)
+        producer.commit_transaction
+        expect(tx_visible(broker)).to be == ["kept"]
+        expect(pt_log(broker, "t", 0).last.producer_epoch).to be == 1
+        expect(pt_log(broker, "t", 0).last.base_sequence).to be == 0
+        expect(tx_calls(broker)).to be == [26, 26]
+        expect(broker.directory.init_requests.size).to be == 1
+      end
+    end
+
+    it "does not need an InitProducerId bump after an abort that lost the producer id (UNKNOWN_PRODUCER_ID)" do
+      tx2_run(topics: {"t" => 1}) do |producer, broker|
+        producer.begin_transaction
+        producer.produce("t", "first", partition: 0).wait(timeout: 3)
+        broker.produce_hook = ->(_call) {FakeBroker::Fail.new({["t", 0] => 59})}
+        handle = producer.produce("t", "second")
+        expect(pt_outcome {handle.wait(timeout: 3)}).to be_a(PK::Errors::UnknownProducerId)
+        expect(pt_outcome {producer.commit_transaction}).to be_a(PK::TransactionAbortableError)
+        broker.produce_hook = nil
+        producer.abort_transaction
+        expect(broker.directory.init_requests.size).to be == 1 # the EndTxn bump is the only one
+        expect(txn_epoch(broker)).to be == 1
+        expect(idempotence_epoch(producer)).to be == 1
+        producer.begin_transaction
+        producer.produce("t", "third").wait(timeout: 3)
+        producer.commit_transaction
+        expect(tx_visible(broker)).to be == ["third"]
+        expect(pt_log(broker, "t", 0).last.base_sequence).to be == 0
+      end
+    end
+
+    it "sends no EndTxn and does not bump the epoch for a transaction that wrote nothing" do
+      tx2_run do |producer, broker|
+        producer.transaction {}
+        producer.begin_transaction
+        producer.abort_transaction
+        expect(tx_calls(broker)).to be == []
+        expect(txn_epoch(broker)).to be == 0
+      end
+    end
+
+    it "fences a producer whose EndTxn names an epoch below the current one" do
+      tx2_run do |producer, broker|
+        producer.begin_transaction
+        producer.produce("t", "old", partition: 0).wait(timeout: 3)
+        other = PK::Producer.new(bootstrap_servers: broker.address, **pt_options, transactional_id: "tx-1")
+        begin
+          other.init_transactions
+          error = pt_outcome {producer.commit_transaction(timeout: 5)}
+          expect(error).to be_a(PK::ProducerFencedError)
+          expect(producer.transaction_state).to be == :fatal_error
+          expect(tx_visible(broker)).to be == []
+          other.begin_transaction
+          other.produce("t", "new", partition: 0)
+          other.commit_transaction
+          expect(tx_visible(broker)).to be == ["new"]
+        ensure
+          other.close(flush: false)
+        end
+      end
+    end
+
+    it "fails the records of a fenced producer on INVALID_PRODUCER_EPOCH from the Produce" do
+      tx2_run do |producer, broker|
+        producer.begin_transaction
+        producer.produce("t", "old", partition: 0).wait(timeout: 3)
+        other = PK::Producer.new(bootstrap_servers: broker.address, **pt_options, transactional_id: "tx-1")
+        begin
+          other.init_transactions
+          error = pt_outcome {producer.produce("t", "late", partition: 0).wait(timeout: 5)}
+          expect(error).to be_a(PK::ProducerFencedError)
+          expect(pt_until {producer.transaction_state == :fatal_error}).to be == true
+        ensure
+          other.close(flush: false)
+        end
+      end
+    end
+
+    it "sends offsets with TxnOffsetCommit v5 only, and applies them on commit" do
+      tx2_run do |producer, broker|
+        producer.begin_transaction
+        producer.produce("t", "out", partition: 0)
+        producer.send_offsets_to_transaction({["in", 0] => 11, ["in", 1] => 5}, tx_group("grp", generation: 7, member: "m-9"))
+        expect(broker.directory.groups["grp"]).to be == nil
+        producer.commit_transaction
+        expect(tx_calls(broker)).to be == [28, 26]
+        expect(versions_of(broker, 28)).to be == [5]
+        expect(broker.directory.groups["grp"].offsets).to be == {["in", 0] => 11, ["in", 1] => 5}
+        expect(txn_epoch(broker)).to be == 1
+        expect(tx_visible(broker)).to be == ["out"]
+      end
+    end
+
+    it "does not apply the offsets when the transaction aborts, and still ends the transaction at the coordinator" do
+      tx2_run do |producer, broker|
+        producer.begin_transaction
+        producer.send_offsets_to_transaction({["in", 0] => 3}, tx_group("grp"))
+        producer.abort_transaction
+        expect(broker.directory.groups["grp"]).to be == nil
+        expect(tx_calls(broker)).to be == [28, 26]
+        expect(txn_epoch(broker)).to be == 1
+      end
+    end
+
+    it "alone makes a transaction the broker knows of" do
+      tx2_run do |producer, broker|
+        producer.transaction {producer.send_offsets_to_transaction({["in", 0] => 3}, tx_group("grp"))}
+        expect(broker.directory.groups["grp"].offsets).to be == {["in", 0] => 3}
+      end
+    end
+
+    it "makes the transaction abortable when the group coordinator rejects the member (ILLEGAL_GENERATION)" do
+      tx2_run do |producer, broker|
+        producer.begin_transaction
+        broker.fail_next(28, 22)
+        error = pt_outcome {producer.send_offsets_to_transaction({["in", 0] => 3}, tx_group("grp"))}
+        expect(error).to be_a(PK::TransactionAbortableError)
+        producer.abort_transaction # the broker may know of the transaction: EndTxn is sent
+        expect(producer.transaction_state).to be == :ready
+        expect(tx_calls(broker)).to be == [28, 26]
       end
     end
   end

@@ -57,6 +57,7 @@ module TestPki
         untrusted_server: issue(other, "localhost", san: "DNS:localhost,IP:127.0.0.1"),
         expired_server: issue(ca, "localhost", san: "DNS:localhost,IP:127.0.0.1", not_before: Time.now - 7200, days: 0),
         client: issue(ca, "kafka-client", usage: "clientAuth"),
+        rotated_client: issue(ca, "kafka-client-rotated", usage: "clientAuth"),
         untrusted_client: issue(other, "kafka-client", usage: "clientAuth")
       }
     end

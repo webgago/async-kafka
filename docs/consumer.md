@@ -281,7 +281,11 @@ stable offset. Control records are never returned in either mode.
   `auto_offset_reset: :none` `poll` raises `LogTruncationError`.
 - **Leader changes.** `NOT_LEADER_OR_FOLLOWER`, fenced or unknown epochs and broker connection errors unroute the
   partition. The consumer refreshes the metadata once for all affected partitions and retries with jittered backoff,
-  never in a hot loop.
+  never in a hot loop. When the broker's `NOT_LEADER_OR_FOLLOWER` or `FENCED_LEADER_EPOCH` answer names the new leader
+  and its epoch (KIP-951, Fetch v12+; the endpoints of unknown brokers come with v16+) and that epoch is newer than the
+  cached one, the consumer updates the cached leader at once and fetches the partition from the new leader without a
+  Metadata request; the position is then validated against the new epoch (KIP-320). An older or equal epoch, or a leader
+  it does not know, is ignored and the refresh above runs. A hint also ends a preferred read replica.
 - **A topic that does not exist yet.** The consumer waits for it up to `metadata_wait`. Then `poll` raises
   `Errors::UnknownTopicOrPartition` and keeps waiting.
 - **Other broker errors.** Non-retriable errors are raised from `poll` for that partition only and retried after the

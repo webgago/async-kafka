@@ -12,8 +12,8 @@ def pt_options(**overrides)
 end
 
 # A fake broker plus a producer talking to it; the producer is always stopped afterwards.
-def pt_run(topics: nil, directory: nil, **producer_options)
-  broker_options = directory ? {directory: directory} : {topics: topics || {"t" => 3}}
+def pt_run(topics: nil, directory: nil, fake: {}, **producer_options)
+  broker_options = (directory ? {directory: directory} : {topics: topics || {"t" => 3}}).merge(fake)
   FakeBroker.run(**broker_options) do |broker, task|
     producer = PK::Producer.new(bootstrap_servers: broker.address, **pt_options(**producer_options))
     begin
