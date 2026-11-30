@@ -59,17 +59,36 @@ module Async
       #
       # sticky:: the partition the topic's keyless records currently stick to (its batch is still open), or nil
       # after:: the partition they stuck to last (open or sealed), where the rotation goes on from; nil: start over
+      # load::   adaptive partitioning (KIP-794): {partition => number of batches queued for it} of the partitions that
+      #          may be chosen (those with a leader and, with an availability timeout, whose broker is not stalled), or
+      #          nil when the producer has no stats to go by (see Accumulator#load_of). The next partition is then drawn
+      #          at random, the more likely the fewer batches are queued
+      # random:: where the draw comes from: an object answering `rand(n)` (the producer's `random:`)
       class Default
-        def call(topic:, key:, value: nil, partition_count:, available_partitions:, sticky: nil, after: nil)
+        def call(topic:, key:, value: nil, partition_count:, available_partitions:, sticky: nil, after: nil, load: nil, random: nil)
           return Murmur2.partition(key, partition_count) unless key.nil?
 
           # A partition that lost its leader is abandoned (unless none has one: then there is nothing better).
           if sticky && sticky < partition_count && (available_partitions.empty? || available_partitions.include?(sticky))
             return sticky
           end
+          return weighted(load, random) if load && !load.empty? && random
           pool = available_partitions.empty? ? (0...partition_count).to_a : available_partitions.sort
           (after && pool.find {|partition| partition > after}) || pool.first
         end
+
+        # The partition of the Java client's BuiltInPartitioner (KIP-794): each partition's weight is the largest queue
+        # size plus one minus its own, so an empty queue is the likeliest; the draw is a uniform number below the sum of
+        # the weights, and the partition is the first whose running total is above it. `load` is {partition => queue size}.
+        def weighted(load, random)
+          partitions = load.keys.sort
+          largest = load.values.max + 1
+          total = 0
+          totals = partitions.map {|partition| total += largest - load[partition]}
+          draw = random.rand(total)
+          partitions[totals.index {|upto| upto > draw} || partitions.size - 1]
+        end
+        private :weighted
       end
 
       # Every record to the next available partition, ignoring keys.

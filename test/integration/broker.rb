@@ -37,7 +37,9 @@ if ENV["KAFKA_BOOTSTRAP"]
           next unless table.supports?(key)
           expected = [IT::ClientVersions::PREFERRED_MAX.fetch(entry[:name]), table[key].end].min
           expect(table.choose(key)).to be == expected
-          expect(table.choose(key)).to be == IT::ClientVersions::PREFERRED_MAX.fetch(entry[:name])
+          preferred = IT::ClientVersions::PREFERRED_MAX.fetch(entry[:name])
+          # (an older broker may speak less than the client prefers, e.g. 3.9 has ConsumerGroupHeartbeat v0 only)
+          expect(table.choose(key)).to be == preferred if table[key].end >= preferred
         end
         conn.close
       end
@@ -127,16 +129,33 @@ if ENV["KAFKA_BOOTSTRAP"]
         cluster = it_cluster
         cluster.refresh_metadata!
         conn = cluster.connection(cluster.brokers.first.node_id)
+        callers = 10
+        arrived = 0
+        all_arrived = Async::Condition.new
         count = 0
-        counter = Module.new do
+        # A forced refresh that arrives after the previous one completed legitimately starts a new round, and the
+        # reactor may run the broker's response between two of the test's own spawns (a stalled process: CI,
+        # load). So the Metadata request is held until every caller has entered `refresh_metadata!`: the callers
+        # are then concurrent by construction and not by the speed of the machine.
+        cluster.singleton_class.prepend(Module.new do
+          define_method(:refresh_metadata!) do |*args, **options|
+            arrived += 1
+            all_arrived.signal if arrived >= callers
+            super(*args, **options)
+          end
+        end)
+        conn.singleton_class.prepend(Module.new do
           define_method(:request) do |message, **options|
-            count += 1 if message.is_a?(IT_MESSAGES::MetadataRequest)
+            if message.is_a?(IT_MESSAGES::MetadataRequest)
+              count += 1
+              task.with_timeout(10) {all_arrived.wait until arrived >= callers}
+            end
             super(message, **options)
           end
-        end
-        conn.singleton_class.prepend(counter)
+        end)
 
-        results = 10.times.map {task.async {cluster.refresh_metadata!(force: true)}}.map(&:wait)
+        results = callers.times.map {task.async {cluster.refresh_metadata!(force: true)}}.map(&:wait)
+        expect(arrived).to be == callers
         expect(count).to be == 1
         expect(results.uniq.size).to be == 1
         cluster.close

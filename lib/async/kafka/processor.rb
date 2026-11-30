@@ -27,9 +27,10 @@ module Async
     end
 
     # What Processor#stats returns. Offsets are "next offset to read" (what a commit stores). `committed_offsets` and
-    # `watermarks` are keyed by TopicPartition; `paused` and `assigned` are Arrays of TopicPartition.
+    # `watermarks` are keyed by TopicPartition; `paused` and `assigned` are Arrays of TopicPartition. `lag` is
+    # {TopicPartition => offsets behind} from `Consumer#fetched_lag` (no I/O, as old as the partition's last fetch).
     ProcessorStats = Data.define(:delivered, :processed, :failed, :skipped, :in_flight, :queued, :commits,
-      :stale_commits, :committed_offsets, :watermarks, :paused, :assigned)
+      :stale_commits, :committed_offsets, :watermarks, :paused, :assigned, :lag)
 
     # The message-processing layer on top of a group Consumer: it polls, runs your handler for every message under
     # an ordering rule and a concurrency limit, tracks which offsets are finished, and commits them.
@@ -170,7 +171,7 @@ module Async
           doc: "applied to message keys (see Consumer)"
         schema.option :value_deserializer, nullable: true, check: Validate::CALLABLE, unit: "callable",
           doc: "applied to message values (see Consumer)"
-        schema.import Options::COMMON, :logger, :clock, :random
+        schema.import Options::COMMON, :logger, :clock, :random, :instrumentation
       end
 
       # Everything the processor knows about one assigned partition.
@@ -206,9 +207,14 @@ module Async
       end
       private_constant :Lane
 
+      # What the processor calls on its consumer: a Consumer, or a double such as Testing::Consumer, must have these.
+      PROCESSOR_CONSUMER_API = %i[subscribe poll commit pause resume keepalive! buffered_besides? fetched_lag close
+        group_state auto_commit? max_poll_interval rebalance_timeout].freeze
+      private_constant :PROCESSOR_CONSUMER_API
+
       attr_reader :consumer, :failure, :commit_mode, :ordering
 
-      # `topics` are subscribed by `run`. Options not listed in OPTIONS (bootstrap_servers:, group_id:, client_id:,
+      # `topics` (names or Regexps, see Consumer#subscribe) are subscribed by `run`. Options not listed in OPTIONS (bootstrap_servers:, group_id:, client_id:,
       # group_instance_id:, session_timeout:, ... see Consumer) go to the Consumer. Must be called inside a reactor.
       # An unknown option raises ConfigError (with a "did you mean" hint).
       def initialize(topics, consumer: nil, **options)
@@ -237,10 +243,11 @@ module Async
         @keepalive_interval = resolved[:keepalive_interval]
         @runtime = Runtime.from(resolved)
         @logger = @runtime.logger
+        @instrumenter = @runtime.instrumenter
         @policy = Processing::CommitPolicy.build(@commit_mode, interval: resolved[:commit_interval],
           threshold: resolved[:commit_threshold], clock: @runtime.clock)
         # the runtime the processor was given reaches the consumer it builds (a consumer: passed in keeps its own)
-        @consumer = build_consumer(consumer, consumer_options, own.slice(:logger, :clock, :random))
+        @consumer = build_consumer(consumer, consumer_options, own.slice(:logger, :clock, :random, :instrumentation))
         # a poll that waits longer than max_poll_interval would itself make the member leave
         if (interval = @consumer.max_poll_interval)
           @poll_timeout = [@poll_timeout, interval / 4.0].min
@@ -300,7 +307,8 @@ module Async
         ProcessorStats.new(delivered: @delivered, processed: @processed, failed: @failed, skipped: @skipped,
           in_flight: @in_flight, queued: @queued, commits: @commits, stale_commits: @stale_commits,
           committed_offsets: committed_offsets, watermarks: watermarks,
-          paused: @partitions.values.select(&:paused).map(&:tp), assigned: @partitions.keys)
+          paused: @partitions.values.select(&:paused).map(&:tp), assigned: @partitions.keys,
+          lag: @consumer.fetched_lag)
       end
 
       private
@@ -339,7 +347,9 @@ module Async
       def build_consumer(consumer, options, runtime_options)
         if consumer
           raise ConfigError, "pass either consumer: or consumer options, not both (got #{options.keys.inspect})" unless options.empty?
-          raise ConfigError, "consumer must be an Async::Kafka::Consumer" unless consumer.is_a?(Consumer)
+          unless consumer.is_a?(Consumer) || (PROCESSOR_CONSUMER_API - consumer.methods).empty?
+            raise ConfigError, "consumer must be an Async::Kafka::Consumer (or an Async::Kafka::Testing::Consumer)"
+          end
           raise ConfigError, "the consumer needs a group_id" if consumer.group_state.nil?
           if consumer.auto_commit?
             raise ConfigError, "the processor commits offsets itself: create the consumer with enable_auto_commit: false"
@@ -473,7 +483,10 @@ module Async
             next
           end
           records = @consumer.poll(timeout: @poll_timeout, max_records: [free, @poll_batch].min)
-          route(records) unless records.empty?
+          unless records.empty?
+            route(records)
+            instrument_queue
+          end
         end
       rescue ConsumerClosedError
         raise unless @stopping
@@ -590,11 +603,14 @@ module Async
         return if part.closed || @stop_requested
         resolved = false
         handled = false
+        started = @instrumenter && @runtime.now
         begin
           @handler.call(record.deserialize(key_deserializer: @key_deserializer, value_deserializer: @value_deserializer))
           handled = true
           resolved = true
+          instrument_handler(record, started, nil) if started
         rescue StandardError => e
+          instrument_handler(record, started, e) if started
           # A failure after the partition was lost (a cleanup that raises while the handler is cancelled, a handler
           # that could not be cancelled) is part of the discarded result: no on_error, no stop.
           return if part.lost || @cancelled.key?(task)
@@ -683,6 +699,23 @@ module Async
       end
 
       def describe(record) = "#{record.topic}-#{record.partition} offset #{record.offset}"
+
+      # `processor.handler`: the outcome is :ok, or :error when the handler raised (what on_error then decides is
+      # not part of it).
+      def instrument_handler(record, started, error)
+        @instrumenter.call(Instrumentation::Events::PROCESSOR_HANDLER, {
+          topic: record.topic, partition: record.partition, offset: record.offset, duration: @runtime.now - started,
+          outcome: error ? :error : :ok, error: error&.class&.name
+        })
+      end
+
+      # `processor.queue`: the depth of the work queue, after every polled batch was routed to it.
+      def instrument_queue
+        @runtime.instrument(Instrumentation::Events::PROCESSOR_QUEUE) do
+          {queued: @queued, in_flight: @in_flight, capacity: @max_queued, concurrency: @concurrency,
+           delivered: @delivered, processed: @processed}
+        end
+      end
 
       def log_error(message, error) = @logger.error(self, message, error)
 
@@ -784,7 +817,7 @@ module Async
       end
     end
 
-    # Subscribes to `topics` as a group member and runs the block for every message; see Processor for the options.
+    # Subscribes to `topics` (names or Regexps) as a group member and runs the block for every message; see Processor for the options.
     # The block is called with exactly one argument, the message (a ConsumerRecord). To stop the processor from
     # inside, or to read its stats, create it yourself: `processor = Async::Kafka::Processor.new(topics, **options)`
     # and `processor.run {|message| ...}`. `consume` runs until the surrounding task is stopped (it then shuts down

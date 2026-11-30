@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts ONE container, asynckafka-m8 (apache/kafka:4.0.0, KRaft), with the listeners PLAINTEXT 9092, SSL 9093,
+# Starts ONE container, asynckafka-m8 (apache/kafka:${KAFKA_VERSION:-4.0.0}, KRaft), with the listeners PLAINTEXT 9092, SSL 9093,
 # SASL_PLAINTEXT 9094, SASL_SSL 9095, mutual-TLS SSL 9096 and an SSL listener whose certificate has the wrong host
 # name 9097; SASL: PLAIN, SCRAM-SHA-256/512, OAUTHBEARER (users alice and denied); ACLs for the topic m8-denied.
 # Copies the CA (ca.pem) and the client certificate and key (client.crt, client.key) into DIR (a fresh directory
@@ -16,7 +16,7 @@ mkdir -p "$DIR"
 # only. BIND_ADDRESS=0.0.0.0 opens them to other hosts on purpose (the advertised listeners say localhost anyway).
 BIND=${BIND_ADDRESS:-127.0.0.1}
 
-docker create --name "$NAME" -u appuser -p "$BIND:9092-9097:9092-9097" --entrypoint sh apache/kafka:4.0.0 \
+docker create --name "$NAME" -u appuser -p "$BIND:9092-9097:9092-9097" --entrypoint sh "apache/kafka:${KAFKA_VERSION:-4.0.0}" \
   /tmp/container_start.sh > /dev/null
 docker cp "$HERE/container_start.sh" "$NAME:/tmp/container_start.sh"
 docker start "$NAME" > /dev/null

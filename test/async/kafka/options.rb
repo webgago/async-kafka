@@ -91,7 +91,7 @@ describe "Async::Kafka option schemas" do
     it "mentions every public option of every schema" do
       text = File.read(File.expand_path("../../../docs/OPTIONS.md", __dir__))
       [Async::Kafka::Producer::OPTIONS, Async::Kafka::Consumer::OPTIONS, Async::Kafka::Processor::OPTIONS,
-        Async::Kafka::Cluster::OPTIONS].each do |schema|
+        Async::Kafka::Admin::OPTIONS, Async::Kafka::Cluster::OPTIONS].each do |schema|
         schema.options.reject(&:api_private).each do |option|
           expect(text).to be(:include?, "`#{option.name}`")
         end

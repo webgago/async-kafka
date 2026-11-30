@@ -55,6 +55,14 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
     name
   end
 
+  # A topic with exactly this name (ig_topic appends a unique suffix), for tests that match topic names.
+  def ig_named_topic(name, partitions)
+    ig_wait_ready
+    ig_cli("kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--create", "--topic", name,
+      "--partitions", partitions.to_s, "--replication-factor", "1")
+    name
+  end
+
   # Produces `count` records with our Producer: "<index>" values, keys spread over the partitions.
   def ig_produce(topic, count, from: 0)
     Sync do
@@ -72,14 +80,33 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
       "--members", "--verbose", allow_failure: true)
     lines = out.lines(chomp: true).reject(&:empty?)
     header = lines.shift&.split || []
+    # Kafka 4.0 prints CURRENT-ASSIGNMENT ("topic:0,1;..."); 3.x prints ASSIGNMENT without topic names ("(0,1)"),
+    # so there the partitions come from the per-partition rows of the plain --describe.
+    by_member = header.include?("CURRENT-ASSIGNMENT") ? nil : ig_assignments_by_member(group)
     lines.map do |line|
       row = header.zip(line.split).to_h
-      assignment = row["CURRENT-ASSIGNMENT"].to_s.split(";").flat_map do |entry|
-        topic, parts = entry.split(":")
-        parts.to_s.split(",").map {|p| IT::TopicPartition[topic, p.to_i]}
+      assignment = if by_member
+        by_member.fetch(row["CONSUMER-ID"], [])
+      else
+        row["CURRENT-ASSIGNMENT"].to_s.split(";").flat_map do |entry|
+          topic, parts = entry.split(":")
+          parts.to_s.split(",").map {|p| IT::TopicPartition[topic, p.to_i]}
+        end
       end
       {consumer_id: row["CONSUMER-ID"], instance: row["GROUP-INSTANCE-ID"], client: row["CLIENT-ID"],
        assignment: assignment}
+    end
+  end
+
+  def ig_assignments_by_member(group)
+    out = ig_cli("kafka-consumer-groups.sh", "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
+      allow_failure: true)
+    lines = out.lines(chomp: true).reject(&:empty?)
+    header = lines.shift&.split || []
+    lines.each_with_object({}) do |line, by_member|
+      row = header.zip(line.split).to_h
+      next unless row["CONSUMER-ID"] && row["PARTITION"]
+      (by_member[row["CONSUMER-ID"]] ||= []) << IT::TopicPartition[row["TOPIC"], row["PARTITION"].to_i]
     end
   end
 
@@ -99,9 +126,11 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
   def ig_state(group)
     out = ig_cli("kafka-consumer-groups.sh", "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
       "--state", allow_failure: true)
-    lines = out.lines(chomp: true).reject(&:empty?)
-    header = lines.shift&.split(/\s{2,}/) || []
-    header.zip((lines.first || "").split(/\s{2,}/)).to_h
+    # The last three columns are ASSIGNMENT-STRATEGY, STATE and #MEMBERS. The first ones run together when the group
+    # name fills its column ("name host:port  (id)"), so only the end of the row is parsed.
+    row = out.lines(chomp: true).reject(&:empty?).last.to_s
+    match = row.match(/(\S+)\s+(\S+)\s+(\d+)\s*\z/) or return {}
+    {"ASSIGNMENT-STRATEGY" => match[1], "STATE" => match[2], "#MEMBERS" => match[3]}
   end
 
   def ig_consumer(group, client, **options)
@@ -402,6 +431,371 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
         expect(ig_members(group).size).to be == 1
         survivor_poller.stop
         survivor.close
+      end
+    end
+
+    it "picks up a topic that matches a subscribed pattern after it was created, and ignores the ones that do not" do
+      prefix = ig_unique("pat")
+      first = ig_named_topic("#{prefix}-a", 1)
+      group = ig_unique("pat-g")
+      Sync do |task|
+        consumer = ig_consumer(group, "pat-c", metadata_max_age: 2)
+        consumer.subscribe([/#{Regexp.escape(prefix)}-[a-z]+/])
+        seen = {}
+        ig_run_consumer(task, consumer, seen, -> {false})
+        expect(ig_until(30) {consumer.group_state == :stable && consumer.assignment == [IT::TopicPartition[first, 0]]}).to be == true
+        generation = consumer.generation
+
+        later = ig_named_topic("#{prefix}-b", 2)
+        ignored = ig_named_topic("other-#{prefix}", 1) # the pattern must match the whole name
+        suffixed = ig_named_topic("#{prefix}-c1", 1) # [a-z]+ does not match "c1"
+        ig_produce(ignored, 5)
+        ig_produce(suffixed, 5)
+        expect(ig_until(40) {consumer.assignment.size == 3 && consumer.assignment.map(&:topic).uniq.sort == [first, later].sort}).to be == true
+        expect(consumer.generation).to be > generation
+        ig_produce(later, 10)
+        expect(ig_until(30) {seen.keys.count {|t, _, _| t == later} == 10}).to be == true
+        expect(seen.keys.map(&:first).uniq).to be == [later]
+        expect(ig_until(10) {ig_members(group).flat_map {|m| m[:assignment]}.sort == consumer.assignment.sort}).to be == true
+        consumer.close
+      end
+    end
+
+    it "leaves the group at once with close(reason:) over LeaveGroup v5, and the broker logs the reason" do
+      topic = ig_topic("m6b-reason", 2)
+      group = ig_unique("m6b-greason")
+      reason = "async-kafka integration test #{group}"
+      started = Time.now - 1
+      Sync do |task|
+        consumers = %w[a b].map {|n| ig_consumer(group, "m6b-reason-#{n}")}
+        consumers.each {|c| c.subscribe([topic])}
+        pollers = consumers.map {|c| task.async {loop {c.poll(timeout: 0.2)}}}
+        expect(ig_stable(consumers, 2)).to be == true
+        expect(ig_members(group).size).to be == 2
+        pollers.each(&:stop)
+
+        leaving, staying = consumers
+        left_at = ig_clock
+        leaving.close(reason: reason)
+        expect(leaving.closed?).to be == true
+        expect(ig_until(10) {ig_members(group).size == 1}).to be == true
+        expect(ig_clock - left_at).to be < 5 # far below the 45 s session timeout
+        staying.close(reason: "#{reason} (last)")
+        expect(ig_until(10) {ig_members(group).empty?}).to be == true
+        expect(ig_state(group)["STATE"]).to be == "Empty"
+      end
+      logs, = Open3.capture2e("docker", "logs", "--since", started.utc.strftime("%Y-%m-%dT%H:%M:%SZ"), IG_CONTAINER)
+      lines = logs.lines.select {|l| l.include?("LeaveGroup") && l.include?("client reason") && l.include?(group)}
+      warn "broker log: #{lines.map(&:strip).inspect}"
+      expect(lines.any? {|l| l.include?("client reason: #{reason}") && !l.include?("(last)")}).to be == true
+      expect(lines.any? {|l| l.include?("client reason: #{reason} (last)")}).to be == true
+    end
+
+    it "splits six partitions between two sticky members and keeps most of them where they are when a third joins" do
+      topic = ig_topic("m6b-sticky", 6)
+      group = ig_unique("m6b-gsticky")
+      all = Array.new(6) {|i| IT::TopicPartition[topic, i]}
+      Sync do |task|
+        options = {partition_assignors: [:sticky]}
+        pair = %w[a b].map {|n| ig_consumer(group, "m6b-st-#{n}", **options)}
+        pair.each {|c| c.subscribe([topic])}
+        pollers = pair.map {|c| task.async {loop {c.poll(timeout: 0.2)}}}
+        expect(ig_stable(pair, 6)).to be == true
+        expect(pair.map {|c| c.assignment.size}).to be == [3, 3]
+        expect(pair.flat_map(&:assignment).sort).to be == all
+        expect(ig_state(group)["ASSIGNMENT-STRATEGY"]).to be == "sticky"
+        before = pair.map {|c| c.assignment.sort}
+        generation = pair.first.generation
+
+        third = ig_consumer(group, "m6b-st-c", **options)
+        third.subscribe([topic])
+        pollers << task.async {loop {third.poll(timeout: 0.2)}}
+        everyone = pair + [third]
+        expect(ig_stable(everyone, 6)).to be == true
+        expect(pair.first.generation).to be > generation
+        expect(everyone.map {|c| c.assignment.size}).to be == [2, 2, 2]
+        expect(everyone.flat_map(&:assignment).sort).to be == all
+        # sticky: the old members only gave partitions away, none moved between them
+        pair.each_with_index {|c, i| expect(c.assignment - before[i]).to be == []}
+        members = ig_members(group)
+        everyone.each do |c|
+          expect(members.find {|m| m[:consumer_id] == c.member_id}[:assignment].sort).to be == c.assignment.sort
+        end
+        pollers.each(&:stop)
+        everyone.each(&:close)
+        expect(ig_until(10) {ig_members(group).empty?}).to be == true
+      end
+    end
+
+    it "shares a sticky group with the Java console consumer (StickyAssignor) in both directions" do
+      [:java_first, :ours_first].each do |order|
+        topic = ig_topic("m6b-stjava", 6)
+        group = ig_unique("m6b-gstjava")
+        java_out = Tempfile.new("java-sticky")
+        java = nil
+        start_java = lambda do
+          java = Process.spawn("docker", "exec", IG_CONTAINER, "#{IG_CLI}/kafka-console-consumer.sh",
+            "--bootstrap-server", "localhost:9092", "--topic", topic, "--group", group, "--timeout-ms", "40000",
+            "--consumer-property", "partition.assignment.strategy=org.apache.kafka.clients.consumer.StickyAssignor",
+            out: java_out.path, err: java_out.path)
+        end
+        Sync do |task|
+          ours = ig_consumer(group, "m6b-stjava-ours", partition_assignors: [:sticky])
+          seen = {}
+          if order == :java_first
+            start_java.call
+            expect(ig_until(40) {ig_members(group).size == 1}).to be == true
+            ours.subscribe([topic])
+          else
+            ours.subscribe([topic])
+            ig_run_consumer(task, ours, seen, -> {false})
+            expect(ig_until(30) {ours.group_state == :stable}).to be == true
+            start_java.call
+          end
+          ig_run_consumer(task, ours, seen, -> {false}) if order == :java_first
+          ok = ig_until(60) {ours.group_state == :stable && ig_members(group).size == 2 && ours.assignment.size == 3}
+          warn "java output (#{order}): #{File.read(java_out.path).lines.last(5).join}" unless ok
+          expect(ok).to be == true
+          members = ig_members(group)
+          expect(members.flat_map {|m| m[:assignment]}.sort).to be == Array.new(6) {|i| IT::TopicPartition[topic, i]}
+          expect(members.map {|m| m[:assignment].size}).to be == [3, 3]
+          expect(members.find {|m| m[:consumer_id] != ours.member_id}[:client]).to be(:start_with?, "console-consumer")
+          expect(ig_state(group)["ASSIGNMENT-STRATEGY"]).to be == "sticky"
+          # a second rebalance with the other side's user data in play: ours leaves, Java holds all six, a newcomer joins
+          ours.close
+          expect(ig_until(30) {(m = ig_members(group)).size == 1 && m.first[:assignment].size == 6}).to be == true
+          again = ig_consumer(group, "m6b-stjava-again", partition_assignors: [:sticky])
+          again.subscribe([topic])
+          ig_run_consumer(task, again, seen, -> {false})
+          expect(ig_until(60) {again.group_state == :stable && ig_members(group).size == 2 && again.assignment.size == 3}).to be == true
+          members = ig_members(group)
+          expect(members.map {|m| m[:assignment].size}).to be == [3, 3]
+          expect(members.flat_map {|m| m[:assignment]}.sort).to be == Array.new(6) {|i| IT::TopicPartition[topic, i]}
+          again.close
+        ensure
+          if java
+            Process.kill("TERM", java) rescue nil
+            Process.wait(java) rescue nil
+          end
+          java_out.close!
+        end
+      end
+    end
+
+    # KIP-848: Kafka 4.0 serves the protocol by default; a 3.x broker (or one with it switched off) does not
+    # serve it (3.9 advertises ConsumerGroupHeartbeat but only answers it with `consumer` in
+    # group.coordinator.rebalance.protocols, which is not its default); the test is skipped there.
+    def ig_consumer_protocol?
+      apis = ig_cli("kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092", allow_failure: true)
+      configs = ig_cli("kafka-configs.sh", "--bootstrap-server", "localhost:9092", "--entity-type", "brokers",
+        "--entity-name", "1", "--describe", "--all", allow_failure: true)
+      apis.include?("ConsumerGroupHeartbeat(68)") && configs.match?(/group\.coordinator\.rebalance\.protocols=\S*consumer/)
+    end
+
+    it "shares a group on the consumer protocol (KIP-848) between two of our members and the Java console consumer, incrementally" do
+      ig_wait_ready
+      unless ig_consumer_protocol?
+        warn "skipped: the broker does not serve ConsumerGroupHeartbeat"
+        next
+      end
+      topic = ig_topic("kip848-java", 6)
+      group = ig_unique("kip848-g")
+      ig_produce(topic, 600)
+      java_out = Tempfile.new("java-console")
+      java = nil
+      events = Hash.new {|h, k| h[k] = []}
+      Sync do |task|
+        seen = {}
+        stop = false
+        mine = %w[a b].map do |n|
+          consumer = ig_consumer(group, "kip848-#{n}", group_protocol: :consumer, enable_auto_commit: false)
+          consumer.subscribe([topic], on_assigned: ->(parts) {events[n] << [:assigned, parts.size]},
+            on_revoked: ->(parts) {events[n] << [:revoked, parts.size]}, on_lost: ->(parts) {events[n] << [:lost, parts.size]})
+          ig_run_consumer(task, consumer, seen, -> {stop})
+          consumer
+        end
+        all = Array.new(6) {|i| IT::TopicPartition[topic, i]}
+        expect(ig_until(60) {mine.all? {|c| c.group_state == :stable && c.assignment.size == 3}}).to be == true
+        expect(ig_until(60) {seen.size == 600}).to be == true
+        expect(mine.flat_map(&:assignment).sort).to be == all
+        expect(mine.map(&:generation).uniq.size).to be == 1
+        expect(mine.map {|c| c.generation}.first).to be > 0
+        # the Java consumer joins on the same protocol: both of ours give up one partition each, nothing more
+        java = Process.spawn("docker", "exec", IG_CONTAINER, "#{IG_CLI}/kafka-console-consumer.sh",
+          "--bootstrap-server", "localhost:9092", "--topic", topic, "--group", group, "--timeout-ms", "60000",
+          "--consumer-property", "group.protocol=consumer", "--property", "print.partition=true",
+          "--property", "print.offset=true", out: java_out.path, err: File::NULL)
+        ok = ig_until(60) {mine.all? {|c| c.group_state == :stable && c.assignment.size == 2} && ig_members(group).size == 3}
+        warn "java output: #{File.read(java_out.path).lines.last(5).join}" unless ok
+        expect(ok).to be == true
+        members = ig_members(group)
+        expect(members.map {|m| m[:assignment].size}).to be == [2, 2, 2]
+        expect(members.flat_map {|m| m[:assignment]}.sort).to be == all
+        mine.each do |c|
+          theirs = members.find {|m| m[:consumer_id] == c.member_id}
+          expect(theirs).not.to be_nil
+          expect(theirs[:assignment].sort).to be == c.assignment.sort
+        end
+        expect(members.count {|m| m[:client].start_with?("console-consumer")}).to be == 1
+        expect(ig_state(group)["STATE"]).to be == "Stable"
+        # incremental: when the Java consumer arrived each of our members gave up exactly one partition (not all it
+        # had), and nobody was fenced
+        events.each_value do |list|
+          expect(list.last).to be == [:revoked, 1]
+          expect(list.none? {|e| e[0] == :lost}).to be == true
+        end
+        # records produced now reach exactly one member each
+        before = seen.size
+        ig_produce(topic, 60, from: 600)
+        expect(ig_until(40) {(seen.size - before) + File.read(java_out.path).lines.grep(/Partition:/).size >= 60}).to be == true
+        java_rows = File.read(java_out.path).lines.grep(/Partition:/).map {|l| l.split("\t").first(2).join(":")}
+        expect((seen.size - before) + java_rows.size).to be == 60
+        expect(java_rows.uniq.size).to be == java_rows.size
+        # one of ours leaves: the other two keep their partitions and take the third's
+        leaving = mine.last
+        leaving.close
+        remaining = mine.first
+        expect(ig_until(60) {remaining.assignment.size == 3 && ig_members(group).size == 2}).to be == true
+        stop = true
+        remaining.close
+      ensure
+        if java
+          Process.kill("TERM", java) rescue nil
+          Process.wait(java) rescue nil
+        end
+        java_out.close!
+      end
+    end
+
+    it "subscribes to a pattern on the consumer protocol (KIP-848): the broker resolves the regex, and describe_group shows it" do
+      ig_wait_ready
+      unless ig_consumer_protocol?
+        warn "skipped: the broker does not serve ConsumerGroupHeartbeat"
+        next
+      end
+      prefix = ig_unique("kip848pat")
+      first = ig_named_topic("#{prefix}-a", 2)
+      ignored = ig_named_topic("other-#{prefix}", 1) # the regex must match the whole name
+      group = ig_unique("kip848pat-g")
+      Sync do |task|
+        consumer = ig_consumer(group, "kip848-pat", group_protocol: :consumer)
+        consumer.subscribe([/#{Regexp.escape(prefix)}-[a-z]+/])
+        seen = {}
+        ig_run_consumer(task, consumer, seen, -> {false})
+        expect(ig_until(60) {consumer.group_state == :stable && consumer.assignment.size == 2}).to be == true
+        expect(consumer.assignment.map(&:topic).uniq).to be == [first]
+        later = ig_named_topic("#{prefix}-b", 2)
+        expect(ig_until(90) {consumer.assignment.size == 4 && consumer.assignment.map(&:topic).uniq.sort == [first, later].sort}).to be == true
+        ig_produce(later, 10)
+        ig_produce(ignored, 5)
+        expect(ig_until(30) {seen.keys.count {|t, _, _| t == later} == 10}).to be == true
+        expect(seen.keys.map(&:first).uniq).to be == [later]
+
+        IT::Admin.open(bootstrap_servers: IT_BOOTSTRAP) do |admin|
+          description = admin.describe_group(group)
+          expect(description.group_protocol).to be == :consumer
+          expect(description.protocol_type).to be == "consumer"
+          expect(description.members.size).to be == 1
+          member = description.members.first
+          expect(member.member_id).to be == consumer.member_id
+          expect(member.subscribed_topic_regex).to be == "^(?:(?:#{Regexp.escape(prefix)}-[a-z]+))$"
+          expect(member.classic_member).to be == false
+          expect(member.assignment).to be == consumer.assignment.sort_by {|tp| [tp.topic, tp.partition]}
+          expect(member.target_assignment).to be == member.assignment
+          expect(description.group_epoch).to be >= 1
+          expect(admin.list_groups.find {|g| g.group_id == group}&.protocol_type).to be == "consumer"
+        end
+        consumer.close
+      end
+    end
+
+    it "rebalances cooperatively (KIP-429): two members, a third joins, and the partitions they keep are never revoked" do
+      topic = ig_topic("m6b-coop", 6)
+      group = ig_unique("m6b-gcoop")
+      all = Array.new(6) {|i| IT::TopicPartition[topic, i]}
+      Sync do |task|
+        options = {partition_assignors: [:cooperative_sticky]}
+        revoked = Hash.new {|h, k| h[k] = []}
+        assigned = Hash.new {|h, k| h[k] = []}
+        join = lambda do |name|
+          ig_consumer(group, "m6b-co-#{name}", **options).tap do |c|
+            c.subscribe([topic], on_revoked: ->(parts) {revoked[name].concat(parts)},
+              on_assigned: ->(parts) {assigned[name].concat(parts)})
+          end
+        end
+        pair = %w[a b].map {|n| join.call(n)}
+        pollers = pair.map {|c| task.async {loop {c.poll(timeout: 0.2)}}}
+        expect(ig_stable(pair, 6)).to be == true
+        expect(ig_state(group)["ASSIGNMENT-STRATEGY"]).to be == "cooperative-sticky"
+        before = pair.map {|c| c.assignment.sort}
+        expect(revoked).to be == {}
+
+        third = join.call("c")
+        pollers << task.async {loop {third.poll(timeout: 0.2)}}
+        everyone = pair + [third]
+        expect(ig_stable(everyone, 6)).to be == true
+        expect(everyone.map {|c| c.assignment.size}).to be == [2, 2, 2]
+        expect(everyone.flat_map(&:assignment).sort).to be == all
+        # the old members only gave partitions away; each revoked exactly what it no longer holds, never a kept one
+        %w[a b].each_with_index do |name, i|
+          expect(pair[i].assignment - before[i]).to be == []
+          expect(revoked[name].sort).to be == (before[i] - pair[i].assignment).sort
+        end
+        expect(revoked["c"]).to be == []
+        members = ig_members(group)
+        everyone.each do |c|
+          expect(members.find {|m| m[:consumer_id] == c.member_id}[:assignment].sort).to be == c.assignment.sort
+        end
+        pollers.each(&:stop)
+        everyone.each(&:close)
+        expect(ig_until(10) {ig_members(group).empty?}).to be == true
+      end
+    end
+
+    it "shares a cooperative group with the Java console consumer (CooperativeStickyAssignor): two of ours plus Java" do
+      topic = ig_topic("m6b-cojava", 6)
+      group = ig_unique("m6b-gcojava")
+      all = Array.new(6) {|i| IT::TopicPartition[topic, i]}
+      java_out = Tempfile.new("java-coop")
+      java = nil
+      Sync do |task|
+        revoked = Hash.new {|h, k| h[k] = []}
+        pair = %w[a b].map do |n|
+          ig_consumer(group, "m6b-cj-#{n}", partition_assignors: [:cooperative_sticky]).tap do |c|
+            c.subscribe([topic], on_revoked: ->(parts) {revoked[n].concat(parts)})
+          end
+        end
+        seen = {}
+        pair.each {|c| ig_run_consumer(task, c, seen, -> {false})}
+        expect(ig_stable(pair, 6)).to be == true
+        before = pair.map {|c| c.assignment.sort}
+        java = Process.spawn("docker", "exec", IG_CONTAINER, "#{IG_CLI}/kafka-console-consumer.sh",
+          "--bootstrap-server", "localhost:9092", "--topic", topic, "--group", group, "--timeout-ms", "60000",
+          "--consumer-property", "partition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStickyAssignor",
+          out: java_out.path, err: java_out.path)
+        ok = ig_until(60) {ig_members(group).size == 3 && pair.all? {|c| c.group_state == :stable && c.assignment.size == 2}}
+        warn "java output: #{File.read(java_out.path).lines.last(5).join}" unless ok
+        expect(ok).to be == true
+        members = ig_members(group)
+        expect(members.flat_map {|m| m[:assignment]}.sort).to be == all
+        expect(members.map {|m| m[:assignment].size}).to be == [2, 2, 2]
+        expect(members.find {|m| !pair.map(&:member_id).include?(m[:consumer_id])}[:client]).to be(:start_with?, "console-consumer")
+        expect(ig_state(group)["ASSIGNMENT-STRATEGY"]).to be == "cooperative-sticky"
+        # Java's assignor handled our owned partitions: ours kept most of what they had and revoked only what moved
+        %w[a b].each_with_index do |name, i|
+          expect(pair[i].assignment - before[i]).to be == []
+          expect(revoked[name].sort).to be == (before[i] - pair[i].assignment).sort
+        end
+        # ours leaves, then Java and the remaining one share all six
+        pair.first.close
+        expect(ig_until(60) {(m = ig_members(group)).size == 2 && m.sum {|x| x[:assignment].size} == 6 && pair.last.assignment.size == 3}).to be == true
+        pair.each(&:close)
+      ensure
+        if java
+          Process.kill("TERM", java) rescue nil
+          Process.wait(java) rescue nil
+        end
+        java_out.close!
       end
     end
 

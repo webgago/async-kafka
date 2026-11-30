@@ -6,6 +6,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A newer run for the same pull request (or the same branch, for manual dispatches) cancels the older one, so
+# superseded commits do not hold the runner queue. Pushes to main are never cancelled: each gets its own group (by
+# commit), because a group keeps only one pending run even without cancel-in-progress, so every merge gets a full run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -28,9 +35,25 @@ jobs:
       fail-fast: false
       matrix:
         ruby: ["3.3", "3.4"]
+        kafka: ["4.0.0"]
+        include:
+          # One Kafka 3.x broker, on one Ruby, to catch 4.0-only assumptions.
+          - ruby: "3.4"
+            kafka: "3.9.2"
+          # The latest patch of each newer minor line (apache/kafka image tags), on one Ruby.
+          - ruby: "3.4"
+            kafka: "4.1.2"
+          - ruby: "3.4"
+            kafka: "4.2.2"
+          - ruby: "3.4"
+            kafka: "4.3.2"
+          - ruby: "3.4"
+            kafka: "4.4.0"
+    name: integration (ruby ${{ matrix.ruby }}, kafka ${{ matrix.kafka }})
     env:
       BUNDLE_WITH: runner
       LANG: C.UTF-8
+      KAFKA_VERSION: ${{ matrix.kafka }}
     steps:
       - uses: actions/checkout@v6
       - uses: ruby/setup-ruby@v1
@@ -59,3 +82,129 @@ jobs:
       - name: Stop the broker
         if: always()
         run: docker compose down -v
+
+  examples:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BUNDLE_WITH: runner
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Start the examples broker
+        run: docker compose -f examples/docker-compose.yml up -d --wait
+      - name: Run the examples
+        run: EXAMPLES_RUNNER=1 bundle exec rake test:integration:examples
+      - name: Broker logs
+        if: failure()
+        run: docker compose -f examples/docker-compose.yml logs kafka
+      - name: Stop the broker
+        if: always()
+        run: docker compose -f examples/docker-compose.yml down -v
+
+  # The TLS/SASL broker publishes ports 9092-9097, so it gets a runner of its own.
+  security:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.0.0", "4.4.0"]
+    name: security (kafka ${{ matrix.kafka }})
+    env:
+      KAFKA_VERSION: ${{ matrix.kafka }}
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Start the security broker
+        run: test/integration/security/up.sh "$RUNNER_TEMP/kafka-security"
+      - name: Security integration tests
+        run: KAFKA_SECURITY_DIR="$RUNNER_TEMP/kafka-security" bundle exec rake test:integration:security
+      - name: Broker logs
+        if: failure()
+        run: docker logs --tail 200 asynckafka-m8
+      - name: Stop the broker
+        if: always()
+        run: docker rm -fv asynckafka-m8
+
+  # Restarts the broker's container, so it runs against a broker of its own.
+  restart:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.0.0", "4.4.0"]
+    name: restart (kafka ${{ matrix.kafka }})
+    env:
+      KAFKA_VERSION: ${{ matrix.kafka }}
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Start the Kafka broker
+        run: docker compose up -d --wait
+      - name: Wait for the broker
+        run: |
+          for i in $(seq 1 45); do
+            if docker compose exec -T kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1; then
+              echo "broker ready after ~$((i * 2))s"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "broker did not become ready in 90s" >&2
+          docker compose logs kafka
+          exit 1
+      - name: Restart integration tests
+        run: KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration:restart
+      - name: Broker logs
+        if: failure()
+        run: docker compose logs kafka
+      - name: Stop the broker
+        if: always()
+        run: docker compose down -v
+
+  # Three brokers and a controller (ports 19092/29092/39092), whose containers the tests stop and start: a runner of its own.
+  cluster:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.0.0", "4.4.0"]
+    name: cluster (kafka ${{ matrix.kafka }})
+    env:
+      KAFKA_VERSION: ${{ matrix.kafka }}
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Start the three-broker cluster
+        run: docker compose -f test/integration/cluster/docker-compose.yml up -d --wait
+      - name: Cluster integration tests
+        run: bundle exec rake test:integration:cluster
+      - name: Broker logs
+        if: failure()
+        run: docker compose -f test/integration/cluster/docker-compose.yml logs --tail 200
+      - name: Stop the cluster
+        if: always()
+        run: docker compose -f test/integration/cluster/docker-compose.yml down -v

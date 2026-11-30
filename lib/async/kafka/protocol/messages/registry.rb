@@ -29,6 +29,10 @@ require_relative "leave_group_request"
 require_relative "leave_group_response"
 require_relative "sync_group_request"
 require_relative "sync_group_response"
+require_relative "describe_groups_request"
+require_relative "describe_groups_response"
+require_relative "list_groups_request"
+require_relative "list_groups_response"
 require_relative "sasl_handshake_request"
 require_relative "sasl_handshake_response"
 require_relative "api_versions_request"
@@ -37,12 +41,52 @@ require_relative "create_topics_request"
 require_relative "create_topics_response"
 require_relative "delete_topics_request"
 require_relative "delete_topics_response"
+require_relative "delete_records_request"
+require_relative "delete_records_response"
 require_relative "init_producer_id_request"
 require_relative "init_producer_id_response"
+require_relative "offset_for_leader_epoch_request"
+require_relative "offset_for_leader_epoch_response"
+require_relative "add_partitions_to_txn_request"
+require_relative "add_partitions_to_txn_response"
+require_relative "add_offsets_to_txn_request"
+require_relative "add_offsets_to_txn_response"
+require_relative "end_txn_request"
+require_relative "end_txn_response"
+require_relative "txn_offset_commit_request"
+require_relative "txn_offset_commit_response"
+require_relative "describe_acls_request"
+require_relative "describe_acls_response"
+require_relative "create_acls_request"
+require_relative "create_acls_response"
+require_relative "delete_acls_request"
+require_relative "delete_acls_response"
 require_relative "describe_configs_request"
 require_relative "describe_configs_response"
 require_relative "sasl_authenticate_request"
 require_relative "sasl_authenticate_response"
+require_relative "create_partitions_request"
+require_relative "create_partitions_response"
+require_relative "create_delegation_token_request"
+require_relative "create_delegation_token_response"
+require_relative "renew_delegation_token_request"
+require_relative "renew_delegation_token_response"
+require_relative "expire_delegation_token_request"
+require_relative "expire_delegation_token_response"
+require_relative "describe_delegation_token_request"
+require_relative "describe_delegation_token_response"
+require_relative "delete_groups_request"
+require_relative "delete_groups_response"
+require_relative "incremental_alter_configs_request"
+require_relative "incremental_alter_configs_response"
+require_relative "offset_delete_request"
+require_relative "offset_delete_response"
+require_relative "describe_cluster_request"
+require_relative "describe_cluster_response"
+require_relative "consumer_group_heartbeat_request"
+require_relative "consumer_group_heartbeat_response"
+require_relative "consumer_group_describe_request"
+require_relative "consumer_group_describe_response"
 
 module Async
   module Kafka
@@ -61,13 +105,35 @@ module Async
           12 => {name: "Heartbeat", request: HeartbeatRequest, response: HeartbeatResponse}.freeze,
           13 => {name: "LeaveGroup", request: LeaveGroupRequest, response: LeaveGroupResponse}.freeze,
           14 => {name: "SyncGroup", request: SyncGroupRequest, response: SyncGroupResponse}.freeze,
+          15 => {name: "DescribeGroups", request: DescribeGroupsRequest, response: DescribeGroupsResponse}.freeze,
+          16 => {name: "ListGroups", request: ListGroupsRequest, response: ListGroupsResponse}.freeze,
           17 => {name: "SaslHandshake", request: SaslHandshakeRequest, response: SaslHandshakeResponse}.freeze,
           18 => {name: "ApiVersions", request: ApiVersionsRequest, response: ApiVersionsResponse}.freeze,
           19 => {name: "CreateTopics", request: CreateTopicsRequest, response: CreateTopicsResponse}.freeze,
           20 => {name: "DeleteTopics", request: DeleteTopicsRequest, response: DeleteTopicsResponse}.freeze,
+          21 => {name: "DeleteRecords", request: DeleteRecordsRequest, response: DeleteRecordsResponse}.freeze,
           22 => {name: "InitProducerId", request: InitProducerIdRequest, response: InitProducerIdResponse}.freeze,
+          23 => {name: "OffsetForLeaderEpoch", request: OffsetForLeaderEpochRequest, response: OffsetForLeaderEpochResponse}.freeze,
+          24 => {name: "AddPartitionsToTxn", request: AddPartitionsToTxnRequest, response: AddPartitionsToTxnResponse}.freeze,
+          25 => {name: "AddOffsetsToTxn", request: AddOffsetsToTxnRequest, response: AddOffsetsToTxnResponse}.freeze,
+          26 => {name: "EndTxn", request: EndTxnRequest, response: EndTxnResponse}.freeze,
+          28 => {name: "TxnOffsetCommit", request: TxnOffsetCommitRequest, response: TxnOffsetCommitResponse}.freeze,
+          29 => {name: "DescribeAcls", request: DescribeAclsRequest, response: DescribeAclsResponse}.freeze,
+          30 => {name: "CreateAcls", request: CreateAclsRequest, response: CreateAclsResponse}.freeze,
+          31 => {name: "DeleteAcls", request: DeleteAclsRequest, response: DeleteAclsResponse}.freeze,
           32 => {name: "DescribeConfigs", request: DescribeConfigsRequest, response: DescribeConfigsResponse}.freeze,
-          36 => {name: "SaslAuthenticate", request: SaslAuthenticateRequest, response: SaslAuthenticateResponse}.freeze
+          36 => {name: "SaslAuthenticate", request: SaslAuthenticateRequest, response: SaslAuthenticateResponse}.freeze,
+          37 => {name: "CreatePartitions", request: CreatePartitionsRequest, response: CreatePartitionsResponse}.freeze,
+          38 => {name: "CreateDelegationToken", request: CreateDelegationTokenRequest, response: CreateDelegationTokenResponse}.freeze,
+          39 => {name: "RenewDelegationToken", request: RenewDelegationTokenRequest, response: RenewDelegationTokenResponse}.freeze,
+          40 => {name: "ExpireDelegationToken", request: ExpireDelegationTokenRequest, response: ExpireDelegationTokenResponse}.freeze,
+          41 => {name: "DescribeDelegationToken", request: DescribeDelegationTokenRequest, response: DescribeDelegationTokenResponse}.freeze,
+          42 => {name: "DeleteGroups", request: DeleteGroupsRequest, response: DeleteGroupsResponse}.freeze,
+          44 => {name: "IncrementalAlterConfigs", request: IncrementalAlterConfigsRequest, response: IncrementalAlterConfigsResponse}.freeze,
+          47 => {name: "OffsetDelete", request: OffsetDeleteRequest, response: OffsetDeleteResponse}.freeze,
+          60 => {name: "DescribeCluster", request: DescribeClusterRequest, response: DescribeClusterResponse}.freeze,
+          68 => {name: "ConsumerGroupHeartbeat", request: ConsumerGroupHeartbeatRequest, response: ConsumerGroupHeartbeatResponse}.freeze,
+          69 => {name: "ConsumerGroupDescribe", request: ConsumerGroupDescribeRequest, response: ConsumerGroupDescribeResponse}.freeze
         }.freeze
       end
     end

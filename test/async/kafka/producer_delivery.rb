@@ -329,15 +329,15 @@ describe "Async::Kafka::Producer delivery" do
       end
     end
 
-    it "surfaces a broker MESSAGE_TOO_LARGE for every record of the batch, each with its own error" do
+    it "splits a batch the broker keeps rejecting as MESSAGE_TOO_LARGE down to single records, each failing with its own error" do
       pt_run(topics: {"t" => 1}, linger: 0.05, idempotent: false) do |producer, broker|
-        pt_script(broker, pt_fail(10))
+        broker.produce_hook = ->(_call) {pt_fail(10)}
         handles = 3.times.map {|i| producer.produce("t", "v#{i}")}
         errors = pt_wait_all(handles)
         expect(errors.map(&:class).uniq).to be == [PK::Errors::MessageTooLarge]
         expect(errors.map(&:object_id).uniq.size).to be == 3
-        expect(errors.first.message).to be(:include?, "t-0 (3 records)")
-        expect(broker.produce_calls.size).to be == 1
+        expect(errors.first.message).to be(:include?, "t-0 (1 records)")
+        expect(broker.produce_calls.size).to be > 1
       end
     end
 
@@ -623,20 +623,152 @@ describe "Async::Kafka::Producer delivery" do
       directory = FakeBroker::Directory.new({"t" => [1, 1, 1]})
       FakeBroker.run(directory: directory, node_id: 1) do |one, task|
         two = FakeBroker.new(node_id: 2, directory: directory).start(task)
-        producer = PK::Producer.new(bootstrap_servers: one.address, **pt_options(max_batch_bytes: 250, linger: 0))
+        # The Metadata answer takes 300 ms, far longer than the retry backoff (10 ms): the failed batches wait for
+        # that round instead of going to the old leader again and failing once more.
+        [one, two].each {|broker| broker.on(3) {|_request| FakeBroker::Delay.new(0.3, nil)}}
+        producer = PK::Producer.new(bootstrap_servers: one.address,
+          **pt_options(max_batch_bytes: 250, linger: 0))
         begin
           3.times {|p| producer.produce_sync("t", "warm-#{p}", partition: p, timeout: 3)}
           directory.topics["t"] = [2, 2, 2] # the producer does not know yet
           before = one.requests_for(3).size + two.requests_for(3).size
+          stale_before = one.produce_calls.size
           handles = 9.times.map {|i| producer.produce("t", pt_record(i), partition: i % 3)}
           expect(pt_wait_all(handles).map(&:class).uniq).to be == [PK::DeliveryReport]
           after = one.requests_for(3).size + two.requests_for(3).size
           expect(after - before).to be == 1
           expect(two.produce_calls.flat_map {|c| c.partitions.size}.sum).to be >= 3
           3.times {|p| expect(pt_log(two, "t", p).size).to be == 4} # the warm-up record and three more
-          expect(one.produce_calls.size).to be >= 1 # the stale attempts
+          # Only the first attempts hit the old leader: the retries were held until the round was done.
+          expect(one.produce_calls.size - stale_before).to be <= 3
+          expect(one.produce_calls.size - stale_before).to be >= 1
         ensure
           producer.close(flush: false)
+        end
+      end
+    end
+
+    it "holds a batch that failed with NOT_LEADER_OR_FOLLOWER until the metadata round it asked for is done" do
+      directory = FakeBroker::Directory.new({"t" => [1]})
+      FakeBroker.run(directory: directory, node_id: 1) do |one, task|
+        two = FakeBroker.new(node_id: 2, directory: directory).start(task)
+        [one, two].each {|broker| broker.on(3) {|_request| FakeBroker::Delay.new(0.3, nil)}}
+        producer = PK::Producer.new(bootstrap_servers: one.address, **pt_options(retries: 2, linger: 0))
+        begin
+          producer.produce_sync("t", "warm", partition: 0, timeout: 3)
+          directory.topics["t"] = [2]
+          # Two retries would have been spent (and the record failed) within the 300 ms of the round.
+          expect(producer.produce_sync("t", "after-move", partition: 0, timeout: 3).offset).to be == 1
+          expect(one.produce_calls.size).to be == 2 # the warm-up and the one stale attempt
+          expect(pt_log(two, "t", 0).size).to be == 2
+        ensure
+          producer.close(flush: false)
+        end
+      end
+    end
+
+    it "releases held batches after a failed round so that they retry and run out of their retries as before" do
+      directory = FakeBroker::Directory.new({"t" => [1]})
+      FakeBroker.run(directory: directory, node_id: 1) do |one, _task|
+        producer = PK::Producer.new(bootstrap_servers: one.address, **pt_options(retries: 1, linger: 0, delivery_timeout: 5))
+        begin
+          producer.produce_sync("t", "warm", partition: 0, timeout: 3)
+          one.on(3) {|_request| FakeBroker::Disconnect.new}
+          directory.topics["t"] = [9] # nobody
+          handle = producer.produce("t", "lost", partition: 0)
+          outcome = pt_outcome {handle.wait(timeout: 4)}
+          expect(outcome).to be_a(StandardError)
+          expect(outcome).not.to be_a(PK::DeliveryTimeoutError)
+        ensure
+          producer.close(flush: false)
+        end
+      end
+    end
+
+    describe "leader hints (KIP-951)" do
+      def hinted_cluster
+        directory = FakeBroker::Directory.new({"t" => [1]})
+        FakeBroker.run(directory: directory, node_id: 1) do |one, task|
+          two = FakeBroker.new(node_id: 2, directory: directory).start(task)
+          one.leader_hints = true
+          yield directory, one, two
+        end
+      end
+
+      it "follows the leader named in the Produce response without any Metadata request" do
+        hinted_cluster do |directory, one, two|
+          producer = PK::Producer.new(bootstrap_servers: one.address, **pt_options(linger: 0))
+          begin
+            producer.produce_sync("t", "warm", partition: 0, timeout: 3)
+            expect(producer.produce_sync("t", "warm2", partition: 0, timeout: 3).offset).to be == 1
+            directory.move_leader("t", 0, 2) # the epoch goes up; the producer does not know
+            before = one.requests_for(3).size + two.requests_for(3).size
+            expect(producer.produce_sync("t", "moved", partition: 0, timeout: 3).offset).to be == 2
+            expect(one.requests_for(3).size + two.requests_for(3).size - before).to be == 0
+            expect(two.produce_calls.size).to be == 1
+            expect(pt_log(two, "t", 0).size).to be == 3
+          ensure
+            producer.close(flush: false)
+          end
+        end
+      end
+
+      it "adds a broker it did not know from node_endpoints" do
+        directory = FakeBroker::Directory.new({"t" => [1]})
+        FakeBroker.run(directory: directory, node_id: 1) do |one, task|
+          one.leader_hints = true
+          producer = PK::Producer.new(bootstrap_servers: one.address, **pt_options(linger: 0))
+          begin
+            producer.produce_sync("t", "warm", partition: 0, timeout: 3)
+            two = FakeBroker.new(node_id: 2, directory: directory).start(task) # joins after the producer's metadata
+            one.hint_endpoints = [2]
+            directory.move_leader("t", 0, 2)
+            before = one.requests_for(3).size + two.requests_for(3).size
+            expect(pt_cluster(producer).cached_metadata.brokers.key?(2)).to be == false
+            expect(producer.produce_sync("t", "moved", partition: 0, timeout: 3).offset).to be == 1
+            expect(one.requests_for(3).size + two.requests_for(3).size - before).to be == 0
+            expect(pt_cluster(producer).cached_metadata.brokers.key?(2)).to be == true
+          ensure
+            producer.close(flush: false)
+          end
+        end
+      end
+
+      it "ignores a hint whose leader_epoch is not newer than the cached one, and refreshes metadata instead" do
+        hinted_cluster do |directory, one, two|
+          producer = PK::Producer.new(bootstrap_servers: one.address, **pt_options(linger: 0))
+          begin
+            producer.produce_sync("t", "warm", partition: 0, timeout: 3)
+            cluster = pt_cluster(producer)
+            epoch = cluster.cached_metadata.topics["t"].partition(0).leader_epoch
+            # The leader moved without a new epoch (the hint says epoch == cached): the hint is stale.
+            directory.topics["t"] = [2]
+            before = one.requests_for(3).size + two.requests_for(3).size
+            expect(producer.produce_sync("t", "moved", partition: 0, timeout: 3).offset).to be == 1
+            expect(one.requests_for(3).size + two.requests_for(3).size - before).to be == 1
+            expect(cluster.cached_metadata.topics["t"].partition(0).leader_epoch).to be == epoch
+          ensure
+            producer.close(flush: false)
+          end
+        end
+      end
+
+      it "applies a hint only when its epoch is newer (Cluster#apply_leader_hint)" do
+        hinted_cluster do |directory, one, _two|
+          cluster = PK::Cluster.new(bootstrap_servers: one.address)
+          begin
+            cluster.refresh_metadata!(force: true)
+            epoch = cluster.cached_metadata.topics["t"].partition(0).leader_epoch
+            expect(cluster.apply_leader_hint("t", 0, leader_id: 2, leader_epoch: epoch)).to be == false
+            expect(cluster.apply_leader_hint("t", 0, leader_id: 2, leader_epoch: epoch + 1)).to be == true
+            expect(cluster.cached_metadata.topics["t"].partition(0).leader).to be == 2
+            expect(cluster.apply_leader_hint("t", 0, leader_id: 1, leader_epoch: epoch + 1)).to be == false # not newer
+            expect(cluster.apply_leader_hint("t", 0, leader_id: 7, leader_epoch: epoch + 5)).to be == false # unknown broker
+            expect(cluster.apply_leader_hint("t", 3, leader_id: 1, leader_epoch: epoch + 5)).to be == false # unknown partition
+            expect(cluster.cached_metadata.topics["t"].partition(0).leader).to be == 2
+          ensure
+            cluster.close
+          end
         end
       end
     end

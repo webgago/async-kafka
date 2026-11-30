@@ -3,6 +3,8 @@
 The layers below the public `Producer`, `Consumer` and `Processor`: protocol codecs, record batches, and the
 connection and cluster classes. Most applications never touch these.
 
+For the state of the project, how to run the tests and what is still open, see [`docs/dev/`](dev/README.md).
+
 ## Protocol codecs
 
 The wire primitives live in `lib/async/kafka/protocol/{encoder,decoder}.rb`. Message codecs under
@@ -22,8 +24,10 @@ derived from Apache-2.0 licensed definitions; see `NOTICE`.
 ## Record batches
 
 `Async::Kafka::RecordBatch` encodes and decodes Kafka RecordBatch v2 (magic 2) with a pure-Ruby CRC-32C
-(`Async::Kafka::CRC32C`, slice-by-8) and pluggable compression (`Async::Kafka::Compression`). Gzip is built in;
-register snappy, lz4 or zstd yourself, for example zstd with the `zstd-ruby` gem:
+(`Async::Kafka::CRC32C`, slice-by-8) and pluggable compression (`Async::Kafka::Compression`). Gzip is built in; snappy, lz4 and zstd are registered on `Compression.default` and work when their gem is installed
+(`snappy`, `extlz4`, `zstd-ruby`; none is a dependency of async-kafka, and a missing gem raises
+`Protocol::UnsupportedCompressionError` naming it). You can still register your own implementation for any id, for
+example zstd with another binding:
 
 ```ruby
 Async::Kafka::Compression.register(:zstd, id: 4) do |codec|
@@ -35,11 +39,11 @@ bytes = Async::Kafka::RecordBatch.build([Async::Kafka::Record.new(key: "k", valu
 Async::Kafka::RecordBatch.decode_all(fetch_records_bytes) # => {batches: [...], partial: false}
 ```
 
-Snappy needs care: Kafka's Java client frames snappy batches with the Xerial `SnappyOutputStream` format (a
-`0x82 "SNAPPY" 0x00` header with two version words, then blocks that each carry a 4-byte big-endian length),
-not with a bare snappy block. A snappy codec therefore has to write and strip that framing around the gem's
-raw `deflate`/`inflate`; plain `Snappy.inflate` cannot read batches produced by the Java client. This library
-ships no snappy helper and has not been verified against a real Xerial payload.
+The snappy codec reads and writes the Xerial `SnappyOutputStream` framing that Kafka's Java client uses (a
+`0x82 "SNAPPY" 0x00` header with two version words, then blocks that each carry a 4-byte big-endian length), not a bare
+snappy block. It is checked against the documented format and the Kafka and snappy-java sources, and against a real Kafka 4.0.0
+broker and the Java tools in both directions (B-44). The lz4 codec reads and writes the standard LZ4 frame, as Kafka's `Lz4BlockOutputStream`
+does.
 
 `decode_all` skips a trailing truncated batch (`partial: true`), raises `Protocol::CorruptBatchError` on a CRC
 mismatch and enforces a decompressed-size limit (256 MiB by default).
@@ -66,8 +70,6 @@ Sync do
   conn.request(Async::Kafka::Protocol::Messages::MetadataRequest.new(topics: nil)) # version negotiated
   cluster.close
 end
-
-Async::Kafka::Retry.run(retries: 5, deadline: 30) {|attempt| cluster.refresh_metadata!(force: true)}
 ```
 
 `Async::Kafka::Connection` is one TCP connection: pipelined requests (`max_in_flight`, default 5), one reader

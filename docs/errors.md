@@ -34,10 +34,13 @@ Async::Kafka::Error
  |- AuthenticationError, TlsError  never transient: the same credentials or certificate will fail again
  |- KafkaError                     one Errors::* class per broker error code (retriable ones are transient)
  |   `- OffsetOutOfRangeError      (auto_offset_reset: :none)
+ |       `- LogTruncationError     (auto_offset_reset: :none; the log was truncated below the position, KIP-320)
  |- StateError                     NotAssignedError, an operation not allowed in the consumer's current mode
  |- FetchError                     RecordDecodeError, RecordTooLargeError: one partition's records are unusable
  |- CommitFailedError, NoOffsetError, ReactorRequiredError
  |- MessageTooLargeError, BufferFullError, ProducerFatalError, ConsumerFatalError
+ |   `- ProducerFencedError        a newer producer took over the transactional_id
+ |- TransactionAbortableError      the transaction must be aborted; TransactionAbortedError: a record discarded by an abort
  |- WaitTimeoutError, DeliveryTimeoutError    (and RequestTimeoutError above)
  `- Protocol::Error                DecodeError, EncodeError, UnsupportedVersionError, ...
 ```

@@ -28,7 +28,7 @@ module Async
     # `request_sent?` tells whether bytes of the request may have reached the broker. A dial error
     # (nothing sent) is always safe to resend (`safe_to_resend?`); after a send the request may have been
     # applied, so `safe_to_resend?` and `retriable?` are false and `maybe_delivered?` is true.
-    # Retry.run(idempotent: true) retries those too. The failure itself is always `transient?`: another
+    # The coordinator lookup (idempotent) retries those too. The failure itself is always `transient?`: another
     # attempt (a new connection, another broker) may well succeed.
     class ConnectionError < Error
       attr_reader :host, :port
@@ -170,6 +170,20 @@ module Async
     # The producer hit an error it cannot recover from (or an internal failure); every pending record fails
     # with it and the producer refuses new records. `cause` holds the original error.
     class ProducerFatalError < Error; end
+
+    # The producer's transactional id is used by a newer producer (PRODUCER_FENCED, or INVALID_PRODUCER_EPOCH when an
+    # older epoch is used): this producer can never write transactionally again and must be closed. A ProducerFatalError;
+    # `cause` holds the broker's error.
+    class ProducerFencedError < ProducerFatalError; end
+
+    # An error that ends the current transaction but not the producer: `abort_transaction` (or the `transaction` block,
+    # which does it) clears it and the producer can begin another transaction. `cause` holds the original error (a
+    # failed delivery, a broker answer, ...); a commit that would lose records raises this instead of committing.
+    class TransactionAbortableError < Error; end
+
+    # The error of the delivery handles of records that were still buffered (not sent yet) when their transaction was
+    # aborted.
+    class TransactionAbortedError < Error; end
 
     # delivery_timeout passed before the record was acknowledged. `last_error` is the last retriable error
     # seen for the batch (nil if it never got that far).
@@ -324,6 +338,20 @@ module Async
         entry = Errors.for_code(Errors::Code::OFFSET_OUT_OF_RANGE)
         super(entry.code, entry.name, "offset #{offset} is out of range for #{topic}-#{partition}#{detail && " (#{detail})"}",
           nil, retriable: false)
+      end
+    end
+
+    # KIP-320: the log of a partition was truncated below the consumer's position (a leader change lost records the
+    # consumer had already read) and `auto_offset_reset` is :none, so the consumer cannot move itself. `offset` is the
+    # position, `divergent_offset` the first offset known to diverge (nil when the broker no longer knows the
+    # position's epoch). The partition waits for a seek.
+    class LogTruncationError < OffsetOutOfRangeError
+      attr_reader :divergent_offset
+
+      def initialize(topic:, partition:, offset:, divergent_offset: nil, detail: nil)
+        @divergent_offset = divergent_offset
+        super(topic: topic, partition: partition, offset: offset,
+          detail: "the log was truncated#{divergent_offset && " to offset #{divergent_offset}"}#{detail && ", #{detail}"}")
       end
     end
   end

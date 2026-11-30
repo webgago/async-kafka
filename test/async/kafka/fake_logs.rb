@@ -5,7 +5,7 @@ require "async/kafka"
 # One partition log for FakeBroker's Fetch and ListOffsets: encoded RecordBatches (built with the project's own
 # codec) with transaction bookkeeping like a broker's (open transactions, last stable offset, aborted list).
 class FakeLog
-  Entry = Struct.new(:base_offset, :last_offset, :bytes)
+  Entry = Struct.new(:base_offset, :last_offset, :bytes, :epoch)
   Aborted = Struct.new(:producer_id, :first_offset, :marker_offset)
 
   attr_reader :entries, :aborted, :start_offset
@@ -23,6 +23,25 @@ class FakeLog
   end
 
   def end_offset = @next
+
+  # KIP-320: [epoch, end offset] of the log of `epoch` as a broker answers OffsetsForLeaderEpoch and Fetch's
+  # diverging_epoch check: the largest epoch of the stored batches that is not above `epoch`, and where its log ends
+  # (the first offset of the next epoch, or the log end). [-1, -1] when there is none.
+  def end_offset_for_epoch(epoch)
+    found = @entries.map(&:epoch).uniq.select {|e| e <= epoch}.max
+    return [-1, -1] unless found
+    after = @entries.find {|e| e.epoch > found}
+    [found, after ? after.base_offset : @next]
+  end
+
+  # A leader change that loses what followed `offset`: the batches at or after it are dropped (they must start on a
+  # batch boundary) and the leader epoch becomes `epoch`.
+  def truncate_to(offset, epoch)
+    @entries.reject! {|e| e.base_offset >= offset}
+    @times.reject! {|record_offset, _| record_offset >= offset}
+    @next = offset
+    @leader_epoch = epoch
+  end
   def high_watermark = @next
   def last_stable_offset = @open.values.min || @next
 
@@ -30,7 +49,7 @@ class FakeLog
   # `offsets:` gives explicit record offsets (holes, as after compaction); `last_offset:` makes the batch claim
   # to end later than its last record (records compacted away at the end). Returns the batch's base offset.
   def append(records, compression: :none, producer_id: -1, transactional: false, offsets: nil, last_offset: nil,
-    base_offset: nil, registry: Async::Kafka::Compression.default, timestamp_type: :create_time)
+    base_offset: nil, registry: Async::Kafka::Compression.default, timestamp_type: :create_time, epoch: nil)
     base = base_offset || offsets&.first || @next
     recs = records.each_with_index.map do |r, i|
       r = {value: r} if r.is_a?(String)
@@ -40,7 +59,7 @@ class FakeLog
     end
     bytes = Async::Kafka::RecordBatch.build(recs, base_offset: base, compression: compression, registry: registry,
       producer_id: producer_id, producer_epoch: producer_id >= 0 ? 0 : -1, transactional: transactional,
-      partition_leader_epoch: @leader_epoch, timestamp_type: timestamp_type)
+      partition_leader_epoch: epoch || @leader_epoch, timestamp_type: timestamp_type)
     last = recs.map(&:offset).max
     if last_offset && last_offset != last
       bytes = bytes.dup
@@ -100,7 +119,7 @@ class FakeLog
   private
 
   def add(base, last, bytes)
-    @entries << Entry.new(base, last, bytes)
+    @entries << Entry.new(base, last, bytes, bytes.byteslice(12, 4).unpack1("l>"))
     @next = last + 1 if last + 1 > @next
   end
 end

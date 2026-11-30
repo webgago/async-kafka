@@ -7,18 +7,17 @@ corresponds to, where there is one. Times are in seconds (Java uses milliseconds
 against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::ConfigError` with a
 "did you mean" hint; an invalid value raises `ConfigError` naming the option.
 
-- `Producer` and `Consumer` also take the `Cluster` options (connection, security and metadata
-  settings) and pass them on; they are ignored when `cluster:` is given (that cluster keeps its own settings).
-- `Producer` and `Consumer` (and so `Processor`) take their bootstrap servers from `bootstrap_servers:`, or
+- `Producer`, `Consumer` and `Admin` also take the `Cluster` options (connection, security and metadata
+  settings) and pass them on; they are ignored, with a logged warning, when `cluster:` is given (that cluster keeps its own settings).
+- `Producer`, `Consumer` (and so `Processor`) and `Admin` take their bootstrap servers from `bootstrap_servers:`, or
   from `cluster:`, or, when neither is given, from the environment variable `KAFKA_BOOTSTRAP_SERVERS`
   (`"host:port"` entries, comma separated). `Cluster.new` does not read the environment.
 - `Processor` takes its own options below and passes everything else to the `Consumer` it builds
   (`enable_auto_commit` is owned by the processor and cannot be turned on).
-- `Admin` has few options of its own; they are listed in [admin.md](admin.md), so it has no table here.
 - Options marked "test hook" (`clock:`, `random:`, `owner_check_interval:`, `logger:`, `parent:`) are
   `@api private`: they exist for the test suite, are not listed in the tables and may change without notice.
   They are listed under each table.
-- A client builds one runtime (`logger:`, `clock:`, `random:`) and passes it to everything it creates, the `Cluster` it
+- A client builds one runtime (`logger:`, `clock:`, `random:`, `instrumentation:`) and passes it to everything it creates, the `Cluster` it
   builds included. With a shared `cluster:`, the client's own runtime serves the client's components (accumulator,
   fetcher, group member, ...), while the connections, metadata tracker and metadata ages of that cluster keep the
   runtime the cluster was created with.
@@ -33,16 +32,21 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 | `key_serializer` | nil | callable |  | like value_serializer, for keys |
 | `acks` | :all | :all, 1 or 0 | acks | how many replicas must acknowledge a write; an unset acks lets retries: 0 switch idempotence off, an explicit one other than :all conflicts with it |
 | `idempotent` | true (see acks and retries) | true/false | enable.idempotence | acquire a producer id and number batches so retries cannot duplicate or reorder records |
+| `transactional_id` | nil | string | transactional.id | makes the producer transactional (`init_transactions`, `begin_transaction`, `commit_transaction`, ...); implies idempotence; every record must be produced inside a transaction. Producers with the same id fence each other |
+| `transaction_timeout` | 60 | seconds | transaction.timeout.ms | how long the transaction coordinator waits for a transaction to be committed or aborted before it aborts it itself (the broker's transaction.max.timeout.ms caps it); only with transactional_id |
 | `linger` | 0.01 | seconds | linger.ms | how long a batch may wait for more records |
 | `max_batch_bytes` | 1000000 | bytes | batch.size | upper bound of one record batch (a single larger record within max_message_bytes still goes alone) |
 | `max_message_bytes` | max_batch_bytes | bytes | max.request.size (Java caps a record with it too) | largest single record accepted |
 | `max_buffered_records` | 50000 | records |  | buffer limit; `produce` waits (max_block) when it is reached |
 | `max_buffered_bytes` | 67108864 | bytes | buffer.memory | buffer limit in bytes; `produce` waits (max_block) when it is reached |
-| `max_request_bytes` | 8000000 | bytes | max.request.size | upper bound of one Produce request |
+| `max_request_bytes` | 8000000 | bytes | max.request.size (Java uses it for records too; see max_message_bytes) | upper bound of one Produce request |
 | `delivery_timeout` | 120 | seconds | delivery.timeout.ms | from the moment a record is buffered until it is acknowledged or failed; at least linger + request_timeout |
 | `retries` | 2147483647 | count | retries | retries per batch, still bounded by delivery_timeout |
 | `compression` | :none | :none, :gzip, ... or a registered codec | compression.type | batch compression codec (see Async::Kafka::Compression) |
-| `partitioner` | Partitioner::Default.new | callable | partitioner.class | chooses a record's partition (see Async::Kafka::Partitioner) |
+| `partitioner` | Partitioner::Default.new | callable | partitioner.class (Java takes a class name, here a callable) | chooses a record's partition (see Async::Kafka::Partitioner) |
+| `partitioner_adaptive_partitioning` | true | true/false | partitioner.adaptive.partitioning.enable | KIP-794: the built-in partitioner moves keyless records to the partition with the fewest batches queued more often (it draws the next partition at random, weighted by the queue sizes) instead of rotating evenly. No effect on keyed records, on a custom `partitioner:`, or while all queues are equally long |
+| `partitioner_availability_timeout` | 0 | seconds | partitioner.availability.timeout.ms | KIP-794: a broker that has taken no batch for this long while batches wait for it is treated as unavailable: the built-in partitioner does not choose its partitions for new keyless records. 0 turns this off. Only with partitioner_adaptive_partitioning |
+| `partitioner_ignore_keys` | false | true/false | partitioner.ignore.keys | the built-in partitioner treats every record as keyless (the key is still sent); no effect on a custom `partitioner:` |
 | `max_in_flight` | 5 | requests | max.in.flight.requests.per.connection | requests in flight per broker (and, with idempotence, batches per partition) |
 | `retry_ambiguous` | true | true/false |  | retry a request whose outcome is unknown (at least once); false fails those records instead (at most once) |
 | `max_block` | nil (forever) | seconds | max.block.ms | how long `produce` waits for buffer room before BufferFullError |
@@ -52,6 +56,7 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 | `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay between retries (jittered, exponential up to retry_backoff_max) |
 | `retry_backoff_max` | 1.0 | seconds | retry.backoff.max.ms | largest delay between retries |
 | `metadata_wait` | 60 | seconds | max.block.ms (Java also uses it for the metadata wait) | how long `produce` waits for the metadata of a topic it has not seen yet (the first attempt always runs, so 0 means a single attempt) |
+| `instrumentation` | nil | callable |  | receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); nil (the default) costs nothing; see docs/metrics.md |
 
 Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`.
 
@@ -64,35 +69,41 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`
 | `key_deserializer` | nil | callable |  | turns the bytes of a (non-nil) key into the record's `key`; the bytes stay in `raw_key` (default: binary Strings) |
 | `value_deserializer` | nil | callable |  | like key_deserializer, for values |
 | `isolation_level` | :read_uncommitted | :read_uncommitted or :read_committed | isolation.level | with :read_committed aborted transactions are skipped and only records below the last stable offset are returned |
-| `auto_offset_reset` | :latest | :earliest, :latest or :none | auto.offset.reset | where a partition without a position starts, or restarts after OFFSET_OUT_OF_RANGE; :none raises NoOffsetError / OffsetOutOfRangeError from poll instead |
+| `auto_offset_reset` | :latest | :earliest, :latest or :none | auto.offset.reset | where a partition without a position starts, or restarts after OFFSET_OUT_OF_RANGE; :none raises NoOffsetError / OffsetOutOfRangeError (LogTruncationError after a log truncation, KIP-320) from poll instead |
 | `fetch_min_bytes` | 1 | bytes | fetch.min.bytes | the broker answers a Fetch when this many bytes are ready or fetch_max_wait passed |
 | `fetch_max_wait` | 0.5 | seconds | fetch.max.wait.ms | see fetch_min_bytes; must be shorter than request_timeout |
 | `fetch_max_bytes` | 52428800 | bytes | fetch.max.bytes | upper bound of one Fetch response (soft: the first batch is always sent) |
 | `max_partition_fetch_bytes` | 1048576 | bytes | max.partition.fetch.bytes | per partition and request; also the size at which a partition's buffer counts as full. A larger batch makes the consumer ask for more (doubling) before RecordTooLargeError |
+| `fetch_sessions` | true | true or false |  | use incremental fetch sessions (KIP-227): after a full first Fetch, a request carries only the partitions that changed, which cuts the request size and the broker's work on a consumer with many partitions per broker. false sends every partition in every Fetch (the Java client has no option for this) |
 | `max_buffered_bytes` | 67108864 | bytes |  | bound on decoded records not yet returned by poll (an estimate: key + value + headers + 128 per record; soft) |
 | `max_buffered_records` | 50000 | records |  | bound on decoded records not yet returned by poll (soft) |
-| `connections_max_idle` | 600 | seconds | connections.max.idle.ms (here only for brokers that lead none of the assigned partitions) | a broker that led none of the assigned partitions for this long gets its fetch fiber and connection released (they come back if it leads one again) |
-| `api_timeout` | 30 | seconds | default.api.timeout.ms | how long beginning_offsets & co. keep retrying retriable errors |
+| `connections_max_idle` | 600 | seconds | connections.max.idle.ms (here only for brokers that lead none of the assigned partitions; Java's default is 540 s) | a broker that led none of the assigned partitions for this long gets its fetch fiber and connection released (they come back if it leads one again) |
+| `client_rack` | nil | string | client.rack | the rack (availability zone) of this consumer; with it the consumer may fetch from a follower in the same rack when the brokers run `replica.selector.class=RackAwareReplicaSelector` (KIP-392). Sent as the Fetch `rack_id` and in the group subscription |
+| `api_timeout` | 30 | seconds | default.api.timeout.ms | how long beginning_offsets & co. keep retrying retriable errors (Java's default is 60 s) |
+| `compression_registry` | nil | Compression::Registry |  | the codecs used to decompress fetched batches (default: `Compression.default`, the process-wide registry); a consumer with its own registry needs no global registration |
 | `client_id` | "async-kafka-consumer" | string | client.id | sent to the brokers in every request |
 | `request_timeout` | 30 | seconds | request.timeout.ms | seconds for non-fetch requests (ListOffsets) |
 | `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay between retries (jittered, exponential up to retry_backoff_max) |
 | `retry_backoff_max` | 1.0 | seconds | retry.backoff.max.ms | largest delay between retries |
 | `metadata_wait` | 60 | seconds |  | seconds a partition may stay without a leader (or its topic be unknown) before poll raises UnknownTopicOrPartition / LeaderNotAvailable for it |
+| `instrumentation` | nil | callable |  | receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); nil (the default) costs nothing; see docs/metrics.md |
 
 ### Groups
 
 | Option | Default | Unit | Java | Description |
 |---|---|---|---|---|
 | `group_id` | nil | string | group.id | enables `subscribe`, and `commit` / `committed` (also with `assign`) |
+| `group_protocol` | :classic | :classic or :consumer | group.protocol | the group membership protocol: :classic (JoinGroup/SyncGroup, client-side assignors) or :consumer, the next-generation protocol of KIP-848 (ConsumerGroupHeartbeat, broker-side assignment, incremental rebalancing; experimental, needs Kafka 4.0+ with the protocol enabled). With :consumer the broker decides the assignment, the session timeout and the heartbeat interval: partition_assignors must stay unset, heartbeat_interval only paces the first heartbeat, and session_timeout only bounds how long the client waits for an answer before it treats the membership as lost |
+| `group_remote_assignor` | nil | string or nil | group.remote.assignor | with group_protocol: :consumer, the name of the broker-side assignor ("uniform" or "range"; nil: the broker's default, uniform) |
 | `group_instance_id` | nil | string | group.instance.id | static membership: restarting with the same id within session_timeout keeps the partitions without a rebalance |
 | `session_timeout` | 45 | seconds | session.timeout.ms | seconds without a heartbeat after which the broker drops the member |
 | `heartbeat_interval` | 3 | seconds | heartbeat.interval.ms | seconds between heartbeats; must be below session_timeout |
 | `rebalance_timeout` | 300 | seconds | max.poll.interval.ms (for this purpose) | most seconds the member may take after a rebalance started to finish its on_revoked callback and rejoin; also bounds every callback |
 | `max_poll_interval` | rebalance_timeout | seconds or nil | max.poll.interval.ms | seconds without any `poll` call after which the member leaves the group on its own (nil or false turns it off) |
-| `partition_assignors` | [:range, :roundrobin] | :range, :roundrobin or objects | partition.assignment.strategy | in order of preference (see Consumer::Assignors) |
+| `partition_assignors` | [:range, :roundrobin] | :range, :roundrobin, :sticky, :cooperative_sticky or objects | partition.assignment.strategy | in order of preference (see Consumer::Assignors) |
 | `enable_auto_commit` | true | true/false | enable.auto.commit | commit the delivered positions every auto_commit_interval, before every rebalance and on close |
 | `auto_commit_interval` | 5 | seconds | auto.commit.interval.ms | see enable_auto_commit |
-| `leave_on_close` | true; false for a static member | true/false | internal.leave.group.on.close | send LeaveGroup on close |
+| `leave_on_close` | true; false for a static member | true/false | internal.leave.group.on.close (internal, undocumented in Java) | send LeaveGroup on close |
 | `close_timeout` | 10 | seconds | close(Duration) | how long `close` may spend on callbacks, the final commit and LeaveGroup |
 
 Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`.
@@ -122,8 +133,25 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`
 | `on_lost` | nil | callable |  | called when the membership was lost, after the processor's own work |
 | `key_deserializer` | nil | callable |  | applied to message keys (see Consumer) |
 | `value_deserializer` | nil | callable |  | applied to message values (see Consumer) |
+| `instrumentation` | nil | callable |  | receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); nil (the default) costs nothing; see docs/metrics.md |
 
 Test hooks (`@api private`): `logger`, `clock`, `random`.
+
+## Admin
+
+`Async::Kafka::Admin.new(bootstrap_servers:, cluster:, **options)`
+
+| Option | Default | Unit | Java | Description |
+|---|---|---|---|---|
+| `client_id` | "async-kafka-admin" | string | client.id | sent to the brokers in every request |
+| `request_timeout` | 30 | seconds | request.timeout.ms | how long the broker may take to carry out one request |
+| `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay between the attempts of an admin call (jittered, exponential up to retry_backoff_max) |
+| `retry_backoff_max` | 1.0 | seconds | retry.backoff.max.ms | largest delay between retries |
+| `metadata_wait` | 30 | seconds |  | how long `create_topic`, `delete_topic` and `create_partitions` wait for the change to show in the metadata; the call then fails with the topic's own error |
+| `instrumentation` | nil | callable |  | receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); nil (the default) costs nothing; see docs/metrics.md |
+| `api_timeout` | 60 | seconds | default.api.timeout.ms | how long one admin call keeps retrying retriable errors (retries included; each call can override it with `timeout:`); the call then raises Deadline::Exceeded with the last error as its cause |
+
+Test hooks (`@api private`): `clock`, `random`, `logger`.
 
 ## Cluster
 
@@ -134,7 +162,7 @@ Test hooks (`@api private`): `logger`, `clock`, `random`.
 | `client_id` | "async-kafka" | string | client.id | sent to the brokers in every request (the Producer and Consumer default it to their own name) |
 | `connect_timeout` | 10 | seconds | socket.connection.setup.timeout.ms | dialing a broker, including TLS and SASL |
 | `request_timeout_overhead` | 10 | seconds |  | added to a request's own timeout before the connection gives up waiting for the answer |
-| `max_in_flight` | 5 | requests per connection | max.in.flight.requests.per.connection | requests outstanding on one connection |
+| `max_in_flight` | 5 | requests per connection | max.in.flight.requests.per.connection (producer only; the Java consumer has no such key) | requests outstanding on one connection |
 | `max_frame_size` | 104857600 | bytes |  | largest response frame accepted from a broker |
 | `metadata_min_age` | 5 | seconds |  | floor between two metadata refreshes (bypassed after a retriable error) |
 | `metadata_max_age` | 300 | seconds | metadata.max.age.ms | metadata is refreshed on its own once older than this |
@@ -143,6 +171,7 @@ Test hooks (`@api private`): `logger`, `clock`, `random`.
 | `security_protocol` | nil |  | security.protocol | :plaintext, :ssl, :sasl_plaintext or :sasl_ssl (see Security) |
 | `ssl` | nil |  |  | Hash of TLS options (see Security) |
 | `sasl` | nil |  |  | Hash of SASL options (see Security) |
+| `instrumentation` | nil | callable |  | receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); nil (the default) costs nothing; see docs/metrics.md |
 
 Test hooks (`@api private`): `parent`, `clock`, `random`, `logger`.
 

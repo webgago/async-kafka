@@ -9,6 +9,7 @@ require "json"
 require "async/kafka"
 
 require_relative "support"
+require_relative "../async/kafka/fake_token_endpoint"
 
 if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
   IS_DIR = ENV.fetch("KAFKA_SECURITY_DIR")
@@ -23,7 +24,8 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
     out, err, status = Open3.capture3("docker", "exec", "-i", IS_CONTAINER, "/opt/kafka/bin/#{tool}", *args,
       stdin_data: stdin.to_s)
     raise "#{tool} failed (#{status.exitstatus}): #{err[-400..]}" unless status.success?
-    out
+    # Kafka 4.4's CLI tools print "Option --x is deprecated ..." on stdout for options 4.0 still needs.
+    out.lines.reject {|line| line.start_with?("Option --") && line.include?("is deprecated")}.join
   end
 
   def is_unique(prefix) = "#{prefix}-#{Process.pid}-#{rand(1_000_000)}"
@@ -182,6 +184,39 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
       end
     end
 
+    it "SCRAM with non-ASCII passwords: saslprep false sends the raw UTF-8 bytes (like Kafka's tools), true prepares them (RFC 4013)" do
+      # [user, password, works with saslprep: false, works with saslprep: true]
+      cases = [
+        ["uni-nfc", "p\u00e4ssw\u00f6rd-m8", true, true],           # NFKC-stable: both
+        ["uni-nfc", "pa\u0308ssw\u00f6rd-m8", false, true],         # decomposed a + U+0308: only SASLprep composes it
+        ["uni-wide", "\uff50\uff57-m8", true, false],               # the stored raw bytes: SASLprep would send "pw-m8"
+        ["uni-ascii", "\uff21\u00ada-m8-pw", false, true],          # fullwidth A + soft hyphen become "Aa-m8-pw"
+        ["uni-ascii", "Aa-m8-pw", true, true]
+      ]
+      [[:sasl_plaintext, {}], [:sasl_ssl, {ssl: IS_SSL}]].each do |listener, extra|
+        {"SCRAM-SHA-256" => :scram_sha_256, "SCRAM-SHA-512" => :scram_sha_512}.each do |name, mechanism|
+          cases.each do |user, password, raw_ok, prepared_ok|
+            {false => raw_ok, true => prepared_ok}.each do |saslprep, expected|
+              Sync do
+                cluster = IT::Cluster.new(bootstrap_servers: is_bootstrap(listener), security_protocol: listener, connect_timeout: 5,
+                  sasl: {mechanism: mechanism, username: user, password: password, saslprep: saslprep}, **extra)
+                error = is_outcome {cluster.metadata; nil}
+                where = "#{name} on #{listener}, user #{user}, password #{password.unpack("U*").map {|c| format("U+%04X", c)}.join(" ")}, saslprep: #{saslprep}"
+                if expected
+                  expect(error).to be == nil
+                else
+                  expect(error).to be_a(IT::AuthenticationError)
+                  expect(error.message).not.to be(:include?, password)
+                end
+                warn "#{where}: #{error.inspect}" if expected != error.nil?
+                cluster.close
+              end
+            end
+          end
+        end
+      end
+    end
+
     it "rejects an unknown OAUTHBEARER token and an expired one" do
       [-> {"not.a.jwt"}, -> {IS_JWT.call("alice", exp: Time.now.to_i - 3600)}].each do |token|
         Sync do
@@ -192,6 +227,24 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
           expect(error.message).to be(:include?, "OAUTHBEARER")
           cluster.close
         end
+      end
+    end
+
+    it "OAUTHBEARER with the OAuth client-credentials provider against a local token endpoint (token cached across connections, authzid)" do
+      issued = ->(_request, _count) {[200, {access_token: IS_JWT.call("alice"), token_type: "Bearer", expires_in: 3600}]}
+      FakeTokenEndpoint.run(issued) do |endpoint|
+        provider = IT::Security::OAuth::ClientCredentials.new(token_endpoint_url: endpoint.url, client_id: "alice", client_secret: "m8-client-secret")
+        [nil, "alice"].each do |authzid|
+          Sync do
+            sasl = {mechanism: :oauthbearer, token: provider}
+            sasl[:authzid] = authzid if authzid
+            cluster = IT::Cluster.new(bootstrap_servers: is_bootstrap(:sasl_plaintext), security_protocol: :sasl_plaintext,
+              sasl: sasl, connect_timeout: 5)
+            expect(cluster.metadata).not.to be == nil
+            cluster.close
+          end
+        end
+        expect(endpoint.requests.size).to be == 1
       end
     end
 
@@ -345,6 +398,42 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
       end
     end
 
+    # KIP-48: the broker has delegation.token.secret.key (container_start.sh). Tokens are created over SASL_SSL
+    # (not PLAINTEXT, not one-way TLS) as the PLAIN super user admin, then used with SCRAM and tokenauth=true.
+    it "creates, describes, uses, renews and expires a delegation token" do
+      admin_sasl = {mechanism: :plain, username: "admin", password: "admin-pw-m8"}
+      Sync do
+        IT::Admin.open(bootstrap_servers: is_bootstrap(:sasl_ssl), security_protocol: :sasl_ssl, ssl: IS_SSL, sasl: admin_sasl) do |admin|
+          token = admin.create_delegation_token(max_lifetime: 3600)
+          expect(token.owner).to be == "User:admin"
+          expect(token.hmac.bytesize).to be > 0
+          # the token reaches the broker's cache with the metadata log: give it a moment
+          ids = []
+          deadline = is_now + 15
+          loop do
+            ids = admin.describe_delegation_tokens.map(&:token_id)
+            break if ids.include?(token.token_id) || is_now > deadline
+            sleep 0.2
+          end
+          expect(ids).to be(:include?, token.token_id)
+
+          [:scram_sha_256, :scram_sha_512].each do |mechanism|
+            sasl = {mechanism: mechanism, username: token.token_id, password: token.password, tokenauth: true}
+            cluster = IT::Cluster.new(bootstrap_servers: is_bootstrap(:sasl_ssl), security_protocol: :sasl_ssl, ssl: IS_SSL, sasl: sasl)
+            expect(cluster.metadata.brokers.size).to be == 1
+            cluster.close
+          end
+
+          expect(admin.renew_delegation_token(token, 1800)).to be > Time.now
+          expect(admin.expire_delegation_token(token)).to be <= Time.now + 1
+          bad = IT::Cluster.new(bootstrap_servers: is_bootstrap(:sasl_ssl), security_protocol: :sasl_ssl, ssl: IS_SSL,
+            sasl: {mechanism: :scram_sha_256, username: token.token_id, password: token.password, tokenauth: true})
+          expect(is_outcome {bad.metadata}).to be_a(IT::AuthenticationError)
+          bad.close
+        end
+      end
+    end
+
     it "throughput smoke: records/s producing 200 byte records over plaintext, TLS and SASL_SSL (report only)" do
       lines = []
       {"PLAINTEXT" => {}, "SSL" => IS_CASES.fetch("SSL").last, "SASL_SSL/SCRAM-SHA-512" => IS_CASES.fetch("SASL_SSL/SCRAM-SHA-512").last}.each do |label, options|
@@ -365,6 +454,52 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
         lines << "#{label}: #{(count / elapsed).round} records/s (#{count} x 200 B in #{elapsed.round(2)} s)"
       end
       warn lines.join("\n")
+    end
+
+    # The broker of this suite has the StandardAuthorizer (the plain integration broker has none, where every ACL call
+    # answers SECURITY_DISABLED, which test/integration/admin.rb checks). The anonymous PLAINTEXT user is a super user.
+    it "creates, describes and deletes ACLs with the Admin, and kafka-acls.sh agrees" do
+      topic = is_unique("m8-acl")
+      principal = "User:#{is_unique("acl-user")}"
+      Sync do
+        IT::Admin.open(bootstrap_servers: is_bootstrap(:plaintext)) do |admin|
+          read = IT::Admin::AclBinding.new(resource_type: :topic, resource_name: topic, principal: principal, operation: :read, permission: :allow)
+          deny = IT::Admin::AclBinding.new(resource_type: :topic, resource_name: topic, principal: principal, operation: :write,
+            permission: :deny, host: "10.1.2.3")
+          prefixed = IT::Admin::AclBinding.new(resource_type: :group, resource_name: "#{topic}-", pattern_type: :prefixed,
+            principal: principal, operation: :describe, permission: :allow)
+          bad = IT::Admin::AclBinding.new(resource_type: :topic, resource_name: topic, principal: "bob", operation: :read, permission: :allow)
+          begin
+            results = admin.create_acls([read, deny, prefixed, bad])
+            # the principal must be of the form Type:name: the broker refuses the fourth, and the others stand
+            expect(results.map(&:ok?)).to be == [true, true, true, false]
+            expect(results.last.error).to be_a(IT::Errors::InvalidRequest)
+            expect(admin.create_acls([read]).map(&:ok?)).to be == [true] # creating it again is no error
+
+            mine = admin.describe_acls(principal: principal)
+            expect(mine.sort_by(&:to_s)).to be == [read, deny, prefixed].sort_by(&:to_s)
+            expect(admin.describe_acls(resource_type: :topic, resource_name: topic, principal: principal)).to be == [read, deny]
+            expect(admin.describe_acls(resource_type: :group, resource_name: "#{topic}-abc", pattern_type: :match, principal: principal)).to be == [prefixed]
+            expect(admin.describe_acls(principal: principal, permission: :deny)).to be == [deny]
+            shown = is_cli("kafka-acls.sh", "--bootstrap-server", "localhost:9092", "--list", "--topic", topic)
+            expect(shown).to be(:include?, "(principal=#{principal}, host=*, operation=READ, permissionType=ALLOW)")
+            expect(shown).to be(:include?, "(principal=#{principal}, host=10.1.2.3, operation=WRITE, permissionType=DENY)")
+
+            # a tool-made ACL shows up too
+            is_cli("kafka-acls.sh", "--bootstrap-server", "localhost:9092", "--add", "--allow-principal", principal, "--operation", "Describe", "--topic", topic)
+            expect(admin.describe_acls(principal: principal, resource_type: :topic, operation: :describe).map(&:resource_name)).to be == [topic]
+
+            gone = admin.delete_acls([read.to_filter, {principal: principal, resource_type: :group}, {principal: "User:nobody-#{topic}"}])
+            expect(gone.map(&:ok?)).to be == [true, true, true]
+            expect(gone.map(&:deleted)).to be == [[read], [prefixed], []]
+            expect(admin.describe_acls(principal: principal).map(&:operation).sort).to be == %i[describe write]
+          ensure
+            admin.delete_acls([{principal: principal}])
+          end
+          expect(admin.describe_acls(principal: principal)).to be == []
+          expect(admin.describe_cluster(include_authorized_operations: true).authorized_operations).to be(:include?, :alter)
+        end
+      end
     end
   end
 end

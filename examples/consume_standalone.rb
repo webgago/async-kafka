@@ -13,18 +13,24 @@ require "async/kafka"
 $stdout.sync = true
 Signal.trap(:TERM) {Thread.main.raise(Interrupt)}
 
-Sync do
-  processor = Async::Kafka::Processor.new(["orders"],
-    bootstrap_servers: ENV.fetch("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"), group_id: "billing",
-    auto_offset_reset: :earliest,
-    commit: :batch,          # or :message: commit after every finished message
-    ordering: :partition,    # or :key / :none
-    concurrency: 50,
-    on_error: ->(error, message) {warn "skipping #{message.topic}-#{message.partition}@#{message.offset}: #{error.message}"}
-  )
-  stats = processor.run do |message|
-    puts "#{message.topic}-#{message.partition}@#{message.offset}: #{message.value}"
-    processor.stop if message.value == "stop"
+begin
+  Sync do
+    processor = Async::Kafka::Processor.new(["orders"],
+      bootstrap_servers: ENV.fetch("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"), group_id: "billing",
+      auto_offset_reset: :earliest,
+      commit: :batch,          # or :message: commit after every finished message
+      ordering: :partition,    # or :key / :none
+      concurrency: 50,
+      on_error: ->(error, message) {warn "skipping #{message.topic}-#{message.partition}@#{message.offset}: #{error.message}"}
+    )
+    stats = processor.run do |message|
+      puts "#{message.topic}-#{message.partition}@#{message.offset}: #{message.value}"
+      processor.stop if message.value == "stop"
+    end
+    puts "processed #{stats.processed} messages, committed #{stats.committed_offsets}"
   end
-  puts "processed #{stats.processed} messages, committed #{stats.committed_offsets}"
+rescue Interrupt
+  # Ctrl-C or SIGTERM: the processor has already shut down gracefully (handlers finished, offsets committed, group
+  # left) by the time the Interrupt reaches here; this is what Async::Kafka.consume does for you outside a reactor.
+  # Without it the script would die with the Interrupt backtrace and a signal exit status.
 end

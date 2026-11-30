@@ -28,8 +28,10 @@ module Async
         # on_idle::      ->(now) housekeeping, called every metadata_max_idle / 4 seconds while it says there is
         #                something left to age out: forget what has been idle for metadata_max_idle; returns whether
         #                anything remains
+        # transaction::  the Transaction of a transactional producer, or nil
         def initialize(config:, cluster:, tracker:, accumulator:, idempotence:, owner:, fatal:, on_fatal:, on_stop:,
-          on_idle: ->(_now) {false})
+          on_idle: ->(_now) {false}, transaction: nil)
+          @transaction = transaction
           @config = config
           @cluster = cluster
           @tracker = tracker
@@ -79,7 +81,8 @@ module Async
         def sender_context
           @sender_context ||= Sender::Context.new(config: @config, accumulator: @accumulator,
             idempotence: @idempotence, cluster: @cluster, owner: @owner, on_refresh: method(:stale_metadata),
-            on_fatal: @on_fatal, wake: method(:wake), timeout_error: method(:delivery_timeout_error))
+            on_fatal: @on_fatal, wake: method(:wake), timeout_error: method(:delivery_timeout_error),
+            transaction: @transaction)
         end
 
         private
@@ -100,10 +103,13 @@ module Async
         def schedule
           now = @config.clock.call
           refresh_leaders
+          @accumulator.release_held(@tracker.completed_epoch) # after routing: a released batch goes to the new leader
           expire_batches(now)
           deadline = refresh_leaderless(now)
           @idempotence.start(@root)
+          @transaction&.start(@root)
           ensure_senders
+          retire_senders
           @senders.each_value(&:wake)
           [@accumulator.next_deadline(now), deadline, idle_check(now)].compact.min
         end
@@ -128,6 +134,17 @@ module Async
         def ensure_senders
           @accumulator.leaders.each do |node_id|
             @senders[node_id] ||= Sender.new(sender_context, node_id).start(@root)
+          end
+        end
+
+        # Stops the senders of brokers that lead no partition any more (the cluster replaced them) once their last
+        # request is answered; a request that ends wakes the dispatcher, so this is reached again.
+        def retire_senders
+          leaders = @accumulator.leaders
+          @senders.delete_if do |node_id, sender|
+            next false if leaders.include?(node_id) || !sender.idle?
+            sender.stop
+            true
           end
         end
 
@@ -170,6 +187,8 @@ module Async
         # leader fail with them.
         def metadata_round(topics, error)
           if error
+            # Batches held for this round are retried (and ask again) instead of waiting for a later one.
+            @accumulator.release_held(@tracker.completed_epoch, topics)
             fail_leaderless(topics, error) unless transient?(error)
           else
             fail_topics_with_errors(@cluster.cached_metadata, topics)

@@ -207,7 +207,11 @@ describe "Async::Kafka::Consumer error handling" do
         expect(ct_values(records).sort).to be == %w[0a 0b 1a 1b 2a 2b]
         expect(one.fetch_calls.flat_map(&:partitions).map(&:partition).uniq.sort).to be == [0, 2]
         expect(two.fetch_calls.flat_map(&:partitions).map(&:partition).uniq).to be == [1]
-        expect(one.requests_for(3).size).to be == 1 # one metadata request for the topic
+        # One Metadata request names the topic once for all three partitions (not one per partition), and the
+        # fetcher's "no leader yet" mark does not start a second round while the watch's first round is in flight.
+        metadata = one.requests_for(3)
+        expect(metadata.map {|r| r.message.topics.map(&:name)}.uniq).to be == [["t"]]
+        expect(metadata.size).to be == 1
       end
     end
 

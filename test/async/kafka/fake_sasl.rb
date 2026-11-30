@@ -19,7 +19,7 @@ class FakeSasl
 
   # RFC 5802 server side of one exchange.
   class ScramExchange
-    attr_reader :user
+    attr_reader :user, :extensions
 
     def initialize(digest, credentials, tamper:, iterations_override:)
       @digest = digest
@@ -27,6 +27,7 @@ class FakeSasl
       @tamper = tamper
       @iterations_override = iterations_override
       @step = 0
+      @extensions = {}
     end
 
     # [:continue | :ok | :error, bytes_or_message]
@@ -42,7 +43,8 @@ class FakeSasl
     private
 
     def first(message)
-      match = message.match(/\An,(?:a=[^,]*)?,n=([^,]*),r=([^,]*)(?:,.*)?\z/) or return [:error, "invalid client-first message"]
+      match = message.match(/\An,(?:a=[^,]*)?,n=([^,]*),r=([^,]*)((?:,.*)?)\z/) or return [:error, "invalid client-first message"]
+      @extensions = match[3].split(",").reject(&:empty?).to_h {|pair| pair.split("=", 2)}
       @user = match[1].gsub("=2C", ",").gsub("=3D", "=").force_encoding(Encoding::UTF_8) # (the wire bytes are UTF-8)
       @client_nonce = match[2]
       @client_first_bare = message.sub(/\An,(?:a=[^,]*)?,/, "")
@@ -77,16 +79,19 @@ class FakeSasl
   # mechanisms::       the enabled mechanisms ("PLAIN", "SCRAM-SHA-256", ...)
   # session_lifetime_ms:: Integer, or a callable called per authentication; 0 = none
   # enforce_expiry::   disconnect a connection that sends requests after its lifetime without re-authenticating
+  # expiry_grace_ms:: scheduling tolerance for enforce_expiry: the broker shares the client's reactor and judges a request
+  #                    when it processes it, so a stalled reactor (loaded runner) must not count as a late client
   # tokens::           OAUTHBEARER: Array of accepted tokens or a callable (token, extensions) -> true/false
   # scram_iterations:: iteration count stored for the users
   # scram_tamper::     :nonce or :server_signature, to test the client's checks
   # advertised_iterations:: what server-first announces instead of the real count
   def initialize(users: {}, mechanisms: %w[PLAIN SCRAM-SHA-256 SCRAM-SHA-512 OAUTHBEARER], session_lifetime_ms: 0,
-    enforce_expiry: false, tokens: [], scram_iterations: 4096, scram_tamper: nil, advertised_iterations: nil)
+    enforce_expiry: false, expiry_grace_ms: 0, tokens: [], scram_iterations: 4096, scram_tamper: nil, advertised_iterations: nil)
     @users = users
     @mechanisms = mechanisms
     @session_lifetime_ms = session_lifetime_ms
     @enforce_expiry = enforce_expiry
+    @expiry_grace = expiry_grace_ms / 1000.0
     @tokens = tokens
     @scram_iterations = scram_iterations
     @scram_tamper = scram_tamper
@@ -119,7 +124,7 @@ class FakeSasl
         @events << [:rejected, request.api_key]
         return disconnect.new
       end
-      if @enforce_expiry && state.expires_at && now > state.expires_at
+      if @enforce_expiry && state.expires_at && now > state.expires_at + @expiry_grace
         @events << [:expired, request.api_key]
         return disconnect.new
       end

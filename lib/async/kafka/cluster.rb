@@ -39,7 +39,7 @@ module Async
         schema.option :request_timeout_overhead, default: 10, check: Validate::NON_NEGATIVE, unit: "seconds",
           doc: "added to a request's own timeout before the connection gives up waiting for the answer"
         schema.option :max_in_flight, default: 5, check: Validate::POSITIVE_INTEGER, unit: "requests per connection",
-          java: "max.in.flight.requests.per.connection", doc: "requests outstanding on one connection"
+          java: "max.in.flight.requests.per.connection (producer only; the Java consumer has no such key)", doc: "requests outstanding on one connection"
         schema.option :max_frame_size, default: Connection::MAX_FRAME_SIZE, check: Validate::POSITIVE_INTEGER,
           unit: "bytes", doc: "largest response frame accepted from a broker"
         schema.option :metadata_min_age, default: 5, check: Validate::NON_NEGATIVE, unit: "seconds",
@@ -55,7 +55,7 @@ module Async
         schema.option :sasl, default: nil, doc: "Hash of SASL options (see Security)"
         schema.option :parent, default: nil, api_private: true, default_label: "the creating task",
           doc: "the task that owns the connection reader fibers"
-        schema.import Options::COMMON, :clock, :random, :logger
+        schema.import Options::COMMON, :clock, :random, :logger, :instrumentation
       end
 
       # `parent` is the task that owns connection reader fibers (default: the task constructing the cluster).
@@ -175,6 +175,28 @@ module Async
         run_refresh(topics)
       end
 
+      # KIP-951: a broker that answered a request with NOT_LEADER_OR_FOLLOWER may name the new leader of the
+      # partition (`leader_id`, `leader_epoch`) and the endpoints of brokers (an Array of Broker) the cache may not
+      # know. Updates the cached leader at once, without a Metadata round trip, when the hinted epoch is newer than
+      # the cached one and the leader is a known broker (or one of `endpoints`). Returns whether the cache changed;
+      # a later refresh replaces what the hint put there.
+      def apply_leader_hint(topic, partition, leader_id:, leader_epoch:, endpoints: [])
+        current = @metadata or return false
+        updated = current.with_leader(topic, partition, leader_id, leader_epoch, endpoints)
+        return false if updated.equal?(current)
+        @metadata = updated
+        true
+      end
+
+      # The cache ignores Metadata answers with an older leader epoch (KIP-320). Brokers that send no topic ids (Metadata
+      # below v10) cannot show that a topic was deleted and created again, which restarts its epochs: a client that keeps
+      # getting UNKNOWN_LEADER_EPOCH for the epoch the cache has calls this, and the next refresh of these topics is
+      # taken as it is, whatever its epochs.
+      def forget_leader_epochs(topics)
+        (@epoch_resets ||= Set.new).merge(topics.map(&:to_s))
+        nil
+      end
+
       # The brokers of the cached metadata (loaded on first use; never refreshed for being old).
       def brokers = (@metadata || metadata).brokers.values
       def topics = metadata.topics.values
@@ -260,6 +282,8 @@ module Async
         begin
           update = ClusterMetadata.from_response(fetch_metadata(topics), fetched_at: @clock.call)
           previous = @metadata
+          # a broker that lags behind must not take the cache back to an older leader (KIP-320)
+          update = update.without_epoch_regressions(previous, except: @epoch_resets)
           if topics.nil? || @metadata.nil?
             @metadata = update
             @full = topics.nil?
@@ -268,6 +292,7 @@ module Async
             @metadata = @metadata.merge_topics(update)
           end
           @refreshed_at = update.fetched_at
+          @epoch_resets = topics.nil? ? nil : @epoch_resets&.subtract(topics)
           drop_moved_brokers(previous, @metadata)
           completed = true
           flight.finish(value: @metadata)

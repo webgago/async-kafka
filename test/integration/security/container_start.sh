@@ -77,6 +77,7 @@ authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer
 allow.everyone.if.no.acl.found=true
 super.users=User:ANONYMOUS;User:admin
 sasl.enabled.mechanisms=PLAIN,SCRAM-SHA-256,SCRAM-SHA-512,OAUTHBEARER
+delegation.token.secret.key=m8-delegation-token-secret-synthetic
 $TLS_COMMON
 listener.name.mtls.ssl.client.auth=required
 listener.name.badhost.ssl.keystore.type=PKCS12
@@ -88,10 +89,23 @@ $(jaas saslssl)
 PROPS
 
 ID=$(/opt/kafka/bin/kafka-storage.sh random-uuid)
-/opt/kafka/bin/kafka-storage.sh format -t "$ID" -c $D/server.properties \
+# SCRAM users for the SASLprep tests (the stored password is Kafka's: the raw UTF-8 bytes, no SASLprep):
+#   uni-nfc   "p\u00e4ssw\u00f6rd-m8", unchanged by SASLprep (NFKC-stable), so it works with saslprep true and false
+#   uni-wide  "\uff50\uff57-m8" (fullwidth letters; SASLprep would turn them into "pw-m8")
+#   uni-ascii "Aa-m8-pw", which a client reaches with SASLprep from "\uff21\u00ada-m8-pw" (fullwidth A, soft hyphen)
+# printf octal escapes keep this file ASCII; kafka-storage reads its arguments as UTF-8 only under a UTF-8 locale.
+NFC=$(printf 'p\303\244ssw\303\266rd-m8')
+WIDE=$(printf '\357\275\220\357\275\227-m8')
+LC_ALL=C.UTF-8 /opt/kafka/bin/kafka-storage.sh format -t "$ID" -c $D/server.properties \
   --add-scram 'SCRAM-SHA-256=[name=alice,password=alice-pw-m8]' \
   --add-scram 'SCRAM-SHA-512=[name=alice,password=alice-pw-m8]' \
   --add-scram 'SCRAM-SHA-256=[name=denied,password=denied-pw-m8]' \
-  --add-scram 'SCRAM-SHA-512=[name=denied,password=denied-pw-m8]'
+  --add-scram 'SCRAM-SHA-512=[name=denied,password=denied-pw-m8]' \
+  --add-scram "SCRAM-SHA-256=[name=uni-nfc,password=$NFC]" \
+  --add-scram "SCRAM-SHA-512=[name=uni-nfc,password=$NFC]" \
+  --add-scram "SCRAM-SHA-256=[name=uni-wide,password=$WIDE]" \
+  --add-scram "SCRAM-SHA-512=[name=uni-wide,password=$WIDE]" \
+  --add-scram 'SCRAM-SHA-256=[name=uni-ascii,password=Aa-m8-pw]' \
+  --add-scram 'SCRAM-SHA-512=[name=uni-ascii,password=Aa-m8-pw]'
 touch $D/pki-ready
 exec /opt/kafka/bin/kafka-server-start.sh $D/server.properties

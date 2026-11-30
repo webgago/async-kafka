@@ -19,6 +19,11 @@ module Async
         # What a broker answered for one partition. `offset` is -1 when no record matches a timestamp.
         Result = Data.define(:offset, :timestamp, :leader_epoch, :error_code)
 
+        EPOCH = Protocol::Messages::OffsetForLeaderEpochRequest
+        # What a broker answered to OffsetsForLeaderEpoch for one partition: where the log of `leader_epoch` (the
+        # largest epoch the broker has that is not above the one asked about) ends. Both are -1 when it knows none.
+        EpochEnd = Data.define(:end_offset, :leader_epoch, :error_code)
+
         # The answer to Consumer#offsets_for_times for one partition.
         OffsetAndTimestamp = Data.define(:offset, :timestamp, :leader_epoch)
 
@@ -70,6 +75,32 @@ module Async
           results
         end
 
+        # One OffsetsForLeaderEpoch request (KIP-320) to `node_id`: where does the log of an epoch end? `targets` is
+        # {TopicPartition => [epoch asked about, current leader epoch]}. Returns {TopicPartition => EpochEnd}. Raises
+        # UnsupportedVersionError when the broker has no usable version (it needs v3: the current leader epoch).
+        def epoch_ends(node_id, targets)
+          connection = @cluster.connection(node_id, purpose: :normal, owner: self)
+          version = connection.version_for(EPOCH)
+          raise UnsupportedVersionError, "OffsetsForLeaderEpoch v#{version} cannot carry the current leader epoch" if version < 3
+          topics = targets.group_by {|tp, _| tp.topic}.map do |name, entries|
+            partitions = entries.map do |tp, (asked, current)|
+              EPOCH::OffsetForLeaderPartition.new(partition: tp.partition, current_leader_epoch: current || -1,
+                leader_epoch: asked)
+            end
+            EPOCH::OffsetForLeaderTopic.new(topic: name, partitions: partitions)
+          end
+          response = connection.request(EPOCH.new(replica_id: -2, topics: topics), version: version,
+            timeout: @request_timeout)
+          results = {}
+          response.topics.each do |topic|
+            topic.partitions.each do |p|
+              results[TopicPartition.new(topic.topic, p.partition)] = EpochEnd.new(end_offset: p.end_offset,
+                leader_epoch: p.leader_epoch, error_code: p.error_code)
+            end
+          end
+          results
+        end
+
         # Looks up {TopicPartition => timestamp} on the partition leaders, retrying retriable failures with
         # backoff (and a metadata refresh) for up to `api_timeout` seconds, one absolute deadline that also covers
         # leader discovery (metadata), the connection checkout and every request. Returns {tp => Result}; raises
@@ -78,6 +109,7 @@ module Async
           pending = timestamps.dup
           results = {}
           deadline = @clock.call + @api_timeout
+          unknown_epochs = Hash.new(0) # tp => UNKNOWN_LEADER_EPOCH answers so far
           last_error = nil # kept across attempts: running out of time must not hide the broker's real answer
           # Nothing the attempt raises is retried (every failure it can recover from is handled inside, because the
           # attempt keeps its partial results): it asks for another round with Retry::Again, carrying `last_error`.
@@ -99,7 +131,7 @@ module Async
                 next
               end
               begin
-                answers = request(node_id, targets.to_h {|tp| [tp, [pending.fetch(tp), nil]]}, budget: remaining)
+                answers = request(node_id, targets.to_h {|tp| [tp, [pending.fetch(tp), cached_leader_epoch(tp)]]}, budget: remaining)
               rescue Error => e
                 raise unless e.transient?
                 last_error = e unless e.is_a?(Deadline::Exceeded) && last_error
@@ -116,6 +148,11 @@ module Async
                   error = Errors.exception_for(answer.error_code, "ListOffsets for #{tp}")
                   raise error unless error.retriable?
                   last_error = error
+                  # The broker keeps saying that our cached epoch is newer than its own: it may be a deleted topic's (no
+                  # topic ids to tell), so the refresh that follows may take any epoch.
+                  if answer.error_code == Errors::Code::UNKNOWN_LEADER_EPOCH && (unknown_epochs[tp] += 1) >= 3
+                    @cluster.forget_leader_epochs([tp.topic])
+                  end
                 end
               end
             end
@@ -125,6 +162,14 @@ module Async
         end
 
         private
+
+        # The leader epoch the cached metadata has for `tp` (nil when unknown), sent as current_leader_epoch (KIP-320) so
+        # that a broker that is behind answers UNKNOWN_LEADER_EPOCH and one that is ahead FENCED_LEADER_EPOCH, instead of
+        # answering a client whose idea of the leader is stale as if it were current.
+        def cached_leader_epoch(tp)
+          epoch = @cluster.cached_metadata&.topics&.[](tp.topic)&.partition(tp.partition)&.leader_epoch
+          epoch if epoch && epoch >= 0
+        end
 
         # Yields (node_id, [tp, ...], nil) per leader, or (nil, nil, error) for partitions without a known leader.
         def group_by_leader(pending, deadline)

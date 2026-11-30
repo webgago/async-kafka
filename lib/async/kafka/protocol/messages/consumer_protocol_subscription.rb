@@ -38,6 +38,8 @@ module Async
             end
 
             def write(enc, version)
+              raise EncodeError, "TopicPartition.topic is not supported by version #{version}" if version < 1 && @topic != ""
+              raise EncodeError, "TopicPartition.partitions is not supported by version #{version}" if version < 1 && @partitions != []
               if version >= 1
                 enc.string(@topic)
               end

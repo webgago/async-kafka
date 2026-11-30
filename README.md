@@ -8,11 +8,12 @@ protocol itself and runs all I/O on fibers, so there is no librdkafka and no nat
 
 ## Features
 
-- A producer with batching, compression, Java-compatible partitioning and idempotence.
+- A producer with batching, compression, Java-compatible partitioning, idempotence and transactions (including
+  `send_offsets_to_transaction`, so read-process-write loops can be exactly-once).
 - A consumer with manual assignment or consumer groups, rebalance callbacks and static membership.
 - A processor that runs your block for every message, with ordering, a concurrency limit and offset commits.
 - TLS and SASL (PLAIN, SCRAM, OAUTHBEARER).
-- A small admin client to create, list and delete topics.
+- A small admin client: topics, consumer groups and configs.
 
 ## Requirements
 
@@ -67,10 +68,12 @@ Using it:
 - [Consumer](docs/consumer.md): poll records yourself and manage partitions and offsets by hand.
 - [Consumer groups](docs/consumer-groups.md): share a topic between several consumers and commit offsets.
 - [Processing](docs/processing.md): handle messages with a block, with ordering, concurrency and error handling.
-- [Admin](docs/admin.md): create, list and delete topics from Ruby.
+- [Testing your handlers](docs/processing.md#testing-your-handlers): test a handler or a whole processor without a broker (`async/kafka/testing`, experimental).
+- [Admin](docs/admin.md): create, list and delete topics, inspect and delete consumer groups, add partitions, read and change configs from Ruby.
 
 Operating it:
 
+- [Instrumentation and metrics](docs/metrics.md): events for requests, batches, fetches, commits, rebalances and handlers, and an in-memory `Metrics` to export.
 - [Errors](docs/errors.md): which classes the library raises and which ones to retry.
 - [Security](docs/SECURITY.md): connect with TLS and SASL.
 - [Options](docs/OPTIONS.md): every option with its default, unit and Java equivalent.
@@ -84,8 +87,9 @@ Reference:
 
 ## Status
 
-This is work in progress; see [`docs/dev/PLAN.md`](docs/dev/PLAN.md). Not supported yet: cooperative and sticky
-assignors, the new group protocol (KIP-848), and GSSAPI/Kerberos.
+This is work in progress; the internal notes (current status, backlog, design plan) are indexed in
+[`docs/dev/`](docs/dev/README.md). Not supported yet: GSSAPI/Kerberos. The new group protocol
+(KIP-848) is an experiment (`group_protocol: :consumer`, see [Consumer groups](docs/consumer-groups.md)).
 
 ## Contributing
 

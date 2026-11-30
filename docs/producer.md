@@ -77,8 +77,9 @@ handle has settled, then raises the error of the first failed one. If time runs 
 |---|---|
 | `acks:` | `:all` (default), `1` or `0`: how many replicas must acknowledge a write |
 | `idempotent:` | `true` by default; see [Idempotence](#idempotence) |
+| `transactional_id:` | makes the producer transactional; see [Transactions](#transactions) |
 | `linger:` | seconds a batch may wait for more records (default 0.01) |
-| `compression:` | `:none` (default), `:gzip`, or a codec you registered |
+| `compression:` | `:none` (default), `:gzip`, `:snappy`, `:lz4`, `:zstd` (each needs its gem, see [Compression](#compression)), or a codec you registered |
 
 ```ruby
 Async::Kafka::Producer.open(bootstrap_servers: "localhost:9092", acks: :all, linger: 0.05,
@@ -92,7 +93,26 @@ end
 ## Batching and compression
 
 One sender fiber per broker puts the batches of all its partitions into one Produce request. A batch may wait up to
-`linger` seconds for more records, and `max_batch_bytes` caps its size.
+`linger` seconds for more records, and `max_batch_bytes` caps its size. If the broker still rejects a batch with
+`MESSAGE_TOO_LARGE` (for example its `max.message.bytes` is lower than the batch), the producer splits the batch in half
+and resends the halves, repeatedly if needed; the rejection does not use up `retries`. A single record that is too large
+fails with the broker's error. A sender is stopped once its broker leads no partition and has no request in flight.
+
+### Compression
+
+`:gzip` is built in. `:snappy`, `:lz4` and `:zstd` are registered too, but each needs a gem that async-kafka does not
+depend on. Add the one you use to your Gemfile:
+
+| `compression:` | Gem | Notes |
+|---|---|---|
+| `:snappy` | `snappy` | written with the Xerial framing the Java client uses |
+| `:lz4` | `extlz4` | standard LZ4 frame; needs the system `liblz4` library |
+| `:zstd` | `zstd-ruby` | |
+
+The gem is loaded the first time the codec is used. If it is missing, `Producer.open` raises `ConfigError` that names
+the gem. To use another implementation, register it for the same id with `Async::Kafka::Compression.register` (see
+[Internals](INTERNALS.md#record-batches)). These codecs were checked against a real Kafka 4.0.0 broker and the Java tools, in both
+directions (B-07, B-44 in `docs/dev/BACKLOG.md`).
 
 Without idempotence at most one request per partition is in flight. With idempotence up to `max_in_flight` (5)
 are. A retried batch is resent byte for byte, with the same producer id, epoch and sequence, before any later batch.
@@ -100,8 +120,23 @@ are. A retried batch is resent byte for byte, with the same producer id, epoch a
 ## Partitioning
 
 Keyed records go to `murmur2(key) % partition_count`, exactly like the default partitioner of the Java client
-(`Partitioner::Murmur2`). Keyless records stick to one partition per batch, then rotate over the partitions that have
+(`Partitioner::Murmur2`). Keyless records stick to one partition per batch, then move on to another partition that has
 a leader.
+
+### Adaptive partitioning (KIP-794)
+
+Like the Java client (`partitioner.adaptive.partitioning.enable`, default true), the built-in partitioner picks the next
+partition for keyless records with the load in mind. Once the producer has a queue for every partition of the topic and
+the queues are not all equally long, it draws the next partition at random, weighted by the number of batches queued
+for each partition (the Java client counts batches, not bytes): `largest queue + 1 - this queue`, so an empty queue is
+the likeliest and a long one (a slow broker) gets fewer records. With equal queues it keeps rotating over the partitions.
+Keyed records, a custom `partitioner:` and the partition a batch is still filling are not affected.
+
+- `partitioner_adaptive_partitioning: false` goes back to rotating evenly.
+- `partitioner_availability_timeout:` (seconds, Java `partitioner.availability.timeout.ms`, default 0 = off): a broker that
+  has taken no batch for that long while sealed batches wait for it is left out of the draw until it takes one. Needs
+  adaptive partitioning, as in Java.
+- `partitioner_ignore_keys: true` (Java `partitioner.ignore.keys`) treats every record as keyless; the key is still sent.
 
 You can change this with the `partitioner:` option:
 
@@ -138,6 +173,135 @@ The producer follows the rules of the Java client:
   The producer logs one info line. Check the result with `producer.idempotent?`.
 - With `idempotent: true`, the same settings raise `ConfigError`.
 - `max_in_flight` above 5 raises `ConfigError` whenever idempotence is not explicitly `false`.
+
+### Recovering from OUT_OF_ORDER_SEQUENCE_NUMBER
+
+When the broker answers a batch with `OUT_OF_ORDER_SEQUENCE_NUMBER`, the producer first checks whether an earlier batch
+of the same partition is still unacknowledged. If so, the batch only arrived too early and is retried unchanged. If not,
+the broker's sequence state for the partition is lost and resending the same bytes could never succeed. The producer then
+bumps its epoch (KIP-360), the same way it renews the producer id after `UNKNOWN_PRODUCER_ID`:
+
+- Nothing new is sent until the requests in flight have ended. Then `InitProducerId` (v3 or later) is sent with the
+  current producer id and epoch, and whatever the broker returns (a higher epoch, or a new id) is installed.
+- Every partition restarts at sequence 0, and the batches still queued are resent in their old order. Other partitions
+  lose no records and get none twice because of this.
+- The batch that got the error is resent when no earlier attempt of it started to write it: the broker rejected it
+  before appending anything. If an earlier attempt did start to write it, that attempt may have stored it, so the
+  batch fails with the broker's error instead of being sent again and stored twice.
+- Other queued batches follow the rule of every producer id renewal: a batch whose earlier attempt has an unknown
+  outcome can be stored a second time.
+- A broker that only speaks `InitProducerId` v0 to v2 cannot bump an epoch, so the producer asks for a new producer id.
+- After five renewals in a row without an acknowledged batch the producer fails with `ProducerFatalError`.
+
+## Transactions
+
+A producer with a `transactional_id:` writes to several partitions and topics atomically: the records of a transaction
+become visible to `isolation_level: :read_committed` consumers all at once when it commits, and never when it aborts.
+This is the Java client's transactional producer, speaking transaction protocol v2 when the broker has it and v1 otherwise (see [Transaction protocol](#transaction-protocol)). It implies idempotence, so `idempotent: false`,
+`acks:` other than `:all`, `retries: 0` and `max_in_flight` above 5 raise `ConfigError`.
+
+```ruby
+producer = Async::Kafka::Producer.new(bootstrap_servers: "localhost:9092", transactional_id: "orders-1")
+producer.init_transactions               # optional; begin_transaction calls it when needed
+
+producer.transaction do                  # commit when the block returns, abort when it raises
+  producer.produce("orders", "o-1", key: "1")
+  producer.produce("audit", "created o-1")
+end
+```
+
+Or step by step: `begin_transaction`, `commit_transaction`, `abort_transaction`. Every record has to be produced inside a
+transaction: `produce` outside one raises `StateError`. `transaction_state` tells where the producer is
+(`:uninitialized`, `:initializing`, `:ready`, `:in_transaction`, `:committing`, `:aborting`, `:abortable_error`,
+`:fatal_error`).
+
+- **`init_transactions`** asks the transaction coordinator (found with FindCoordinator, key type 1) for a producer id. That
+  fences every older producer with the same `transactional_id` and aborts the transaction it left open. Give every
+  producer instance its own stable id; two live producers with one id fence each other.
+- **Partitions** are registered with the coordinator before the first record is sent to them: in protocol v1 with
+  AddPartitionsToTxn (one batched request for all the partitions that records went to, in the background; `produce` does
+  not wait for it), in protocol v2 by the Produce request itself.
+- **`commit_transaction`** flushes the buffer, waits for every record, then ends the transaction (EndTxn). If a record
+  failed it raises `TransactionAbortableError` and commits nothing. A transaction that wrote nothing sends no EndTxn.
+- **`abort_transaction`** fails the records that were not sent yet with `TransactionAbortedError`, waits for the ones in
+  flight and ends the transaction. In protocol v1, when the sequence numbers of the producer are unclear afterwards (an
+  unknown outcome, a forgotten producer id) it bumps the producer epoch with a new InitProducerId (KIP-360); in protocol v2
+  every EndTxn bumps the epoch anyway.
+- **`timeout:`** on `init_transactions`, `commit_transaction`, `abort_transaction` and `send_offsets_to_transaction` bounds
+  the call (seconds, default none). `WaitTimeoutError` leaves the state as it was (`:initializing`, `:committing`,
+  `:aborting`): call again to finish. `CONCURRENT_TRANSACTIONS`, a moved coordinator and the other retriable answers are
+  retried inside the call.
+- **`transaction_timeout:`** (default 60 s, Java `transaction.timeout.ms`) is how long the coordinator waits before it
+  aborts a transaction that was neither committed nor aborted. The broker's `transaction.max.timeout.ms` caps it
+  (a larger value fails `init_transactions` with `INVALID_TRANSACTION_TIMEOUT`).
+- **`close`** does not flush an open transaction and never commits it; the coordinator aborts it after
+  `transaction_timeout`. Commit or abort first.
+
+### Errors
+
+| Error | Meaning | What to do |
+|---|---|---|
+| `ProducerFencedError` (a `ProducerFatalError`) | another producer with the same `transactional_id` started (`PRODUCER_FENCED`, `INVALID_PRODUCER_EPOCH`) | close this producer; it cannot write again |
+| `ProducerFatalError` | an authorization failure of the transactional id or cluster, `INVALID_TRANSACTION_TIMEOUT`, or any answer the protocol does not allow | close the producer |
+| `TransactionAbortableError` | a record of the transaction failed (delivery timeout, topic authorization, a forgotten producer id, ...), or the group coordinator refused the offsets | `abort_transaction`, then begin a new transaction; `cause` is the original error |
+| `StateError` | the call does not fit the state: `produce` outside a transaction, `begin_transaction` inside one, ... | fix the calling code |
+
+`producer.transaction { ... }` aborts for you when the block (or the commit) raises, and raises the original error again.
+
+### Read-process-write
+
+`send_offsets_to_transaction(offsets, group_metadata)` adds the consumed positions of a consumer group to the open
+transaction (AddOffsetsToTxn to the transaction coordinator, then TxnOffsetCommit to the group coordinator). They are
+committed with the records and become visible only if the transaction commits, so a consume-transform-produce loop can
+be exactly-once between topics:
+
+```ruby
+consumer = Async::Kafka::Consumer.new(bootstrap_servers: servers, group_id: "etl", enable_auto_commit: false,
+  isolation_level: :read_committed)
+consumer.subscribe(["in"])
+
+loop do
+  records = consumer.poll(timeout: 1.0)
+  next if records.empty?
+  producer.transaction do
+    records.each {|record| producer.produce("out", transform(record.value), key: record.key)}
+    offsets = records.group_by(&:topic_partition).transform_values {|rs| rs.last.offset + 1}
+    producer.send_offsets_to_transaction(offsets, consumer.group_metadata)
+  end
+end
+```
+
+`offsets` maps a `TopicPartition` (or `["topic", partition]`) to the offset of the next record to read, as for
+`Consumer#commit`. `consumer.group_metadata` is a snapshot of the member (group id, generation, member id, static
+instance id); take it right before the call. If a rebalance moved the generation meanwhile the group coordinator refuses the offsets and the transaction becomes
+abortable: `producer.transaction` aborts it and raises. The consumer's position has moved past the discarded records, so
+after an abort seek each assigned partition back to its committed offset (`consumer.committed`, `consumer.seek`) before
+polling again, as in Java; the loop above leaves that out for brevity.
+
+### Transaction protocol
+
+`init_transactions` picks the protocol, once per producer: **v2** (KIP-890 part 2) when the cluster finalized the feature
+`transaction.version` at 2 or higher (reported in ApiVersions) and the transaction coordinator offers EndTxn v5 and
+TxnOffsetCommit v5; **v1** otherwise, which every broker from 0.11 on speaks. A broker that reports no features, or
+`transaction.version` 0 or 1, gets v1 unchanged. Kafka 4.0.0 finalizes `transaction.version=2` for a cluster formatted with
+the defaults (the `apache/kafka:4.0.0` image does; `kafka-features.sh describe` shows `transaction.version` at level 2).
+
+| | v1 | v2 |
+|---|---|---|
+| partitions | AddPartitionsToTxn, then Produce v11 | none: Produce v12 adds the partition at the broker |
+| offsets | AddOffsetsToTxn, then TxnOffsetCommit v4 | TxnOffsetCommit v5 only |
+| end | EndTxn v4 | EndTxn v5: the epoch is bumped by every EndTxn and the answer carries the new producer id and epoch |
+| after an abort that lost sequence state | InitProducerId with the old id and epoch (KIP-360) | nothing extra: the EndTxn bump covers it |
+
+In v2 the producer's epoch therefore grows by one per transaction that wrote something (a transaction that wrote nothing
+sends no EndTxn), the sequence numbers start again at 0 in each transaction, and a new producer id arrives when the epoch
+runs out. Fencing works as before (`ProducerFencedError`). Only a transactional producer uses Produce v12; everything else
+stays at v11.
+
+The protocol is decided once, in `init_transactions`. If the cluster's `transaction.version` is raised or lowered while the
+producer runs, the producer keeps using the protocol it started with until it is closed and a new one initialised (the Java
+client re-checks on every transaction and bumps the epoch when it upgrades; this one does not). Raising the feature while
+a producer is running is therefore only safe with a restart of the producers.
 
 ## Buffer and backpressure
 
@@ -182,6 +346,19 @@ time. Create topics with the [Admin](admin.md) class.
 
 Retriable errors refresh the metadata, once for many concurrent failures, and retry with jittered backoff until
 `delivery_timeout`. Then the records fail with `DeliveryTimeoutError`, which carries `last_error`.
+
+### Leader changes
+
+After an error that means the partition's leader moved (`NOT_LEADER_OR_FOLLOWER`, `LEADER_NOT_AVAILABLE`,
+`UNKNOWN_TOPIC_OR_PARTITION`, the epoch errors, ...) the batch is held until the metadata refresh it asked for has
+completed, and is then sent to the leader of the new metadata. It is not resent to the old leader while the refresh is
+still running, so a slow refresh does not use up `retries`. A held batch still ends at `delivery_timeout`. If the refresh
+itself fails, the batch is retried after its backoff and asks again, as before.
+
+When the broker answers `NOT_LEADER_OR_FOLLOWER` to a Produce v10+ request (KIP-951) it also names the new leader and its
+epoch, and the endpoints of brokers the client may not know. If that epoch is newer than the cached one, the producer
+updates its cached leader at once and resends to the new leader without a Metadata request. An older or equal epoch, or a
+leader it cannot reach, is ignored and the normal refresh runs. Adaptive partitioning is not implemented.
 
 The limit holds for a batch in flight too. Its request is abandoned when the batch's budget is spent. That closes the
 connection, as a request timeout does, and leaves the outcome of the batch unknown. An idempotent producer then renews

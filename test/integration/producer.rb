@@ -43,6 +43,27 @@ if ENV["KAFKA_BOOTSTRAP"]
     name
   end
 
+  # B-11: a topic created milliseconds before an acks=0 Produce can lose records (the broker has no leader for the
+  # partition yet and acks=0 gets no error back). Waits, bounded, until a ListOffsets succeeds for every partition.
+  def it_wait_partitions_ready(topic, partitions, seconds: 15)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+    Sync do
+      consumer = IT::Consumer.new(bootstrap_servers: IT_BOOTSTRAP, api_timeout: 2)
+      begin
+        tps = partitions.times.map {|p| IT::TopicPartition.new(topic, p)}
+        loop do
+          consumer.end_offsets(tps)
+          break
+        rescue IT::Error
+          raise if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+          sleep 0.2
+        end
+      ensure
+        consumer.close
+      end
+    end
+  end
+
   def it_producer(**options)
     IT::Producer.new(bootstrap_servers: IT_BOOTSTRAP, **options)
   end
@@ -155,6 +176,7 @@ if ENV["KAFKA_BOOTSTRAP"]
     ].each do |scenario|
       it "stores the batches the way the broker's own tools see them: #{scenario[:name]}" do
         topic = it_create_topic(it_unique_topic("m5-dump"), 2)
+        it_wait_partitions_ready(topic, 2)
         reports = []
         Sync do
           producer = it_producer(linger: 0.02, **scenario[:options])

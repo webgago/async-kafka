@@ -6,8 +6,10 @@ describe "Async::Kafka re-authentication (KIP-368)" do
   # `random` pins the jitter: re-authentication starts at 85% of the lifetime.
   PinnedRandom = Class.new {def rand = 0.0}
 
-  def reauth_broker(lifetime_ms: 400, enforce: true, **options, &block)
-    sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: lifetime_ms, enforce_expiry: enforce)
+  # `expiry_grace_ms` is the scheduling tolerance of the enforced expiry (see FakeSasl): the fake judges a request when it
+  # processes it, on the reactor the client shares, so a stalled reactor must not turn a punctual client into a late one.
+  def reauth_broker(lifetime_ms: 400, enforce: true, expiry_grace_ms: 0, **options, &block)
+    sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: lifetime_ms, enforce_expiry: enforce, expiry_grace_ms: expiry_grace_ms)
     FakeBroker.run(topics: {"a" => 1}, sasl: sasl, **options, &block)
   end
 
@@ -40,7 +42,8 @@ describe "Async::Kafka re-authentication (KIP-368)" do
   end
 
   it "re-authenticates on the same connection before the lifetime ends, across several lifetimes" do
-    reauth_broker(lifetime_ms: 250) do |broker|
+    # The 200 ms grace is far below the 1.1 s the loop runs: a client that did not re-authenticate is still cut off.
+    reauth_broker(lifetime_ms: 250, expiry_grace_ms: 200) do |broker|
       conn = reauth_connection(broker, mechanism: :plain)
       started = sec_now
       count = 0
@@ -187,7 +190,10 @@ describe "Async::Kafka re-authentication (KIP-368)" do
   end
 
   it "keeps arrival order for requests that arrive while the replay is running" do
-    reauth_broker(lifetime_ms: 300) do |broker|
+    # Expiry is not enforced here: this test is about ordering, and the broker is in the same reactor as the client,
+    # so a stalled reactor (a loaded runner) makes the fake judge a request that was written before the session ran
+    # out only after it did (the margin is 15% of 300 ms = 45 ms). Enforcement is covered by the tests above and below.
+    reauth_broker(lifetime_ms: 300, enforce: false) do |broker|
       conn = reauth_connection(broker, mechanism: :plain).connect
       order = []
       tasks = []
@@ -304,30 +310,37 @@ describe "Async::Kafka re-authentication (KIP-368)" do
     LIFETIME_MS = 1000 unless defined?(LIFETIME_MS)
 
     it "re-authenticates before the session the last authentication started expires" do
-      sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: LIFETIME_MS, enforce_expiry: true)
+      sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: LIFETIME_MS, enforce_expiry: true,
+        expiry_grace_ms: 200) # tolerance for reactor stalls; the replay below overruns the margin by 1 s, so a late client still fails
+      slow_released = false
       FakeBroker.run(topics: {"a" => 1}, sasl: sasl) do |broker|
         broker.on(3) do |request|
           name = request.message.topics.to_a.map(&:name).first.to_s
           if name == "slow"
-            next FakeBroker::Delay.new(0.1, nil) # keeps the drain open while the parked requests arrive
+            sleep 0.005 until slow_released # held until the parked requests are in line: the drain stays open
+            next FakeBroker::Delay.new(0, nil)
           elsif name.start_with?("p")
-            next FakeBroker::Delay.new(0.3, nil) # each parked request takes 0.3s; max_in_flight 1 serialises them
+            next FakeBroker::Delay.new(0.05, nil) # each parked request takes 50 ms; max_in_flight 1 serialises them
           end
           broker.send(:metadata, request)
         end
         security = AKS::Security.new(protocol: :sasl_plaintext, sasl: sec_sasl(mechanism: :plain))
         conn = sec_connection(broker, security: security, random: PinnedRandom.new, max_in_flight: 1).connect
         started = sec_now
-        sleep 0.8 # re-authentication is due at 0.85 s
+        # in flight when re-authentication becomes due at 0.85 s; the broker holds it until we release it, so the drain
+        # stays open for as long as it takes (a condition, not a sleep)
         slow = Async::Task.current.async {conn.request(sec_metadata_request("slow"))}
-        expect(sec_until(2) {conn.reauthenticating?}).to be == true
-        parked = Array.new(4) do |i|
+        expect(sec_until(3) {conn.reauthenticating?}).to be == true
+        parked = Array.new(40) do |i|
           task = Async::Task.current.async {conn.request(sec_metadata_request("p#{i}"))}
           sleep 0.002
           task
         end
+        slow_released = true
         slow.wait
-        parked.each(&:wait) # the replay takes about 4 x 0.3 s: far more than the 15% margin of the lifetime
+        # the replay takes about 40 x 50 ms = 2 s: longer than the whole lifetime plus the grace, but each request is short, so
+        # the drain at the next due point stays well inside the margin (no dependence on the phase of the replay)
+        parked.each(&:wait)
         errors = []
         # steady traffic from here on: a request that reaches the broker after the session expired is refused
         while sec_now - started < 3.2
@@ -486,6 +499,35 @@ describe "Async::Kafka re-authentication (KIP-368)" do
         expect(conn.request(sec_metadata_request("a")).topics.size).to be == 1
         expect(conn.reauthentications).to be >= 1
         expect(broker.sasl.events.select {|e| %i[expired rejected].include?(e.first)}).to be == []
+        conn.close
+      end
+    end
+
+    # B-35: the timer fiber is late because of real garbage collections, not a CPU spin. A live heap of a few hundred
+    # thousand objects makes every full GC a measurable stop-the-world pause; collecting until the old session has
+    # expired at the broker keeps the reactor from running the timer fiber for the same span, whatever the machine's speed
+    # (the loop ends on the clock, not on a number of collections).
+    it "parks the request behind the re-authentication when the timer fiber is held up by real garbage collections" do
+      reauth_broker(lifetime_ms: 300) do |broker|
+        ballast = Array.new(300_000) {|i| "ballast #{i}"} # before connecting: a slow machine must not eat the window
+        conn = reauth_connection(broker, mechanism: :plain).connect
+        limit = conn.instance_variable_get(:@authenticated_at) + 0.3 + 0.05
+        collections = GC.count
+        longest = 0.0
+        loop do # at least one collection, however late we got here
+          started = sec_now
+          GC.start(full_mark: true, immediate_sweep: true)
+          longest = [longest, sec_now - started].max
+          break if sec_now >= limit
+        end
+        expect(GC.count - collections).to be >= 1
+        expect(longest).to be > 0.001 # a real pause, not a no-op
+        expect(conn.reauthentications).to be == 0 # the timer fiber has not run yet
+        expect(conn.instance_variable_get(:@reauth_deadline)).to be < sec_now # ...although its deadline has passed
+        expect(conn.request(sec_metadata_request("a")).topics.size).to be == 1
+        expect(conn.reauthentications).to be >= 1
+        expect(broker.sasl.events.select {|e| %i[expired rejected].include?(e.first)}).to be == []
+        expect(ballast.size).to be == 300_000
         conn.close
       end
     end

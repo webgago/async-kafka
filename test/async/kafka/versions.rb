@@ -7,9 +7,15 @@ AKV = Async::Kafka unless defined?(AKV)
 describe "Async::Kafka::ClientVersions" do
   it "caps the generated VALID_VERSIONS at the preferred maxima" do
     expect(AKV::ClientVersions.range(3)).to be == (0..12) # Metadata
-    expect(AKV::ClientVersions.range(0)).to be == (3..11) # Produce (generated min is 3)
-    expect(AKV::ClientVersions.range(1)).to be == (4..12) # Fetch
+    expect(AKV::ClientVersions.range(0)).to be == (3..12) # Produce (generated min is 3; the sender caps it at 11 outside transaction protocol v2)
+    expect(AKV::ClientVersions.range(1)).to be == (4..13) # Fetch
     expect(AKV::ClientVersions.range(18)).to be == (0..3) # ApiVersions
+    expect(AKV::ClientVersions.range(15)).to be == (0..5) # DescribeGroups (generated up to 6)
+    expect(AKV::ClientVersions.range(16)).to be == (0..4) # ListGroups (generated up to 5)
+    expect(AKV::ClientVersions.range(42)).to be == (0..2) # DeleteGroups
+    expect(AKV::ClientVersions.range(37)).to be == (0..3) # CreatePartitions
+    expect(AKV::ClientVersions.range(44)).to be == (0..1) # IncrementalAlterConfigs
+    expect(AKV::ClientVersions.range(47)).to be == (0..0) # OffsetDelete
   end
 
   it "has a preferred maximum for every generated API, never above what is generated" do

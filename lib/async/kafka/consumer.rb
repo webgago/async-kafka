@@ -4,6 +4,7 @@ require "set"
 require "async"
 
 require_relative "errors"
+require_relative "group_metadata"
 require_relative "topic_partition"
 require_relative "owner_watch"
 require_relative "client_lifecycle"
@@ -47,7 +48,8 @@ module Async
     # fiber, including from inside `each_record`.
     #
     # Consumer groups (`group_id:` + `subscribe`): the classic protocol with eager rebalancing, range and roundrobin
-    # assignors, static membership, offset commit/fetch (see Consumer::Group). Membership runs in fibers of its own
+    # assignors, static membership, offset commit/fetch (see Consumer::Group). `group_protocol: :consumer` selects the
+    # next-generation protocol of KIP-848 instead (experimental: broker-side assignment, incremental rebalancing). Membership runs in fibers of its own
     # (a member fiber and a heartbeat fiber), never in `poll`:
     #
     #   consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", group_id: "billing")
@@ -72,7 +74,7 @@ module Async
 
       OffsetAndTimestamp = Offsets::OffsetAndTimestamp
 
-      # @api private -- for the group coordinator of milestone 6b (assign/revoke hooks, committable offsets).
+      # @api private -- for the group coordinator (assign/revoke hooks, committable offsets).
       attr_reader :fetcher, :cluster, :coordinator, :committer, :member
 
       # Either `bootstrap_servers:` ("host:port,host:port" or an Array) or an existing `cluster:` (which the
@@ -90,6 +92,8 @@ module Async
       #                             NoOffsetError / OffsetOutOfRangeError from poll instead)
       # fetch_min_bytes, fetch_max_wait::  the broker answers when this many bytes are ready or this many seconds
       #                             passed (fetch_max_wait must be shorter than request_timeout)
+      # fetch_sessions::            true (default): use incremental fetch sessions (KIP-227), so that a Fetch lists only
+      #                             the partitions that changed; false: list every partition in every Fetch
       # fetch_max_bytes::           upper bound of one Fetch response (soft: the first batch is always sent)
       # max_partition_fetch_bytes:: per partition and request; also the size at which a partition's own buffer
       #                             counts as full. A batch larger than this makes the consumer ask for more for
@@ -99,6 +103,8 @@ module Async
       #                             an estimate: key + value + headers + 128 per record.
       #                             A fetched chunk's bytes count until all its records were returned
       # request_timeout::           seconds for non-fetch requests (ListOffsets)
+      # compression_registry::      a Compression::Registry used to decompress fetched batches (default:
+      #                             Compression.default)
       # api_timeout::               seconds `beginning_offsets` & co. keep retrying retriable errors
       # retry_backoff, retry_backoff_max::  jittered exponential backoff of failed fetches and lookups
       # metadata_wait::             seconds a partition may stay without a leader (or its topic be unknown) before
@@ -106,6 +112,9 @@ module Async
       #
       # Groups:
       # group_id::                  enables `subscribe`, and `commit` / `committed` (also with `assign`)
+      # group_protocol::            :classic (default) or :consumer, the KIP-848 protocol (experimental, see
+      #                             docs/consumer-groups.md); group_remote_assignor:: the broker-side assignor of :consumer
+      #                             ("uniform", "range"; default: the broker's)
       # group_instance_id::         static membership: restarting with the same id within session_timeout keeps the
       #                             partitions without a rebalance (and the member does not send LeaveGroup on close
       #                             unless leave_on_close is true)
@@ -116,7 +125,7 @@ module Async
       #                             also bounds every callback
       # max_poll_interval::         seconds without any `poll` call after which the member leaves the group on its own
       #                             (default: rebalance_timeout; nil turns it off)
-      # partition_assignors::       :range, :roundrobin or objects with #name and #assign, in order of preference
+      # partition_assignors::       :range, :roundrobin, :sticky, :cooperative_sticky or objects with #name and #assign, in order of preference
       #                             (see Consumer::Assignors)
       # enable_auto_commit, auto_commit_interval::  see above
       # leave_on_close::            send LeaveGroup on close (default: true, false for static members)
@@ -134,7 +143,7 @@ module Async
       #                             connections by itself (a group member without LeaveGroup)
       def initialize(bootstrap_servers: nil, cluster: nil, **options)
         resolved = setup_cluster!("Consumer", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
-          options: options, forward: %i[client_id clock random logger], unchecked: options[:group_id].nil? ? GROUP_ONLY : [])
+          options: options, forward: %i[client_id clock random logger instrumentation], unchecked: options[:group_id].nil? ? GROUP_ONLY : [])
         @key_deserializer = resolved[:key_deserializer]
         @value_deserializer = resolved[:value_deserializer]
         @settings = Config.settings(resolved)
@@ -154,7 +163,7 @@ module Async
           @committer = Group::Committer.new(coordinator: @coordinator, settings: @settings,
             identity: -> {@member ? @member.commit_identity : Group::ANONYMOUS},
             on_membership_error: ->(code, identity) {@member&.membership_error(code, identity)},
-            closed: -> {@closed})
+            closed: -> {@closed}, consumer_protocol: @group.consumer_protocol?)
         end
       end
 
@@ -194,6 +203,13 @@ module Async
       #   on_assigned(partitions)  after the new assignment (positions known), before fetching starts
       #   on_lost(partitions)      the membership was lost (session expired, unknown member): nothing is committed
       # `poll` returns [] whenever the assignment changes, so loops notice. Not allowed after `assign` (StateError).
+      #
+      # `topics` are topic names and/or Regexps (alone or mixed). A Regexp must match the WHOLE topic name (like Java's
+      # Pattern#matches: /orders/ does not match "orders-dlq", /orders.*/ does) against all topics of the cluster, internal topics excluded. The
+      # JoinGroup subscription lists the concrete matching names plus the explicit names (which are kept even when the
+      # topic does not exist yet). The member re-resolves the patterns on every join and every `metadata_max_age`;
+      # a changed set of matches (topic created or deleted) makes it rejoin. A pattern that matches nothing joins
+      # with an empty subscription (no partitions) and keeps watching.
       def subscribe(topics, on_assigned: nil, on_revoked: nil, on_lost: nil)
         check_open!
         raise ConfigError, "subscribe needs a group_id (Consumer.new(group_id: ...))" unless @group
@@ -201,14 +217,16 @@ module Async
           raise StateError, "subscribe cannot be used on a consumer with manually assigned partitions (assign was called)"
         end
         topics = Array(topics)
-        raise ArgumentError, "subscribe needs at least one topic" if topics.empty?
-        topics = topics.map {|topic| Validate.topic!(topic).dup.freeze}.uniq.freeze
+        raise ArgumentError, "subscribe needs at least one topic or pattern" if topics.empty?
+        patterns, names = topics.partition {|topic| topic.is_a?(Regexp)}
+        names = names.map {|topic| Validate.topic!(topic).dup.freeze}.uniq.freeze
+        patterns = patterns.uniq.freeze
         callbacks = {on_assigned: on_assigned, on_revoked: on_revoked, on_lost: on_lost}.compact
         callbacks.each do |name, callback|
           raise ArgumentError, "#{name} must respond to #call" unless callback.respond_to?(:call)
         end
         @mode = :subscribed
-        group_member.subscribe(topics, callbacks.transform_values {|callback| tracked(callback)})
+        group_member.subscribe(names, patterns, callbacks.transform_values {|callback| tracked(callback)})
         self
       end
 
@@ -216,10 +234,13 @@ module Async
       # enable_auto_commit) and sends LeaveGroup (by the rules of `close`: not for a static member unless
       # leave_on_close is true); a consumer with manual assignment just drops its partitions. Buffered records are
       # discarded, so `poll` returns [] until the next `subscribe` or `assign`. Idempotent. Not callable from a
-      # rebalance callback (StateError).
-      def unsubscribe
+      # rebalance callback (StateError). `reason:` (a String, default nil) is the text LeaveGroup carries for the
+      # broker's logs instead of the default "the consumer unsubscribed" (only LeaveGroup v5+ has a reason; it is
+      # cut to 255 characters).
+      def unsubscribe(reason: nil)
         check_open!
-        @member&.unsubscribe
+        check_reason!(reason)
+        @member&.unsubscribe(reason: reason)
         @fetcher.revoke(@fetcher.positions.assignment)
         @mode = nil
         self
@@ -299,6 +320,17 @@ module Async
         id.nil? || id.empty? ? nil : id
       end
 
+      # A snapshot of the consumer's group membership (group id, generation, member id, group instance id) for
+      # `Producer#send_offsets_to_transaction`. Take it right before the call: it goes stale when a rebalance moves
+      # the generation, and the group coordinator then rejects the transactional offset commit (the transaction can
+      # only be aborted). Raises ConfigError without a group_id.
+      def group_metadata
+        require_group!("group_metadata")
+        check_open!
+        GroupMetadata.new(group_id: @group.group_id, generation_id: generation, member_id: member_id.to_s,
+          group_instance_id: @group.group_instance_id)
+      end
+
       # :unjoined, :joining, :syncing, :stable, :rebalancing, :failed or :closed; nil without a group_id.
       def group_state
         return nil unless @group
@@ -368,7 +400,9 @@ module Async
           max_records.is_a?(Integer) && max_records.positive?
         check_open!
         @member&.polled!
+        started = @runtime.instrumenter && @runtime.now
         records = @fetcher.poll(timeout, max_records)
+        instrument_poll(started, timeout, records) if started
         @key_deserializer || @value_deserializer ? deserialize_records(records) : records
       end
 
@@ -398,6 +432,34 @@ module Async
           end
         end
       end
+
+      # {TopicPartition => lag}: how many offsets the consumer is behind, `end_offsets - position`, for the given
+      # partitions (default: the assignment). Asks the brokers, like `end_offsets`, so it blocks the calling fiber.
+      # * Paused partitions are included: pausing neither moves the position nor the end offset, so their lag grows.
+      # * A partition that is not assigned raises NotAssignedError (it has no position); an empty list gives {}.
+      # * A partition without a position yet has it looked up first, as `position` does (NoOffsetError with
+      #   auto_offset_reset: :none).
+      # * An empty log is 0 (end offset 0, position 0); a position beyond the end (a `seek` past it) is also 0.
+      # * Under :read_committed the end offset is the last stable offset, so the lag excludes open transactions.
+      # * Control records (transaction markers) and compacted-away offsets count: the lag is in offsets, not in
+      #   records you will still receive.
+      def lag(partitions = nil)
+        check_open!
+        tps = partitions.nil? ? assignment : normalize_all(partitions)
+        return {} if tps.empty?
+        positions = tps.to_h {|tp| [tp, position(tp)]}
+        ends = end_offsets(tps)
+        tps.to_h {|tp| [tp, [ends.fetch(tp) - positions.fetch(tp), 0].max]}
+      end
+
+      # The sum of `lag` (same arguments and rules): 0 without partitions.
+      def total_lag(partitions = nil) = lag(partitions).values.sum
+
+      # Like `lag` but without I/O: the high watermark of each partition's last Fetch response minus its position,
+      # for the partitions that have both (a partition never fetched, or without a position, is left out). It is as
+      # old as that response (stale for a paused partition) and uses the high watermark even under :read_committed.
+      # This is what `Processor#stats` reports; it works after close too (then usually {}).
+      def fetched_lag = @fetcher.fetched_lag
 
       # {TopicPartition => offset} of the first available offset / the offset after the last record (the
       # last stable offset under :read_committed). Leader-routed, retried like fetches; raises when a partition
@@ -429,7 +491,10 @@ module Async
       # A second `close` (from another fiber) waits until the first one has finished, like Producer#close, so
       # after any `close` returned the consumer is closed; only a rebalance callback that the first close is waiting
       # for returns at once instead (see `tracked`).
-      def close(commit: nil)
+      # `reason:` (a String, default nil) is the text LeaveGroup carries for the broker's logs instead of the default
+      # "the consumer is closing" (only LeaveGroup v5+ has a reason; it is cut to 255 characters).
+      def close(commit: nil, reason: nil)
+        check_reason!(reason)
         closer = close_once(reentrant: -> {@callback_tasks.include?(Async::Task.current?)}) do
           @closing = true
           @watch&.stop
@@ -439,7 +504,7 @@ module Async
             # One absolute deadline for both steps: close_timeout is the bound of the whole close, like Java's close(Timer).
             deadline = @runtime.now + @group.close_timeout if @group
             settle_async_commits(wait: true, deadline: deadline)
-            @member&.close(commit: commit, deadline: deadline)
+            @member&.close(commit: commit, deadline: deadline, reason: reason)
           ensure
             @closed = true
             @closing = false
@@ -456,6 +521,16 @@ module Async
       end
 
       private
+
+      def instrument_poll(started, timeout, records)
+        @runtime.instrumenter.call(Instrumentation::Events::CONSUMER_POLL, {
+          duration: @runtime.now - started, timeout: timeout, records: records.size, empty: records.empty?
+        })
+      end
+
+      def check_reason!(reason)
+        raise ArgumentError, "reason must be a String or nil, got #{reason.class}" unless reason.nil? || reason.is_a?(String)
+      end
 
       # The task that owns the consumer ended without close (see Group::Member#orphaned!): no group traffic any more.
       # Never waits for, nor races with, a close that is running.
@@ -520,8 +595,10 @@ module Async
         raise ConfigError, "#{what} needs a group_id (Consumer.new(group_id: ...))" unless @group
       end
 
+      # The membership of the protocol the options chose (group_protocol): both answer the same interface.
       def group_member
-        @member ||= Group::Member.new(fetcher: @fetcher, cluster: @cluster, coordinator: @coordinator,
+        klass = @group.consumer_protocol? ? Group::ConsumerProtocolMember : Group::Member
+        @member ||= klass.new(fetcher: @fetcher, cluster: @cluster, coordinator: @coordinator,
           committer: @committer, settings: @settings, group: @group, parent: @parent, on_abandon: method(:abandon))
       end
 

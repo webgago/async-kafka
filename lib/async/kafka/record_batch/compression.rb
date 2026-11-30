@@ -2,23 +2,30 @@
 
 require "zlib"
 require_relative "../protocol/errors"
+require_relative "compression/optional"
+require_relative "compression/snappy_codec"
+require_relative "compression/lz4_codec"
+require_relative "compression/zstd_codec"
 
 module Async
   module Kafka
     # Compression codecs keyed by the RecordBatch attribute id (bits 0-2).
     #
-    # `none` and `gzip` are built in (gzip via stdlib zlib). Snappy, LZ4 and ZSTD need a native gem, so the
-    # application registers them, for example zstd with the zstd-ruby gem:
+    # `none` and `gzip` are built in (gzip via stdlib zlib). Snappy (id 2), LZ4 (id 3) and ZSTD (id 4) are registered on
+    # `Compression.default` too, but each one only works when its gem can be loaded, and the gem is never a dependency
+    # of async-kafka: add the ones you use to your Gemfile.
+    #
+    #   snappy  -> gem "snappy"      (Xerial framing, as the Java client writes it)
+    #   lz4     -> gem "extlz4"      (standard LZ4 frame)
+    #   zstd    -> gem "zstd-ruby"
+    #
+    # Without the gem, using the codec raises Protocol::UnsupportedCompressionError that names the gem. You can still
+    # register your own implementation for any id, for example zstd with another binding:
     #
     #   Compression.register(:zstd, id: 4) do |codec|
     #     codec.compress {|data| Zstd.compress(data)}
     #     codec.decompress {|data| Zstd.decompress(data)}
     #   end
-    #
-    # Snappy needs extra care: Kafka's Java client writes it with the Xerial SnappyOutputStream framing (a
-    # "\x82SNAPPY\x00" header, two int32 version fields, then blocks each prefixed by a 4-byte big-endian length),
-    # so a snappy codec must add and strip that framing around the gem's raw deflate/inflate. Unverified here
-    # against a real Xerial payload.
     #
     # or with any object that responds to `compress(String)` and `decompress(String)`:
     #
@@ -67,9 +74,23 @@ module Async
 
         def self.compress(data) = Zlib.gzip(data)
 
-        # Streams the output so a decompression bomb is rejected as soon as `max_size` is exceeded.
+        MAGIC = "\x1f\x8b".b.freeze
+
+        # Streams the output so a decompression bomb is rejected as soon as `max_size` is exceeded (the limit covers all
+        # members together). Every gzip member is decoded, in order (RFC 1952 allows concatenation); bytes after the
+        # last member that do not start a gzip header are ignored.
         def self.decompress(data, max_size = DEFAULT_MAX_DECOMPRESSED_SIZE)
           out = String.new(encoding: Encoding::BINARY)
+          rest = data
+          loop do
+            rest = inflate_member(rest, out, max_size)
+            break unless rest.bytesize >= MAGIC.bytesize && rest.byteslice(0, 2).b == MAGIC
+          end
+          out
+        end
+
+        # Inflates the first member of `data` into `out`; returns the bytes after it.
+        def self.inflate_member(data, out, max_size)
           inflater = Zlib::Inflate.new(WBITS)
           begin
             pos = 0
@@ -81,19 +102,24 @@ module Async
                 end
               end
               pos += CHUNK
+              break if inflater.finished?
             end
             raise Protocol::DecodeError, "truncated gzip stream" unless inflater.finished?
+            data.byteslice(inflater.total_in, data.bytesize) || "".b # total_in: what this member consumed
           rescue Zlib::Error => e
             raise Protocol::DecodeError, "invalid gzip data: #{e.message}"
           ensure
             inflater.close
           end
-          out
         end
       end
 
       # A set of codecs addressable by name and by attribute id.
       class Registry
+        # A registry with `none` and `gzip` plus the optional snappy, lz4 and zstd codecs (the same set as
+        # `Compression.default` starts with).
+        def self.standard = new.register_optional_codecs
+
         def initialize
           @by_name = {}
           @by_id = {}
@@ -123,6 +149,13 @@ module Async
           self
         end
 
+        # Registers snappy (id 2), lz4 (3) and zstd (4). Each works only if its gem loads; see the module comment.
+        def register_optional_codecs
+          register(:snappy, id: 2, codec: SnappyCodec)
+          register(:lz4, id: 3, codec: Lz4Codec)
+          register(:zstd, id: 4, codec: ZstdCodec)
+        end
+
         def unregister(name)
           name = name.to_sym
           id, = @by_name.delete(name)
@@ -134,11 +167,18 @@ module Async
           name_or_id.is_a?(Integer) ? @by_id.key?(name_or_id) : @by_name.key?(name_or_id.to_sym)
         end
 
-        # Attribute id for a codec name (or an id, validated).
+        # Attribute id for a codec name (or an id, validated). A codec that needs a gem is checked here, so asking for
+        # snappy, lz4 or zstd without its gem fails early (the producer reports it as a ConfigError at start-up).
         def id_for(name_or_id)
-          return name_or_id.tap {|id| codec_for(id)} if name_or_id.is_a?(Integer)
-          entry = @by_name[name_or_id.to_sym] or raise unsupported(name_or_id.to_sym, nil)
-          entry[0]
+          if name_or_id.is_a?(Integer)
+            codec = codec_for(name_or_id)
+            id = name_or_id
+          else
+            entry = @by_name[name_or_id.to_sym] or raise unsupported(name_or_id.to_sym, nil)
+            id, codec = entry
+          end
+          codec.load_gem! if codec.respond_to?(:load_gem!)
+          id
         end
 
         # Name for an attribute id: registered name, else the well-known name, else the id.
@@ -161,7 +201,13 @@ module Async
         # Decompresses `data`, refusing output larger than `max_size` bytes.
         def decompress(name_or_id, data, max_size: DEFAULT_MAX_DECOMPRESSED_SIZE)
           codec = codec_for(name_or_id)
-          out = codec.equal?(Gzip) ? Gzip.decompress(data, max_size) : codec.decompress(data)
+          out = if codec.equal?(Gzip)
+            Gzip.decompress(data, max_size)
+          elsif codec.respond_to?(:decompress_limited) # bounds the output before allocating where the format allows
+            codec.decompress_limited(data, max_size)
+          else
+            codec.decompress(data)
+          end
           if out.bytesize > max_size
             raise Protocol::DecompressionSizeError, "#{name_for(name_or_id)} output exceeds the #{max_size} byte limit"
           end
@@ -182,7 +228,7 @@ module Async
         end
       end
 
-      @default = Registry.new
+      @default = Registry.standard
 
       class << self
         attr_reader :default

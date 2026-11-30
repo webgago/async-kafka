@@ -32,13 +32,14 @@ describe "Async::Kafka::Consumer groups: membership" do
     end
   end
 
-  it "speaks JoinGroup v7 with the MEMBER_ID_REQUIRED round trip, SyncGroup v5, Heartbeat v4, OffsetCommit v8" do
+  it "speaks JoinGroup v7 with the MEMBER_ID_REQUIRED round trip, SyncGroup v5, Heartbeat v4, OffsetFetch v9, OffsetCommit v9" do
     gt_run do |broker, _coordinator, events|
       consumer = gt_consumer(broker, "c1")
       gt_subscribe(consumer, "c1", events)
       gt_append(broker, "t", 0, ["x"])
       expect(gt_stable(consumer)).to be == true
-      sleep 0.2
+      # wait for the requests asserted on below (a fixed sleep was too short on a loaded CI runner: no OffsetFetch yet)
+      expect(ct_until(5) {[9, 10, 11, 12, 14].all? {|api_key| broker.requests_for(api_key).any?}}).to be == true
       joins = broker.requests_for(11)
       expect(joins.map(&:version).uniq).to be == [7]
       expect(joins.first.message.member_id).to be == ""
@@ -48,10 +49,10 @@ describe "Async::Kafka::Consumer groups: membership" do
       expect(broker.requests_for(14).first.version).to be == 5
       expect(broker.requests_for(12).first.version).to be == 4
       expect(broker.requests_for(10).first.version).to be == 4
-      expect(broker.requests_for(9).first.version).to be == 8
+      expect(broker.requests_for(9).first.version).to be == 9
       consumer.poll(timeout: 0.5)
       consumer.commit({TP["t", 0] => 1})
-      expect(broker.requests_for(8).first.version).to be == 8
+      expect(broker.requests_for(8).first.version).to be == 9
       consumer.close
     end
   end
@@ -105,6 +106,29 @@ describe "Async::Kafka::Consumer groups: membership" do
       end
       expect(ok).to be == true
       expect(coordinator.group("g").protocol).to be == "roundrobin"
+      [a, b].each(&:close)
+    end
+  end
+
+  it "sends its owned partitions and generation under the sticky assignor and keeps them when a member joins" do
+    gt_run(topics: {"t" => 4}) do |broker, coordinator, events|
+      a = gt_consumer(broker, "a", partition_assignors: [:sticky])
+      gt_subscribe(a, "a", events)
+      expect(ct_until(5) {a.poll(timeout: 0.01); a.group_state == :stable && a.assignment.size == 4}).to be == true
+      before = a.assignment.sort
+      b = gt_consumer(broker, "b", partition_assignors: [:sticky])
+      gt_subscribe(b, "b", events)
+      ok = ct_until(5) do
+        [a, b].each {|c| c.poll(timeout: 0.01)}
+        [a, b].all? {|c| c.group_state == :stable && c.assignment.size == 2} && a.generation == b.generation
+      end
+      expect(ok).to be == true
+      expect(coordinator.group("g").protocol).to be == "sticky"
+      expect((a.assignment - before)).to be == []
+      sub = broker.requests_for(11).select {|r| r.message.member_id.start_with?("a-")}.last
+      meta = Async::Kafka::Protocol::ConsumerProtocol.decode_subscription(sub.message.protocols.first.metadata)
+      expect(meta.owned_partitions.sort).to be == before.map(&:to_ary)
+      expect(meta.generation_id).to be >= 1
       [a, b].each(&:close)
     end
   end
@@ -294,7 +318,7 @@ describe "Async::Kafka::Consumer groups: membership" do
       bad = [{group_id: ""}, {group_id: 1}, {group_instance_id: "i"}, {group_id: "g", group_instance_id: ""},
              {group_id: "g", session_timeout: 0}, {group_id: "g", heartbeat_interval: 50, session_timeout: 45},
              {group_id: "g", rebalance_timeout: -1}, {group_id: "g", partition_assignors: []},
-             {group_id: "g", partition_assignors: [:sticky]}, {group_id: "g", partition_assignors: %i[range range]},
+             {group_id: "g", partition_assignors: [:"cooperative-range"]}, {group_id: "g", partition_assignors: %i[range range]},
              {group_id: "g", enable_auto_commit: "yes"}, {group_id: "g", auto_commit_interval: 0},
              {group_id: "g", max_poll_interval: 0}]
       bad.each do |options|

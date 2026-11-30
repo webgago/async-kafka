@@ -158,6 +158,12 @@ repeated.
 With `ordering: :key`, the queued messages of other lanes are dropped as well. A message that already finished beyond a
 dropped queued offset is delivered again to the next owner: at-least-once.
 
+With cooperative rebalancing (`partition_assignors: [:cooperative_sticky]`, see
+[consumer-groups.md](consumer-groups.md)) `on_revoked` and `on_assigned` get only the partitions that leave or arrive.
+Everything above applies to those partitions alone: the processor drains and commits just the revoked partitions'
+handlers, and the handlers and queues of the partitions the member keeps are not touched. They go on processing
+through the whole rebalance, without a pause. Your own `on_revoked:` / `on_assigned:` callbacks get the same smaller lists.
+
 When the membership is lost, nothing is committed and the handlers are cancelled. Their results are discarded.
 
 Your `on_assigned:`, `on_revoked:` and `on_lost:` callbacks run after the processor's own work.
@@ -165,10 +171,17 @@ Your `on_assigned:`, `on_revoked:` and `on_lost:` callbacks run after the proces
 ## Statistics
 
 `processor.stats` returns a `ProcessorStats` with these fields: `delivered`, `processed`, `failed`, `skipped`,
-`in_flight`, `queued`, `commits`, `stale_commits`, `committed_offsets`, `watermarks`, `paused` and `assigned`. It is meant
+`in_flight`, `queued`, `commits`, `stale_commits`, `committed_offsets`, `watermarks`, `paused`, `assigned` and `lag`. It is meant
 for tests and operators.
 
-## Testing a handler
+`lag` is a Hash `{TopicPartition => offsets behind}` from `Consumer#fetched_lag`: the high watermark of the partition's
+last Fetch response minus the consumer's position, with no request to the broker. It is as old as that response, it
+leaves out a partition that was never fetched, and it is `{}` once the processor has shut down and revoked its
+partitions. For an exact figure call `consumer.lag` on a consumer you own (see [Consumer](consumer.md#lag)).
+
+## Testing your handlers
+
+### One handler
 
 You do not need a broker to test a handler. Build the records yourself:
 
@@ -180,3 +193,62 @@ handler.call(record)
 
 `build` takes `topic:` and `value:`. It defaults to `partition: 0, offset: 0, key: nil, headers: [], timestamp: Time.now`.
 The timestamp can be a `Time` or milliseconds, and the headers a Hash or pairs.
+
+### A whole processor, without a broker
+
+`require "async/kafka/testing"` (it is not loaded by `require "async/kafka"`) gives you in-memory test doubles. **API status:
+experimental.** The methods below are meant to stay, but they may change in a minor release while real use shapes them.
+
+`Async::Kafka::Testing::Consumer` goes into `Processor.new(topics, consumer: ...)`: the processor runs unchanged, with
+its ordering, concurrency, commit policy and statistics. You feed the consumer with `push` and read what the processor
+committed:
+
+```ruby
+require "async/kafka/testing"
+
+Sync do |task|
+  consumer = Async::Kafka::Testing::Consumer.new
+  processor = Async::Kafka::Processor.new(["orders"], consumer: consumer, commit: :message)
+  consumer.push("orders", value: '{"id":1}', key: "k1", headers: {"trace" => "abc"})   # partition 0, offset 0
+  consumer.push("orders", value: '{"id":2}', partition: 1)
+
+  seen = []
+  run = task.async {processor.run {|message| seen << message.value}}
+  sleep 0.01 until processor.stats.processed == 2
+
+  sleep 0.01 until consumer.committed_offsets.size == 2
+  consumer.committed_offsets # => {TopicPartition["orders", 0] => 1, TopicPartition["orders", 1] => 1}
+  processor.stop
+  run.wait
+end
+```
+
+- `push(topic, value:, partition: 0, key: nil, headers: nil, timestamp: Time.now)` appends to the in-memory log of the
+  partition (offsets count up from 0) and returns the `ConsumerRecord`. Records may be pushed before or after the
+  processor starts. A partition with records is assigned by the next `poll` (and `on_assigned` runs).
+- `commits` lists every successful commit (`{TopicPartition => next offset}`; the processor may batch partitions into one), `committed_offsets` is the latest state,
+  `log(topic, partition)` the records pushed.
+- Rebalances: `revoke(*partitions)` (all by default) runs `on_revoked`, which for a processor waits for running handlers and
+  commits their watermarks; `assign(*partitions)` gives partitions back (they start at the committed offset, so
+  unfinished records come again: at-least-once); `lose(*partitions)` is a lost membership (`on_lost`, no commit).
+  Revoked or lost partitions stay unassigned until you `assign` them or push a new record to them. Subscribing to other topics
+  revokes the partitions of topics that are no longer subscribed (`on_revoked` runs); a Regexp must match the whole topic name.
+  `fail_next_commit` makes the next commit raise `CommitFailedError`, which shows up as `stale_commits`.
+- It also works as a consumer for your own code: `poll`, `pause`, `resume`, `seek`, `position`, `positions`,
+  `assignment`, `paused`, `commit`, `committed`, `lag`, `close`. It does not model fetch buffers, transactions, deserializers
+  (records are what you push) or time.
+
+`Async::Kafka::Testing::Producer` has the sending half of `Producer` (`produce`, `produce_many`, `produce_sync`,
+`flush`, `close`). It sends nothing: it records `ProducedRecord`s (`topic`, `partition`, `key`, `value`, `headers`,
+`timestamp`, `offset`) and returns handles already settled with a `DeliveryReport`. Records without `partition:` go
+to partition 0, and serializers are not applied.
+
+```ruby
+producer = Async::Kafka::Testing::Producer.new
+publish_order(producer)                              # your code
+producer.records("orders").map(&:value)              # => ['{"id":1}']
+producer.fail_next(Async::Kafka::DeliveryTimeoutError.new("timed out"))   # the next record fails
+```
+
+Both are fakes: they do not check a real broker's behaviour. Keep a few integration tests (see [Testing](TESTING.md))
+for what only a broker can show, such as real rebalances.

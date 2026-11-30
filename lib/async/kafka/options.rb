@@ -5,6 +5,7 @@ require "did_you_mean"
 require_relative "errors"
 require_relative "validate"
 require_relative "runtime"
+require_relative "instrumentation"
 
 module Async
   module Kafka
@@ -117,6 +118,10 @@ module Async
           api_private: true, doc: "time source returning seconds (test hook)"
         schema.option :random, default: Runtime::RANDOM, check: nil, api_private: true,
           doc: "object answering rand, for backoff jitter (test hook)"
+        schema.option :instrumentation, default: nil, nullable: true, check: Instrumentation::CHECK, unit: "callable",
+          doc: "receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and " \
+            "handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); " \
+            "nil (the default) costs nothing; see docs/metrics.md"
         schema.option :logger, default: Runtime::LOGGER, default_label: "Console", check: nil, api_private: true,
           doc: "receives warnings, info and debug lines: anything with Console's methods (test hook)"
       end
