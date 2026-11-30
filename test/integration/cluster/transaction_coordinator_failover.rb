@@ -10,14 +10,18 @@ require_relative "support"
 if ENV["KAFKA_CLUSTER"]
   # The node id of the transaction coordinator of `transactional_id` (FindCoordinator, key type 1).
   def cl_txn_coordinator(transactional_id)
-    Sync do
-      cluster = IT::Cluster.new(bootstrap_servers: CL_BOOTSTRAP)
-      begin
-        cluster.refresh_metadata!
-        request = IT_MESSAGES::FindCoordinatorRequest.new(key: transactional_id, key_type: 1)
-        cluster.request(cluster.brokers.first.node_id, request, version: 3).node_id
-      ensure
-        cluster.close
+    # The transaction state topic is created on first use: ask until the answer names a broker.
+    cl_wait("a transaction coordinator for #{transactional_id}", seconds: 120, every: 1) do
+      Sync do
+        cluster = IT::Cluster.new(bootstrap_servers: CL_BOOTSTRAP)
+        begin
+          cluster.refresh_metadata!
+          request = IT_MESSAGES::FindCoordinatorRequest.new(key: transactional_id, key_type: 1)
+          response = cluster.request(cluster.brokers.first.node_id, request, version: 3)
+          response.error_code.zero? && response.node_id >= 0 ? response.node_id : nil
+        ensure
+          cluster.close
+        end
       end
     end
   end
