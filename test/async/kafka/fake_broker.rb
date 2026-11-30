@@ -58,6 +58,8 @@ class FakeBroker
       @strict_first_sequence = strict_first_sequence
       @topics = topics.transform_values {|v| v.is_a?(Integer) ? v : v.dup}
       @brokers = []
+      @replicas = {}
+      @preferred_replicas = {}
       @logs = Hash.new {|h, k| h[k] = []}
       @batches = Hash.new {|h, k| h[k] = []}
       @producers = {}
@@ -80,6 +82,22 @@ class FakeBroker
 
     # The log Fetch and ListOffsets serve for a partition (see FakeLog).
     def log(topic, partition) = @fetch_logs[[topic, partition]]
+
+    # Follower fetching (KIP-392): `node_id` may serve Fetch requests for the partition from the shared log.
+    def add_replica(topic, partition, node_id)
+      list = (@replicas[[topic, partition]] ||= [])
+      list << node_id unless list.include?(node_id)
+    end
+
+    def replica?(topic, partition, node_id) = @replicas[[topic, partition]]&.include?(node_id) || false
+
+    # The leader names `node_id` as preferred_read_replica to Fetch requests that carry a rack_id (nil: none).
+    def prefer_replica(topic, partition, node_id)
+      node_id ? add_replica(topic, partition, node_id) : nil
+      @preferred_replicas[[topic, partition]] = node_id
+    end
+
+    def preferred_replica(topic, partition) = @preferred_replicas[[topic, partition]]
 
     # Hands leadership to another broker and bumps the leader epoch.
     def move_leader(topic, partition, node_id)
@@ -598,7 +616,8 @@ class FakeBroker
         log = @directory.log(*tp)
         code = fault&.codes&.[](tp)
         code ||= if leader.nil? then 3
-        elsif leader != @node_id then 6
+        elsif leader != @node_id && !@directory.replica?(part.topic, part.partition, @node_id) then 6
+        elsif leader != @node_id then nil
         elsif part.epoch >= 0 && part.epoch < log.leader_epoch then 74
         elsif part.epoch > log.leader_epoch then 75
         end
@@ -612,9 +631,10 @@ class FakeBroker
         end
         errors ||= code != 0
         total += bytes.bytesize
+        preferred = (message.rack_id.to_s.empty? || leader != @node_id) ? nil : @directory.preferred_replica(*tp)
         Messages::FetchResponse::PartitionData.new(partition_index: part.partition, error_code: code,
           high_watermark: log.high_watermark, last_stable_offset: log.last_stable_offset,
-          log_start_offset: log.start_offset, records: bytes,
+          log_start_offset: log.start_offset, records: bytes, preferred_read_replica: preferred || -1,
           aborted_transactions: aborted.map {|a| Messages::FetchResponse::AbortedTransaction.new(producer_id: a.producer_id, first_offset: a.first_offset)})
       end
       Messages::FetchResponse::FetchableTopicResponse.new(topic: name, partitions: partitions)
