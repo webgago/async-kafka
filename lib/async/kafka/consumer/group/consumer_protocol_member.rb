@@ -110,6 +110,7 @@ module Async
             @lost = false
             @leaving = false
             @idle = false
+            @resolve_needed = false
             @closing = false
             @in_callback = false
             @last_poll_at = @clock.call
@@ -139,6 +140,7 @@ module Async
             @names = names
             @patterns = patterns
             @topics = names if changed || @topics.nil?
+            @resolve_needed = true if changed # the next heartbeat resolves the patterns before it sends the names
             @callbacks = callbacks
             @mode = :subscribed
             @last_poll_at = @clock.call
@@ -299,7 +301,10 @@ module Async
               return 0
             end
             joining = @epoch.negative?
-            @topics = resolve_topics_safely if joining && !@patterns.empty?
+            if (joining || @resolve_needed) && !@patterns.empty?
+              @topics = resolve_topics # a failed refresh fails this beat (retried), never sends a half-resolved subscription
+              @resolve_needed = false
+            end
             @coordinator.ensure!(attempts: 1, deadline: [@group.session_timeout - (now - @last_success), 0.001].max)
             request, sent = heartbeat_request
             left = @group.session_timeout - (Runtime::CLOCK.call - @last_success)
@@ -730,12 +735,12 @@ module Async
           # ---- leaving, closing, failing ----
 
           # A heartbeat with epoch -1 (-2 for a static member: it keeps its place until the session expires, so a
-          # restart gets its partitions back). `reason` only goes to the log: this request has no such field.
+          # restart, or the next poll after an idle spell, gets its partitions back under a new member id).
+          # `reason` only goes to the log: this request has no such field.
           def leave_group(reason, closing: false)
             return if @epoch.negative? || @member_id.empty?
             static = @group.static?
             return if !static && closing && !@group.leave_on_close
-            return if static && !closing # an idle static member keeps its place (like the classic protocol)
             @leaving = true
             @coordinator.ensure!(attempts: 2)
             request = HEARTBEAT.new(group_id: @group.group_id, member_id: @member_id,

@@ -583,10 +583,13 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
     end
 
     # KIP-848: Kafka 4.0 serves the protocol by default; a 3.x broker (or one with it switched off) does not
-    # advertise ConsumerGroupHeartbeat, and the test is skipped there.
+    # serve it (3.9 advertises ConsumerGroupHeartbeat but only answers it with `consumer` in
+    # group.coordinator.rebalance.protocols, which is not its default); the test is skipped there.
     def ig_consumer_protocol?
-      out = ig_cli("kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092", allow_failure: true)
-      out.include?("ConsumerGroupHeartbeat(68)")
+      apis = ig_cli("kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092", allow_failure: true)
+      configs = ig_cli("kafka-configs.sh", "--bootstrap-server", "localhost:9092", "--entity-type", "brokers",
+        "--entity-name", "1", "--describe", "--all", allow_failure: true)
+      apis.include?("ConsumerGroupHeartbeat(68)") && configs.match?(/group\.coordinator\.rebalance\.protocols=\S*consumer/)
     end
 
     it "shares a group on the consumer protocol (KIP-848) between two of our members and the Java console consumer, incrementally" do

@@ -37,7 +37,9 @@ if ENV["KAFKA_BOOTSTRAP"]
           next unless table.supports?(key)
           expected = [IT::ClientVersions::PREFERRED_MAX.fetch(entry[:name]), table[key].end].min
           expect(table.choose(key)).to be == expected
-          expect(table.choose(key)).to be == IT::ClientVersions::PREFERRED_MAX.fetch(entry[:name])
+          preferred = IT::ClientVersions::PREFERRED_MAX.fetch(entry[:name])
+          # (an older broker may speak less than the client prefers, e.g. 3.9 has ConsumerGroupHeartbeat v0 only)
+          expect(table.choose(key)).to be == preferred if table[key].end >= preferred
         end
         conn.close
       end

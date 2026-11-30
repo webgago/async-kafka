@@ -267,6 +267,19 @@ describe "Async::Kafka::Consumer groups: the consumer protocol (KIP-848)" do
     end
   end
 
+  it "resolves a changed pattern before it sends the new subscription" do
+    gt_run(topics: {"a1" => 1, "a2" => 1, "b1" => 2, "b2" => 1}) do |broker, coordinator, events|
+      consumer = cp_consumer(broker, "c1")
+      consumer.subscribe([/a.*/], on_assigned: ->(parts) {events << [:assigned, "c1", parts]})
+      expect(ct_until(5) {consumer.poll(timeout: 0.01); consumer.assignment.size == 2}).to be == true
+      consumer.subscribe([/b.*/], on_assigned: ->(parts) {events << [:assigned, "c1", parts]})
+      expect(ct_until(5) {consumer.poll(timeout: 0.01); consumer.assignment.size == 3}).to be == true
+      sent = broker.requests_for(68).filter_map {|r| r.message.subscribed_topic_names}
+      expect(sent).to be == [%w[a1 a2], %w[b1 b2]] # never an empty or half-resolved list in between
+      consumer.close
+    end
+  end
+
   it "sends a changed subscription in the next heartbeat" do
     gt_run(topics: {"a" => 2, "b" => 2}) do |broker, coordinator, events|
       consumer = cp_consumer(broker, "c1")
@@ -305,6 +318,21 @@ describe "Async::Kafka::Consumer groups: the consumer protocol (KIP-848)" do
       expect(coordinator.consumer_members("g")).to be(:empty?)
       expect(cp_events(events, :revoked, "c1").size).to be == 1
       expect(gt_stable(consumer, count: 6)).to be == true
+      consumer.close
+    end
+  end
+
+  it "lets a static member that was idle rejoin: it leaves with -2 and takes its place back under a new member id" do
+    gt_run do |broker, coordinator, events|
+      consumer = cp_consumer(broker, "c1", group_instance_id: "i1", rebalance_timeout: 0.3, max_poll_interval: 0.3)
+      gt_subscribe(consumer, "c1", events)
+      expect(gt_stable(consumer, count: 6)).to be == true
+      first_id = consumer.member_id
+      expect(ct_until(5) {consumer.group_state == :unjoined}).to be == true
+      expect(events.count {|e| e[0] == :consumer_heartbeat && e[2] == -2}).to be == 1
+      expect(gt_stable(consumer, count: 6)).to be == true
+      expect(consumer.member_id).not.to be == first_id
+      expect(consumer.group_state).to be == :stable
       consumer.close
     end
   end
