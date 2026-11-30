@@ -26,6 +26,12 @@ x-broker-env: &broker-env
   KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
   KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
   KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS: 1000
+  # The same for groups on the consumer protocol (KIP-848), where the broker sets the timings (chaos tests: a member
+  # must be dropped within seconds of a frozen coordinator).
+  KAFKA_GROUP_CONSUMER_MIN_SESSION_TIMEOUT_MS: 1000
+  KAFKA_GROUP_CONSUMER_SESSION_TIMEOUT_MS: 6000
+  KAFKA_GROUP_CONSUMER_MIN_HEARTBEAT_INTERVAL_MS: 500
+  KAFKA_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS: 1000
   # A stopped follower leaves the ISR after 5 s instead of 30 s (the truncation test waits for that).
   KAFKA_REPLICA_LAG_TIME_MAX_MS: 5000
   KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
