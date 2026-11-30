@@ -24,14 +24,15 @@ the repo's `docker-compose.yml`, with `KAFKA_CONTAINER` set and the `runner` bun
 `.github/workflows/test.yaml`. The same workflow has three more jobs with the same triggers, each on its own runner
 (so the brokers do not clash on port 9092): `examples` (`rake test:integration:examples` against
 `examples/docker-compose.yml`; locally `EXAMPLES_RUNNER=1` also runs `examples/consume.rb` with async-runner),
-`security` (`security/up.sh` and `rake test:integration:security`), `restart` (`rake test:integration:restart`) and
-`cluster` (`rake test:integration:cluster`, see "The cluster suite" below).
+`security` (`security/up.sh` and `rake test:integration:security`), `restart` (`rake test:integration:restart`),
+`cluster` (`rake test:integration:cluster`, see "The cluster suite" below) and `network` (`rake test:integration:network`,
+see "The network suite" below).
 
 To run against another broker version, set `KAFKA_VERSION` (an `apache/kafka` image tag; default `4.0.0`), for
 example `KAFKA_VERSION=3.9.2 docker compose up -d`, then run the tests as above with `KAFKA_VERSION` still exported
 (tests that depend on the broker version read it). CI's `integration` job runs 4.0.0 on Ruby 3.3 and 3.4, and 3.9.2, 4.1.2, 4.2.2, 4.3.2 and 4.4.0 (the
 newest 3.x release and the latest patch of each newer 4.x line) on Ruby 3.4, through the same variable. The `security`,
-`restart` and `cluster` jobs run on 4.0.0 and 4.4.0 (`test/integration/security/up.sh` also reads `KAFKA_VERSION`).
+`restart`, `cluster` and `network` jobs run on 4.0.0 and 4.4.0 (`test/integration/security/up.sh` also reads `KAFKA_VERSION`).
 The jobs run in parallel, so the extra versions add runners, not wall-clock time.
 
 Any broker works (`KAFKA_BOOTSTRAP=host:port`); the tests create the 3-partition topic `async-kafka-it`
@@ -122,3 +123,90 @@ the other integration jobs. The files are inert unless `KAFKA_CLUSTER` is set.
   `:earliest` logs the truncation warning and reads the new records from offset 20. The recipe is deterministic because
   the ISR is checked at each step (the test waits for the ISR to be exactly the leader before producing and for the
   election before reading).
+
+## The network suite
+
+The in-process fake broker tests timeouts and disconnects, but not what a real broker and a real network do together,
+so `test/integration/network/` puts a fault proxy between the clients and one Kafka broker.
+
+**Toxiproxy, not `tc netem`.** [Toxiproxy](https://github.com/Shopify/toxiproxy) (`ghcr.io/shopify/toxiproxy`, pinned to
+2.13.0) is a TCP proxy that is configured over an HTTP API, and the tests drive it from Ruby (`NfProxy` in
+`support.rb`). That gives what these tests need: faults that start and stop in the middle of a run on connections that
+are already open (latency with jitter, a bandwidth limit, a stall that holds the data until it is lifted, a connection
+cut after N bytes, a TCP reset, a slow close, the whole proxy disabled), per direction, with no `NET_ADMIN` capability,
+no root and no Linux-only tooling, so it runs the same on a CI runner and on a Mac with Docker Desktop. `tc netem`
+would add real packet loss and reordering, but it needs a privileged container or host, shapes a whole interface (the
+tests' own admin and read-back clients would be shaped too) and cannot reset or cut one connection mid-frame. Toxiproxy
+works on the TCP stream, so it **cannot drop a packet**: TCP would retransmit one anyway, and what an application sees
+of packet loss is a stall of a few hundred milliseconds to over a second plus jitter. The "lossy link" test injects
+exactly that (random stall windows, about a fifth of the time, small slices and jitter).
+
+**The proxied listener must advertise the proxy's address.** A client only uses the bootstrap address for its first
+Metadata request; after that it connects to the address the broker advertises. `network/docker-compose.yml` therefore
+gives the broker two client listeners: `DIRECT` (localhost:9094, advertised as itself; the tests' admin and read-back
+clients use it and it is never faulted) and `PROXIED` (port 19092 inside the network, advertised as `localhost:29092`,
+which is where Toxiproxy listens and forwards to `kafka:19092`). The clients under test bootstrap from
+`localhost:29092`, so every connection of theirs, to the bootstrap address or to the advertised one, goes through the
+proxy. The proxy itself ("kafka") is created and reset by the tests through the API on `localhost:8474`.
+
+```sh
+docker compose -f test/integration/network/docker-compose.yml up -d --wait
+bundle exec rake test:integration:network   # sets KAFKA_NETWORK=1
+docker compose -f test/integration/network/docker-compose.yml down -v
+```
+
+The container names are fixed (`kafka-network-broker`, `toxiproxy-network`) and the ports are 9094, 29092 and 8474 on
+127.0.0.1, so the suite can run next to the other compose files (port 9092 is not used). `NETWORK_PROXIED`,
+`NETWORK_DIRECT` and `TOXIPROXY_URL` override the addresses. CI runs it in the `network` job on Kafka 4.0.0 and 4.4.0
+(about 5 minutes each).
+
+Every test in `faults.rb` runs the same harness (`nf_run`): an idempotent `acks: :all` producer writes records of a
+known content (their sequence number and filler) to explicit partitions of a 3-partition topic at a fixed rate, a
+consumer group member reads them, and a fault is injected in the middle of the run and removed again. The clients get
+`request_timeout: 3` and `request_timeout_overhead: 3` unless a test says otherwise (a request is given up after 6 s, a
+Fetch after 3.5 s). A test passes only if
+
+* every delivery handle was resolved without an error and the log (read back through the direct listener) holds every
+  record exactly once, intact and in order per partition;
+* the consumer saw every record intact, with no gap and in offset order, and no poll raised; redeliveries happen only
+  after a rebalance that lost the partitions (the tests that cut the membership say so);
+* the longest wait for an acknowledgement stays below the test's bound, and records produced 6 s after the fault ended
+  are acknowledged within 3 s and consumed within 5 s by the same client objects (no recreation);
+* after both clients are closed the process holds no more sockets and fibers than before it created them, and at the
+  end of the run the producer holds at most 4 connections and the consumer at most 6;
+* nothing hung: each run has a time limit and the clients are closed in `ensure` when a run fails.
+
+The numbers of every run are printed per phase (acknowledgements per second, p50/p99/max wait for an acknowledgement,
+p50/max time to the consumer), with the request errors, producer retries, connections made and lost, rebalances, and
+sockets and fibers before and after.
+
+Measured on Kafka 4.0.0 (100 records/s, 200 B, 3 partitions, one run; the CI logs have the numbers of 4.0.0 and 4.4.0):
+
+| Test | Fault | Result |
+|---|---|---|
+| latency | +200 ms (jitter 50) each way for 8 s, then +1 s (jitter 300) for 12 s | no timeouts, no retries; max wait for an acknowledgement 0.8 s and 3.6 s (a round trip of 2 s gives about 2.4 s at p50), back to 10 ms as soon as it is removed |
+| latency-over | +4 s each way (a round trip of 8 s, above the 6 s request deadline) for 16 s | requests time out (19 `RequestTimeoutError`s) and are retried, 0 acknowledgements during the fault, then 300 records/s of backlog and 10 ms waits; no duplicate, producer id not reset |
+| lossy | random stalls of 0.2-1.2 s (about 20% of the time), slices of about 200 B, jitter | max wait 2 s; about 40 connections made and lost along the way; intact |
+| slow-close | `slow_close` of 2 s and three proxy disabled/enabled flaps | max wait 1.3 s |
+| bandwidth | 64 KB/s each way, 40 KB records at 3/s (max_batch_bytes 100 KB, fetch_max_bytes 150 KB, request timeout 10 s plus 5 s) | no frame corrupted, no timeout, max wait 6.1 s (the link is the bottleneck) |
+| limit-data | every connection cut after 120 KB upstream or 80 KB downstream (mid-frame), 1 KB records at 150/s | about 60 reconnections, producer retries without duplicates, consumer resumes its position, max wait 0.13 s |
+| reset-peer | six TCP resets that hit every connection at once | the producer gets `OutOfOrderSequenceNumber` for in-flight batches and resends them in order: no loss, no duplicate, no id reset, max wait 0.8 s |
+| black-hole | both directions black-holed for 15 s, session timeout 6 s | requests time out after 6 s and the connections are replaced; the broker drops the member (generation 1 to 3), it rejoins and gets all 3 partitions back, 300 records are redelivered (nothing committed since the last auto commit); nothing lost |
+| half-open | broker to client black-holed for 8 s, session timeout 30 s | requests (which the broker did execute) time out and are resent; the broker's idempotence deduplicates them; the member keeps its id and generation, no redelivery |
+| proxy-down | proxy disabled for 15 s (nothing accepts, or accepts and closes), session timeout 10 s | 0 acknowledgements for 15 s, then recovery in about a second; the member is dropped and rejoins (generation 1 to 3) |
+
+**Bandwidth and `request_timeout`.** A request has `request_timeout` plus `request_timeout_overhead` to be written and
+fully answered, so on a slow link the bytes of one request or response must fit `rate x (timeout + overhead)`: 64 KB/s
+and the defaults (30 s plus 10 s) allow about 2.5 MB. The Produce request is built from what has accumulated for the
+broker (`max_request_bytes`, 8 MB by default) and a Fetch response can be up to `fetch_max_bytes` (50 MB by default;
+1 MB per partition), so a link much slower than the data the client asks for makes those requests time out and be
+retried forever. The test sizes the batches (100 KB), the Produce request (300 KB) and the Fetch response (150 KB) well
+below the deadline and asserts no timeout. At 64 KB/s and the defaults, the same load (about 120 KB/s offered, batches
+that stay below the deadline because a request carries what accumulated in a few seconds) also ran without a timeout
+(manual run, 45 s), so that is not a guarantee: lower `max_request_bytes`, `max_batch_bytes`, `fetch_max_bytes` and
+`max_partition_fetch_bytes` on a slow link, or raise `request_timeout_overhead`.
+
+**Not covered**: real packet loss, reordering and duplication (needs `tc netem` or a lower layer), TLS or SASL
+connections through the proxy, several brokers (the cluster suite covers leader changes), a proxy that corrupts bytes
+(`TLS`/CRC would catch it, but nothing here injects it), DNS failures, the transactional producer under faults, and
+the KIP-848 consumer protocol.

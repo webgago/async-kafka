@@ -88,6 +88,12 @@ namespace :test do
       %w[producer_leader_change fetch_session_leader_change topic_id_recreate follower_fetching log_truncation transaction_coordinator_failover].each {|file| sh "bundle exec sus test/integration/cluster/#{file}.rb"}
     end
 
+    desc "Network fault tests (latency, loss, bandwidth, resets, black holes, a proxy that goes down); start the broker and Toxiproxy with docker compose -f test/integration/network/docker-compose.yml up -d --wait"
+    task :network do
+      ENV["KAFKA_NETWORK"] = "1"
+      sh "bundle exec sus test/integration/network/faults.rb"
+    end
+
     desc "Integration tests including the ones that restart the broker's container (KAFKA_CONTAINER required), one file per process"
     task :restart do
       ENV["KAFKA_BOOTSTRAP"] ||= "localhost:9092"
