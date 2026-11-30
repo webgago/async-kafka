@@ -46,6 +46,22 @@ module Async
           JOIN = Protocol::Messages::JoinGroupRequest
           SYNC = Protocol::Messages::SyncGroupRequest
           LEAVE = Protocol::Messages::LeaveGroupRequest
+          # Why the member leaves, when the caller gives no `reason:`. Only LeaveGroup v5+ carries it (older versions
+          # send none). Leaving after a fatal error, an abandon or an orphaned owner sends no LeaveGroup at all.
+          DEFAULT_REASONS = {unsubscribe: "the consumer unsubscribed", close: "the consumer is closing"}.freeze
+          MAX_REASON_LENGTH = 255
+
+          # A reason is free text for the broker's logs: keep it to one bounded string.
+          def self.clamp_reason(reason)
+            text = reason.to_s
+            # Binary text is taken as UTF-8; any other encoding is converted (unmappable bytes become "?").
+            text = if text.encoding == Encoding::BINARY
+              text.dup.force_encoding(Encoding::UTF_8)
+            else
+              text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+            end.scrub
+            text.length > MAX_REASON_LENGTH ? "#{text[0, MAX_REASON_LENGTH - 3]}..." : text
+          end
           PROTOCOL_TYPE = "consumer"
           STATIC_MEMBERSHIP_JOIN_VERSION = 5
           COMMIT_STATES = %i[stable rebalancing].freeze
@@ -221,7 +237,8 @@ module Async
           end
 
           # Leaves the group (see Consumer#unsubscribe) and forgets the subscription; the member can be used again.
-          def unsubscribe
+          # `reason` replaces the default text of the LeaveGroup reason (v5+ only).
+          def unsubscribe(reason: nil)
             if @in_callback || (@task && @task.equal?(Async::Task.current?))
               raise StateError, "unsubscribe cannot be called from a rebalance callback"
             end
@@ -233,7 +250,7 @@ module Async
                 joined = joined?(mode)
                 give_up_assignment(callback: (closing_callback if mode == :subscribed && joined && @state != :rebalancing),
                   commit: joined && @group.enable_auto_commit, check_closing: false)
-                leave_group("the consumer unsubscribed", closing: true) if mode == :subscribed && !@member_id.empty?
+                leave_group(reason || DEFAULT_REASONS[:unsubscribe], closing: true) if mode == :subscribed && !@member_id.empty?
               end
             rescue CallbackTimeout
               @logger.warn(self, "unsubscribing from group #{@group.group_id.inspect} took longer than close_timeout")
@@ -254,13 +271,13 @@ module Async
           # Stops the member: callbacks, commit and LeaveGroup (bounded by close_timeout, or by `deadline`, a
           # reading of the settings clock, when the caller already spent part of it), then its fibers.
           # Idempotent; callable from any fiber, including from inside a callback.
-          def close(commit:, deadline: nil)
+          def close(commit:, deadline: nil, reason: nil)
             return if @closing
             @closing = true
             return unless Async::Task.current?
             @wakeup.set
             stop_fibers(drop_connection: true)
-            final_steps(commit, deadline)
+            final_steps(commit, deadline, reason)
           ensure
             transition!(:closed) if @closing && @state != :failed
           end
@@ -383,7 +400,8 @@ module Async
             transition!(:rebalancing)
             give_up_assignment(callback: :on_revoked, commit: @group.enable_auto_commit)
             stop_heartbeat
-            leave_group("consumer poll timeout has expired")
+            leave_group("poll interval exceeded: no poll call for #{@group.max_poll_interval}s (max_poll_interval); " \
+              "leaving the group, the next poll rejoins")
             reset_identity
             @topic_watch.clear
             @rejoin_reason = nil
@@ -681,6 +699,7 @@ module Async
 
           def leave_group(reason, closing: false)
             return if @member_id.empty?
+            reason = self.class.clamp_reason(reason)
             # Static members keep their instance id (and partitions) across restarts: they only send LeaveGroup
             # when asked to on close; dynamic ones always, unless leave_on_close is off.
             return if closing ? !@group.leave_on_close : @group.static?
@@ -705,7 +724,7 @@ module Async
             @logger.warn(self, "LeaveGroup of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
           end
 
-          def final_steps(commit, deadline = nil)
+          def final_steps(commit, deadline = nil, reason = nil)
             return if @state == :failed
             commit = @group.enable_auto_commit if commit.nil?
             left = deadline ? deadline - @clock.call : @group.close_timeout
@@ -716,7 +735,7 @@ module Async
                 # (a rebalance in progress already ran on_revoked)
                 callback = closing_callback if joined && !@in_callback && @state != :rebalancing
                 give_up_assignment(callback: callback, commit: commit && joined, release: false, check_closing: false)
-                leave_group("the consumer is closing", closing: true) unless @member_id.empty?
+                leave_group(reason || DEFAULT_REASONS[:close], closing: true) unless @member_id.empty?
                 reset_identity
               elsif commit
                 give_up_assignment(callback: nil, commit: true, release: false)
