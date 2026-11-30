@@ -46,10 +46,12 @@ if ENV["KAFKA_CLUSTER"]
         expect(via_follower).to be > 0
         expect(via_leader).to be == 0
 
-        # Stop the follower: the consumer must carry on, from the leader.
+        # Stop the follower: the consumer must carry on, from the leader. The log is cleared before the stop, not after it:
+        # a Fetch to the leader may already be in flight (and carry the new records) when the stop returns, so counting
+        # from after the stop races with it.
+        ClRequestLog.clear
         stopper = cl_async {cl_stop(follower)}
         stopper.join
-        ClRequestLog.clear
         cl_produce(topic, Array.new(50) {|i| "c-#{i}"})
         after = []
         deadline = cl_clock + 60
