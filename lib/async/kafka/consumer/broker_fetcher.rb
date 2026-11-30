@@ -69,7 +69,7 @@ module Async
             end
             session.drop!
           rescue StandardError => e
-            @fetcher.logger.debug(self, "closing the fetch session of node #{@node_id} failed: #{e.class}: #{e.message}")
+            @fetcher.settings.logger.debug(self, "closing the fetch session of node #{@node_id} failed: #{e.class}: #{e.message}")
           end
         end
 
