@@ -136,6 +136,10 @@ class FakeBroker
       txn.number += 1
     end
 
+    # Groups on the KIP-848 protocol: {id => Messages::ConsumerGroupDescribeResponse::DescribedGroup}. Like Kafka 4.0, the
+    # brokers answer ConsumerGroupDescribe for them and DescribeGroups reports them Dead.
+    def consumer_groups = (@consumer_groups ||= {})
+
     # Registers a consumer group for the Admin group calls.
     def add_group(id, coordinator: nil, state: "Stable", protocol_type: "consumer", protocol: "range", members: [], offsets: {})
       @groups[id] = FakeGroup.new(id: id, coordinator: coordinator, state: state, protocol_type: protocol_type,
@@ -392,6 +396,7 @@ class FakeBroker
     when 10 then find_coordinator(request)
     when 15 then describe_groups(request)
     when 16 then list_groups(request)
+    when 69 then consumer_group_describe(request)
     when 42 then delete_groups(request)
     when 8 then offset_commit(request)
     when 9 then offset_fetch(request)
@@ -537,6 +542,17 @@ class FakeBroker
       end
     end
     Messages::DescribeGroupsResponse.new(groups: groups)
+  end
+
+  # Only the groups of Directory#consumer_groups exist; any other id is GROUP_ID_NOT_FOUND (as for a classic group on 4.0).
+  def consumer_group_describe(request)
+    described = Messages::ConsumerGroupDescribeResponse::DescribedGroup
+    groups = request.message.group_ids.map do |id|
+      if !coordinates?(id) then described.new(error_code: 16, group_id: id)
+      else @directory.consumer_groups[id] || described.new(error_code: 69, error_message: "Group #{id} not found.", group_id: id)
+      end
+    end
+    Messages::ConsumerGroupDescribeResponse.new(groups: groups)
   end
 
   def list_groups(request)

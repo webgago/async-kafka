@@ -152,6 +152,8 @@ rebalance.
 | `revoked`, `assigned` | partitions given up (in `:revoked`), partitions received (in `:assigned`); the other is 0 |
 | `duration` | seconds since the rebalance began (so `:assigned` includes the time of `:revoked`) |
 
+A member on the consumer protocol (`group_protocol: :consumer`) sends the same event with a few differences, listed in [Consumer groups](consumer-groups.md#instrumentation-on-the-consumer-protocol).
+
 A rebalance that fails midway sends `:revoked` only. With the cooperative protocol the partitions stay through the rebalance: `:revoked` is then sent with the count of partitions given up at the start (topics no longer subscribed, usually 0), another `:revoked` follows during the join when the new assignment takes partitions away, and `:assigned` reports the partitions now owned (`assigned`), not only the added ones.
 
 ### Processor

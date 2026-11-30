@@ -67,6 +67,31 @@ otherwise it raises `UnsupportedVersionError`.
 `assignment`: an Array of `TopicPartition` for a consumer group (empty while the member has none), `nil` for another
 protocol type. A group that does not exist raises `Errors::GroupIdNotFound` (the broker reports it as state `Dead`).
 
+A group on the consumer protocol of KIP-848 (`group_protocol: :consumer`) is described with ConsumerGroupDescribe.
+Kafka 4.0 reports such a group as `Dead` to DescribeGroups, so `describe_group` asks DescribeGroups first (a classic
+group costs no extra request) and, for a group that is `Dead` there, ConsumerGroupDescribe; a group neither knows still
+raises `Errors::GroupIdNotFound`, as does a broker without API 69. The result has the same shape; the fields below are
+`nil` for a classic group (`group_protocol` is `:classic` there):
+
+| On | Field | For a group on the new protocol |
+|---|---|---|
+| `GroupDescription` | `group_protocol` | `:consumer` (`:classic` for classic groups) |
+| | `state` | the broker's state: `Empty`, `Assigning`, `Reconciling`, `Stable` or `Dead` |
+| | `protocol` | the broker-side assignor (`"uniform"` or `"range"`) |
+| | `group_epoch`, `assignment_epoch` | the group epoch, and the epoch of the target assignment (equal once every member has the latest target) |
+| `GroupMember` | `assignment` | the partitions the member owns now (sorted `TopicPartition`s) |
+| | `target_assignment` | the partitions the broker wants it to own; it differs from `assignment` while a rebalance is in progress |
+| | `member_epoch`, `rack_id` | the member's epoch and rack |
+| | `subscribed_topics` | the sorted topic names it subscribed to (a regex subscription lists only the explicit names) |
+| | `subscribed_topic_regex` | the regex it sent (nil without one; see [regex subscriptions](consumer-groups.md#regex-subscriptions-on-the-consumer-protocol)) |
+| | `classic_member` | true for a member that joined with the classic protocol (a converting group can have both kinds), false for the new protocol, nil when the broker does not say (ConsumerGroupDescribe v0) |
+
+```ruby
+group = admin.describe_group("billing")   # a :consumer group
+group.group_protocol                      # => :consumer
+group.members.map {|m| [m.member_id, m.member_epoch, m.assignment.size, m.target_assignment.size]}
+```
+
 `delete_group` raises `Errors::NonEmptyGroup` while the group still has members (stop the consumers first), and
 `Errors::GroupIdNotFound` when the group does not exist.
 

@@ -34,6 +34,7 @@ module Async
           FENCED_MEMBER_EPOCH = Errors::Code::FENCED_MEMBER_EPOCH
           UNRELEASED_INSTANCE_ID = Errors::Code::UNRELEASED_INSTANCE_ID
           UNSUPPORTED_ASSIGNOR = Errors::Code::UNSUPPORTED_ASSIGNOR
+          INVALID_REGULAR_EXPRESSION = Errors::Code::INVALID_REGULAR_EXPRESSION
           STALE_MEMBER_EPOCH = Errors::Code::STALE_MEMBER_EPOCH
 
           def self.fence_message(group_id, instance_id)

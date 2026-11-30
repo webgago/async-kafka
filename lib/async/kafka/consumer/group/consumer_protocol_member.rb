@@ -11,6 +11,8 @@ require_relative "../../protocol"
 require_relative "settings"
 require_relative "coordinator"
 require_relative "committer"
+require_relative "re2_pattern"
+require_relative "../../instrumentation"
 
 module Async
   module Kafka
@@ -51,6 +53,7 @@ module Async
           DEFAULT_REASONS = {unsubscribe: "the consumer unsubscribed", close: "the consumer is closing"}.freeze
           COMMIT_STATES = %i[stable rebalancing].freeze
           MIN_INTERVAL = 0.001
+          REGEX_VERSION = 1 # ConsumerGroupHeartbeat v1 adds SubscribedTopicRegex
           ZERO_UUID = ("\x00".b * 16).freeze
 
           TRANSITIONS = {
@@ -97,8 +100,15 @@ module Async
             @interval = group.heartbeat_interval
             @names = nil
             @patterns = [].freeze
+            @raw_patterns = [].freeze # the patterns as the application gave them (the broker gets a translation of these)
             @topics = nil # the concrete subscription (names plus the matches of the patterns)
             @sent_topics = nil # what the broker knows
+            @server_regex = nil # the RE2/J regex the broker resolves (nil: the member resolves the patterns itself)
+            @sent_regex = nil
+            @regex_refused = false # the broker answered INVALID_REGULAR_EXPRESSION: resolve on the client
+            @instrumenter = settings.runtime.instrumenter if settings.respond_to?(:runtime)
+            @rejoin_reason = :initial # what the next assignment is the answer to (:initial, :rebalance, :lost)
+            @rebalance_started = nil
             @callbacks = {}
             @owned = [] # the partitions the application holds (what the broker is told)
             @owned_rev = 0
@@ -135,10 +145,14 @@ module Async
 
           def subscribe(names, patterns, callbacks)
             raise StateError, "the consumer is closed" if @closing
+            raw = patterns.dup.freeze
             patterns = patterns.map {|pattern| anchored(pattern)}.freeze
             changed = @names != names || @patterns != patterns
             @names = names
             @patterns = patterns
+            @raw_patterns = raw
+            @regex_refused = false if changed
+            @server_regex = nil if patterns.empty? # (a regex the broker still holds is cleared by the next heartbeat)
             @topics = names if changed || @topics.nil?
             @resolve_needed = true if changed # the next heartbeat resolves the patterns before it sends the names
             @callbacks = callbacks
@@ -301,11 +315,15 @@ module Async
               return 0
             end
             joining = @epoch.negative?
-            if (joining || @resolve_needed) && !@patterns.empty?
-              @topics = resolve_topics # a failed refresh fails this beat (retried), never sends a half-resolved subscription
-              @resolve_needed = false
-            end
+            @rebalance_started ||= @clock.call if @instrumenter && joining
             @coordinator.ensure!(attempts: 1, deadline: [@group.session_timeout - (now - @last_success), 0.001].max)
+            unless @patterns.empty?
+              version = @coordinator.version_for(HEARTBEAT, budget: [@settings.request_timeout, @group.session_timeout].min)
+              if joining || @resolve_needed || (@server_regex && version < REGEX_VERSION)
+                choose_pattern_mode(version) # a failed refresh fails this beat (retried), never sends a half-resolved subscription
+                @resolve_needed = false
+              end
+            end
             request, sent = heartbeat_request
             left = @group.session_timeout - (Runtime::CLOCK.call - @last_success)
             response = @coordinator.request(request, timeout: [@settings.request_timeout, @group.session_timeout].min,
@@ -327,6 +345,37 @@ module Async
             [@backoff.delay(@beat_failures), [@group.session_timeout - (Runtime::CLOCK.call - (@last_success || Runtime::CLOCK.call)), 0].max].min
           end
 
+          # Decides who resolves the patterns for the coming heartbeats: the broker (it gets a regex, ConsumerGroupHeartbeat
+          # v1) or this member (it sends the matching names). The reason for the second goes to the log.
+          def choose_pattern_mode(version)
+            regex, reason = server_regex_for(version)
+            if regex
+              @logger.debug(self, "group #{@group.group_id.inspect}: the broker resolves the subscription regex #{regex.inspect}") if regex != @server_regex
+              @regex_note = nil
+              @server_regex = regex
+              @topics = @names
+            else
+              if reason != @regex_note
+                @regex_note = reason
+                @logger.public_send(version < REGEX_VERSION ? :info : :warn, self,
+                  "group #{@group.group_id.inspect}: resolving the subscription pattern(s) on the client, not on the " \
+                  "broker: #{reason}")
+              end
+              @server_regex = nil
+              @sent_regex = nil if version < REGEX_VERSION # (a v0 request cannot carry the field, not even to clear it)
+              @topics = resolve_topics
+            end
+          end
+
+          # [regex, nil] or [nil, reason].
+          def server_regex_for(version)
+            return [nil, "the broker answered INVALID_REGULAR_EXPRESSION for the translated regex"] if @regex_refused
+            if version < REGEX_VERSION
+              return [nil, "the coordinator speaks ConsumerGroupHeartbeat v#{version} (the regex field needs v#{REGEX_VERSION})"]
+            end
+            Re2Pattern.translate(@raw_patterns)
+          end
+
           # What the next heartbeat carries: the first one after a (re)join everything, later only what changed.
           # Returns the request and what it stood for (to tell, on success, what the broker now knows).
           def heartbeat_request
@@ -335,14 +384,17 @@ module Async
             topics = @topics
             send_topics = joining || topics != @sent_topics
             send_owned = joining || @acked_rev != @owned_rev
+            send_regex = joining ? !@server_regex.nil? : @server_regex != @sent_regex
             request = HEARTBEAT.new(group_id: @group.group_id, member_id: @member_id,
               member_epoch: joining ? JOIN_EPOCH : @epoch, instance_id: @group.group_instance_id,
               rack_id: joining ? @settings.client_rack : nil,
               rebalance_timeout_ms: joining ? ms(@group.rebalance_timeout) : -1,
               subscribed_topic_names: send_topics ? topics : nil,
+              subscribed_topic_regex: send_regex ? (@server_regex || "") : nil,
               server_assignor: joining ? @group.remote_assignor : nil,
               topic_partitions: send_owned ? owned_topic_partitions : nil)
-            [request, {topics: send_topics ? topics : nil, owned_rev: send_owned ? @owned_rev : nil, joining: joining}]
+            [request, {topics: send_topics ? topics : nil, owned_rev: send_owned ? @owned_rev : nil, joining: joining,
+              regex: send_regex ? [@server_regex] : nil}]
           end
 
           def owned_topic_partitions
@@ -375,6 +427,17 @@ module Async
             when Codes::UNSUPPORTED_VERSION
               fail!(unsupported_error("the broker answered UNSUPPORTED_VERSION"))
               0
+            when Codes::INVALID_REGULAR_EXPRESSION
+              if @server_regex && !@regex_refused
+                @logger.warn(self, "group #{@group.group_id.inspect}: the broker refused the subscription regex " \
+                  "#{@server_regex.inspect} (#{response.error_message}); resolving the pattern(s) on the client instead")
+                @regex_refused = true
+                @resolve_needed = true
+                0
+              else
+                fail!(Errors.exception_for(code, "ConsumerGroupHeartbeat of group #{@group.group_id.inspect}: #{response.error_message}"))
+                0
+              end
             when Codes::UNSUPPORTED_ASSIGNOR
               fail!(Errors.exception_for(code, "ConsumerGroupHeartbeat of group #{@group.group_id.inspect}: the broker " \
                 "does not know the assignor #{@group.remote_assignor.inspect} (group_remote_assignor)"))
@@ -394,6 +457,7 @@ module Async
             interval = response.heartbeat_interval_ms.to_f / 1000
             @interval = [interval, MIN_INTERVAL].max if response.heartbeat_interval_ms.positive?
             @sent_topics = sent[:topics] if sent[:topics]
+            @sent_regex = sent[:regex].first if sent[:regex]
             @acked_rev = sent[:owned_rev] if sent[:owned_rev]
             assignment = response.assignment
             if assignment
@@ -478,7 +542,7 @@ module Async
           def check_topics(now)
             return if now < @next_check_at
             @next_check_at = now + @group.metadata_check_interval
-            return if @patterns.empty? || @topics.nil?
+            return if @patterns.empty? || @topics.nil? || @server_regex
             fresh = resolve_topics_safely
             return if fresh == @topics
             @logger.info(self, "group #{@group.group_id.inspect}: topics matching the subscription pattern changed")
@@ -537,16 +601,35 @@ module Async
             current = @fetcher.positions.assignment
             revoked = current - target
             added = target - current
+            reason = @rejoin_reason
+            instrumented = @instrumenter && (reason || !revoked.empty? || !added.empty?) # (an unchanged target is no rebalance)
+            @rebalance_started ||= @clock.call if instrumented
             transition!(:rebalancing)
             unless revoked.empty?
               give_up_assignment(callback: :on_revoked, commit: @group.enable_auto_commit, partitions: revoked)
               return if @lost
             end
+            instrument_rebalance(:revoked, reason || :rebalance, revoked: revoked.size) if instrumented && reason != :lost # (handle_lost sent it)
             retained = current - revoked
             install(retained, added) unless added.empty?
             return if @lost
             publish_owned(target)
             transition!(:stable) unless @state == :failed
+            @rejoin_reason = nil
+            return unless instrumented
+            instrument_rebalance(:assigned, reason || :rebalance, assigned: target.size)
+            @rebalance_started = nil
+          end
+
+          # `consumer.rebalance`, as the classic member sends it: at the end of each phase, `duration` is the time since
+          # the rebalance began. `cooperative` is always true here (the protocol is incremental); `leader` is false (the
+          # broker assigns); `assigned` is the number of partitions owned after the phase, like the classic cooperative one.
+          def instrument_rebalance(phase, reason, revoked: 0, assigned: 0, generation: @epoch)
+            @instrumenter.call(Instrumentation::Events::CONSUMER_REBALANCE, {
+              group_id: @group.group_id, phase: phase, reason: reason, generation: generation, member_id: @member_id,
+              leader: false, cooperative: true, revoked: revoked, assigned: assigned,
+              duration: @clock.call - (@rebalance_started || @clock.call)
+            })
           end
 
           def install(retained, added)
@@ -628,6 +711,8 @@ module Async
           def handle_lost
             partitions = @fetcher.positions.assignment
             transition!(:rebalancing)
+            @rebalance_started = @clock.call if @instrumenter
+            held_epoch = @epoch
             unless partitions.empty?
               @fetcher.hold(partitions)
               invoke_callback(:on_lost, partitions)
@@ -637,6 +722,8 @@ module Async
             keep_id = @member_id
             reset_identity
             @member_id = keep_id # the broker may still know it: the rejoin with epoch 0 says the old one is dead
+            @rejoin_reason = :lost
+            instrument_rebalance(:revoked, :lost, revoked: partitions.size, generation: held_epoch) if @instrumenter
             transition!(:joining)
             @hb_wakeup.set
           end
@@ -683,6 +770,8 @@ module Async
             @target_rev = 0
             @applied_rev = 0
             @sent_topics = nil
+            @sent_regex = nil
+            @rejoin_reason = :initial
             @last_success = nil
             @beat_failures = 0
             @interval = @group.heartbeat_interval

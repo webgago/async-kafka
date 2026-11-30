@@ -29,7 +29,8 @@ module Async
         # otherwise (see Producer::Transaction); these maxima are what v2 may use.
         "AddPartitionsToTxn" => 3, "AddOffsetsToTxn" => 4, "EndTxn" => 5, "TxnOffsetCommit" => 5,
         # The next-generation consumer group protocol (KIP-848): ConsumerGroupHeartbeat v1 adds the regex
-        # subscription (not used yet); ConsumerGroupDescribe v1 is the newest generated.
+        # subscription (used when the pattern translates, see Consumer::Group::Re2Pattern); ConsumerGroupDescribe v1
+        # (member type) is the newest generated.
         "ConsumerGroupHeartbeat" => 1, "ConsumerGroupDescribe" => 1
       }.freeze
 
