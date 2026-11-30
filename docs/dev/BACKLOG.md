@@ -1,6 +1,6 @@
 # Backlog
 
-One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`) plus the changes merged since (PRs #37 to #52, `2b03b76`; PRs #53 and #54 were still open when this was written). It records facts, not priorities:
+One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`) plus the changes merged since (PRs #37 to #53, `f4b5544`; PR #54 was still open when this was written). It records facts, not priorities:
 the order is by area, the ids are stable (`B-01`, ...), and nothing here says what to do first. Flaky tests are not
 listed unless one was seen failing in CI (B-47): the test suite is otherwise treated as stable.
 
@@ -443,7 +443,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
   `test/async/kafka/retry.rb`.
 - **Origin:** RECOMMENDATIONS I-M3 (remainder, now closed).
 - **Known / not known:** Behaviour difference: the re-raised error no longer carries `retry_attempts` (nothing read
-  it). PR #53 (open when this was written) makes two of the new tests independent of machine speed: they used a real
+  it). PR #53 (merged) made two of the new tests independent of machine speed: they used a real
   0.1 s deadline that also bounds dialling, which failed under CPU load.
 - **Repro:** `bundle exec sus test/async/kafka/coordinator_lookup.rb`.
 
@@ -820,7 +820,7 @@ default should follow Java. PR #44 did not re-fetch the Java defaults from kafka
 
 ### B-48. A second Metadata round when the fetcher's "no leader yet" mark races the tracker's first round
 
-- **Status:** KNOWN LIMIT (found while fixing flaky tests in PR #53, open when this was written; harmless, never checked
+- **Status:** KNOWN LIMIT (found while fixing flaky tests in PR #53, merged; harmless, never checked
   against a fix)
 - **What:** When a `Consumer::Fetcher` starts watching a topic, the tracker starts its first Metadata round, and the
   fetcher's own "no leader yet" mark (`@tracker.stale!([topic])`, without `sent_at`, which always marks) can land while
@@ -837,4 +837,4 @@ default should follow Java. PR #44 did not re-fetch the Java defaults from kafka
   mark could skip the second round (a fix was not tried). UNVERIFIED by this audit: read from the PR text, the code was
   not re-run.
 - **Repro:** `bundle exec sus test/async/kafka/consumer_errors.rb` under CPU load (8 or more busy `ruby -e 'loop{}'`
-  processes), before PR #53's assertion change.
+  processes), before PR #53's assertion change (the merged test now tolerates the second request).

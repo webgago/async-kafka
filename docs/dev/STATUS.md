@@ -3,8 +3,7 @@
 The current state of `async-kafka`: what exists, what does not, where things live and how to run them. Facts only;
 open work is in [`BACKLOG.md`](BACKLOG.md), detailed findings in [`INVESTIGATIONS.md`](INVESTIGATIONS.md), design in
 [`PLAN.md`](PLAN.md). Code references are `file:line` relative to the repository root and were checked against the tree
-at version 0.2.0 (`07c3069`) and updated for the changes merged since (PRs #37 to #52, `2b03b76`; #53 and #54 were
-still open) only where a row says so; lines move, the file and symbol names are the stable part.
+at version 0.2.0 (`07c3069`) and updated for the changes merged since (PRs #37 to #53, `f4b5544`; #54 was still open) only where a row says so; lines move, the file and symbol names are the stable part.
 
 ## 1. Release state
 
@@ -240,7 +239,7 @@ Merge commits, one per pull request (`git log --merges`). Numbers are GitHub pul
 | #31 | SASL re-authentication: park requests once the deadline has passed (INVESTIGATIONS section 5) |
 | #32, #33 | Documentation split into `docs/*.md`, README shortened, guides rewritten |
 | #34 | CHANGELOG for 0.2.0 and the version bump; later commits added the CI integration job |
-| #44 to #52 | Option-name notes (B-39); a warning for ignored Cluster options (B-23); LeaveGroup reasons (B-29); pattern subscriptions (B-21); the coordinator lookup on `until_deadline` (B-26); the sticky assignor (B-19); Admin `create_partitions` and `alter_configs` (B-37); follower fetching (B-03); opt-in SASLprep (B-32). #53 (three flaky tests) and #54 (the reauth ordering test, B-47) were open when this was written |
+| #44 to #53 | Option-name notes (B-39); a warning for ignored Cluster options (B-23); LeaveGroup reasons (B-29); pattern subscriptions (B-21); the coordinator lookup on `until_deadline` (B-26); the sticky assignor (B-19); Admin `create_partitions` and `alter_configs` (B-37); follower fetching (B-03); opt-in SASLprep (B-32). #53 fixed three flaky tests (shared-cluster teardown, coordinator lookup deadline, metadata count; test changes only, B-48); #54 (the reauth ordering test, B-47) was open when this was written |
 
 PRs #18 and #19 have no merge commit in the history this table was built from (not looked up).
 
