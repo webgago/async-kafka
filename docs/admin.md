@@ -175,6 +175,31 @@ grow, never shrink) and returns `nil` once the metadata shows the new count (`me
 `Errors::UnknownTopicOrPartition`. Adding partitions changes which partition a key hashes to, so keyed producers see
 their keys move. The new partitions get replicas chosen by the broker.
 
+## Delegation tokens
+
+```ruby
+token = admin.create_delegation_token(renewers: ["User:app"], max_lifetime: 7 * 24 * 3600)
+token.token_id; token.password          # the SCRAM user name and password, see below
+admin.renew_delegation_token(token, 3600)   # => the new expiry Time
+admin.expire_delegation_token(token)        # expire right away (a period in seconds expires it later)
+admin.describe_delegation_tokens(owners: ["User:alice"])   # owners: nil = every token the principal may see
+```
+
+`create_delegation_token(renewers: [], max_lifetime: nil)` returns a `DelegationToken` (`token_id`, `hmac`, `owner`,
+`requester`, `issue_time`, `expiry_time`, `max_time`, `renewers`). Principals are `"Type:name"` Strings or
+`[type, name]` pairs; `max_lifetime` is in seconds (nil: the broker's `delegation.token.max.lifetime.ms`).
+`renew_delegation_token(hmac, period = nil)` and `expire_delegation_token(hmac, period = nil)` take a `DelegationToken`
+or its `hmac` bytes and a period in seconds (nil: the broker's default for renewing, right now for expiring) and return
+the new expiry `Time`. `describe_delegation_tokens(owners: nil)` returns an Array of `DelegationToken`. The broker's
+errors are raised as `Errors::DelegationTokenAuthDisabled` (no `delegation.token.secret.key`),
+`Errors::DelegationTokenNotFound`, `Errors::DelegationTokenOwnerMismatch` and
+`Errors::DelegationTokenRequestNotAllowed` (PLAINTEXT, one-way TLS, or a token-authenticated connection).
+
+The `hmac` is a secret: `inspect` and `to_s` hide it. To sign in with the token, use SCRAM with `tokenauth: true`, see
+[Security](SECURITY.md#delegation-tokens). The requests go to any broker and take `timeout:` like the other calls.
+`create_delegation_token` and `expire_delegation_token` are not repeated when the request may already have been applied
+(a repeated create would leave a second token); `describe_delegation_tokens` and `renew_delegation_token` are.
+
 ## Options
 
 Pass either `bootstrap_servers:` (`"host:port,host:port"` or an Array) or an existing `cluster:`. With neither, the
@@ -219,8 +244,8 @@ Retried, with `retry_backoff` growing to `retry_backoff_max` between the attempt
 Between attempts the admin refreshes the metadata (so a moved controller is found) or looks the group's coordinator up
 again. A request that may already have been applied (it was sent and then the connection failed) is repeated only by
 calls that are safe to repeat: the reads (`topics`, `list_groups`, `describe_group`, `describe_configs`,
-`list_group_offsets`) and `alter_configs`, `alter_group_offsets`, `delete_group_offsets`, `reset_group_offsets`. For
-`create_topic`, `delete_topic`, `create_partitions` and `delete_group` such a failure raises `ConnectionError` (its
+`list_group_offsets`, `describe_delegation_tokens`) and `renew_delegation_token`, `alter_configs`, `alter_group_offsets`, `delete_group_offsets`, `reset_group_offsets`. For
+`create_topic`, `delete_topic`, `create_partitions`, `delete_group`, `create_delegation_token` and `expire_delegation_token` such a failure raises `ConnectionError` (its
 `maybe_delivered?` is true) instead, because a second attempt could fail with a misleading TOPIC_ALREADY_EXISTS or similar.
 
 Any other error is raised at once: a non-retriable broker answer for the resource (TOPIC_ALREADY_EXISTS,

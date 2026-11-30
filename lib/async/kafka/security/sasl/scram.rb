@@ -13,6 +13,7 @@ module Async
         #   receive(server_first)       -> client-final  "c=biws,r=<nonce+server>,p=<proof>"
         #   receive(server_final)       -> nil (the server signature was verified)
         #
+        # With `tokenauth: true` (a delegation token, KIP-48) the client-first message ends with `,tokenauth=true`.
         # User names and passwords are used as raw UTF-8 bytes, as Kafka's Java client does, unless the configuration
         # says `saslprep: true` (RFC 4013, see Saslprep), in which case it has already prepared them.
         class Scram
@@ -41,7 +42,10 @@ module Async
             authzid = @config.authzid
             @gs2_header = authzid && !authzid.empty? ? "n,a=#{escape(authzid)}," : "n,,"
             @password = @config.password.b
-            @client_first_bare = "n=#{@username},r=#{@client_nonce}"
+            # the extensions follow the nonce inside the bare message (RFC 5802 `[reserved-mext ","] / extensions`),
+            # so the client proof covers them; Kafka's delegation token authentication sets tokenauth=true
+            extensions = @config.tokenauth ? ",tokenauth=true" : ""
+            @client_first_bare = "n=#{@username},r=#{@client_nonce}#{extensions}"
             "#{@gs2_header}#{@client_first_bare}".b
           end
 
