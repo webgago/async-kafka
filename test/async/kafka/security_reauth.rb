@@ -503,6 +503,34 @@ describe "Async::Kafka re-authentication (KIP-368)" do
       end
     end
 
+    # B-35: the timer fiber is late because of real garbage collections, not a CPU spin. A live heap of a few hundred
+    # thousand objects makes every full GC a measurable stop-the-world pause; collecting until the old session has
+    # expired at the broker keeps the reactor from running the timer fiber for the same span, whatever the machine's speed
+    # (the loop ends on the clock, not on a number of collections).
+    it "parks the request behind the re-authentication when the timer fiber is held up by real garbage collections" do
+      reauth_broker(lifetime_ms: 300) do |broker|
+        conn = reauth_connection(broker, mechanism: :plain).connect
+        ballast = Array.new(300_000) {|i| "ballast #{i}"}
+        limit = conn.instance_variable_get(:@authenticated_at) + 0.3 + 0.05
+        collections = GC.count
+        longest = 0.0
+        while sec_now < limit
+          started = sec_now
+          GC.start(full_mark: true, immediate_sweep: true)
+          longest = [longest, sec_now - started].max
+        end
+        expect(GC.count - collections).to be >= 1
+        expect(longest).to be > 0.001 # a real pause, not a no-op
+        expect(conn.reauthentications).to be == 0 # the timer fiber has not run yet
+        expect(conn.instance_variable_get(:@reauth_deadline)).to be < sec_now # ...although its deadline has passed
+        expect(conn.request(sec_metadata_request("a")).topics.size).to be == 1
+        expect(conn.reauthentications).to be >= 1
+        expect(broker.sasl.events.select {|e| %i[expired rejected].include?(e.first)}).to be == []
+        expect(ballast.size).to be == 300_000
+        conn.close
+      end
+    end
+
     it "leaves a request before the deadline alone" do
       reauth_broker(lifetime_ms: 5000) do |broker|
         conn = reauth_connection(broker, mechanism: :plain).connect
