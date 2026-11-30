@@ -125,6 +125,19 @@ describe "Async::Kafka::Consumer groups: pattern subscriptions" do
     end
   end
 
+  it "does not rebalance when subscribe is called again with the same pattern (e.g. to replace callbacks)" do
+    gt_run(topics: {"orders-a" => 1}) do |broker, _c, events|
+      consumer = pattern_consumer(broker)
+      gt_subscribe(consumer, "c1", events, [/orders-.*/])
+      expect(gt_stable(consumer)).to be == true
+      gt_subscribe(consumer, "c1", events, [/orders-.*/])
+      ct_until(0.8) {consumer.poll(timeout: 0.01); false}
+      expect(consumer.generation).to be == 1
+      expect(assigned_topics(consumer)).to be == %w[orders-a]
+      consumer.close
+    end
+  end
+
   it "consumes records from a matching topic" do
     gt_run(topics: {"orders-a" => 1}) do |broker, _c, events|
       gt_append(broker, "orders-a", 0, %w[x y])

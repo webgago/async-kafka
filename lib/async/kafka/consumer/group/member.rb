@@ -144,7 +144,7 @@ module Async
             changed = @names != names || @patterns != patterns
             @names = names
             @patterns = patterns
-            @topics = names # patterns are resolved by each join
+            @topics = names if changed || @topics.nil? # patterns are resolved by each join; an unchanged subscription keeps them
             @callbacks = callbacks
             @mode = :subscribed
             @last_poll_at = @clock.call
