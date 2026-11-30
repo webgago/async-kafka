@@ -6,7 +6,7 @@ bundle exec sus                    # unit tests: no network, no Docker (an in-pr
 
 TLS and SASL are tested against the same fake broker (a TLS listener with certificates generated at test time, a
 SASL server with its own RFC-formula SCRAM implementation) and live: `test/integration/security/up.sh DIR` starts one
-container `asynckafka-m8` (apache/kafka 4.0.0, ports published on 127.0.0.1 only: its anonymous PLAINTEXT listener is a superuser endpoint; `BIND_ADDRESS` overrides) with PLAINTEXT 9092, SSL 9093, SASL_PLAINTEXT 9094, SASL_SSL 9095, a
+container `asynckafka-m8` (apache/kafka `${KAFKA_VERSION:-4.0.0}`, ports published on 127.0.0.1 only: its anonymous PLAINTEXT listener is a superuser endpoint; `BIND_ADDRESS` overrides) with PLAINTEXT 9092, SSL 9093, SASL_PLAINTEXT 9094, SASL_SSL 9095, a
 mutual-TLS listener 9096 and an SSL listener with a wrong-host certificate 9097 (`connections.max.reauth.ms=5000` on
 the SASL listeners; keystores are made inside the container with `keytool`; the CA and client certificate are copied
 into `DIR`), then `KAFKA_SECURITY_DIR=DIR bundle exec rake test:integration:security`; `down.sh` removes the container.
@@ -29,8 +29,10 @@ the repo's `docker-compose.yml`, with `KAFKA_CONTAINER` set and the `runner` bun
 
 To run against another broker version, set `KAFKA_VERSION` (an `apache/kafka` image tag; default `4.0.0`), for
 example `KAFKA_VERSION=3.9.2 docker compose up -d`, then run the tests as above with `KAFKA_VERSION` still exported
-(tests that depend on the broker version read it). CI's `integration` job runs 4.0.0 on Ruby 3.3 and 3.4 and 3.9.2 on
-Ruby 3.4 through the same variable.
+(tests that depend on the broker version read it). CI's `integration` job runs 4.0.0 on Ruby 3.3 and 3.4, and 3.9.2, 4.1.2, 4.2.2, 4.3.2 and 4.4.0 (the
+newest 3.x release and the latest patch of each newer 4.x line) on Ruby 3.4, through the same variable. The `security`,
+`restart` and `cluster` jobs run on 4.0.0 and 4.4.0 (`test/integration/security/up.sh` also reads `KAFKA_VERSION`).
+The jobs run in parallel, so the extra versions add runners, not wall-clock time.
 
 Any broker works (`KAFKA_BOOTSTRAP=host:port`); the tests create the 3-partition topic `async-kafka-it`
 (`KAFKA_TEST_TOPIC` to rename) themselves and assume the broker advertises `localhost:9092`.
