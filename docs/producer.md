@@ -120,8 +120,23 @@ are. A retried batch is resent byte for byte, with the same producer id, epoch a
 ## Partitioning
 
 Keyed records go to `murmur2(key) % partition_count`, exactly like the default partitioner of the Java client
-(`Partitioner::Murmur2`). Keyless records stick to one partition per batch, then rotate over the partitions that have
+(`Partitioner::Murmur2`). Keyless records stick to one partition per batch, then move on to another partition that has
 a leader.
+
+### Adaptive partitioning (KIP-794)
+
+Like the Java client (`partitioner.adaptive.partitioning.enable`, default true), the built-in partitioner picks the next
+partition for keyless records with the load in mind. Once the producer has a queue for every partition of the topic and
+the queues are not all equally long, it draws the next partition at random, weighted by the number of batches queued
+for each partition (the Java client counts batches, not bytes): `largest queue + 1 - this queue`, so an empty queue is
+the likeliest and a long one (a slow broker) gets fewer records. With equal queues it keeps rotating over the partitions.
+Keyed records, a custom `partitioner:` and the partition a batch is still filling are not affected.
+
+- `partitioner_adaptive_partitioning: false` goes back to rotating evenly.
+- `partitioner_availability_timeout:` (seconds, Java `partitioner.availability.timeout.ms`, default 0 = off): a broker that
+  has taken no batch for that long while sealed batches wait for it is left out of the draw until it takes one. Needs
+  adaptive partitioning, as in Java.
+- `partitioner_ignore_keys: true` (Java `partitioner.ignore.keys`) treats every record as keyless; the key is still sent.
 
 You can change this with the `partitioner:` option:
 
