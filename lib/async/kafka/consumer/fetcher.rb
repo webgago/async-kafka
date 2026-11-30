@@ -609,8 +609,12 @@ module Async
         end
 
         # Asks the tracker to fetch `topics` (paced by the callers: see `route`); it coalesces with everybody else.
+        # A topic that a round in flight already covers (typically the first round of its watch) is not asked for
+        # again: that round's result is newer than the snapshot `route` just read, and if it still shows no leader
+        # the next pass of `route` asks again.
         def ask_for_metadata(topics)
-          @tracker.stale!(topics.to_a)
+          topics = topics.reject {|topic| @tracker.refreshing_topic?(topic)}
+          @tracker.stale!(topics) unless topics.empty?
         rescue ClosedError
           nil
         end
