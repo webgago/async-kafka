@@ -272,5 +272,7 @@ the broker could already have expired. PR #31 makes the request path close the g
 
 ### Related backlog ids
 
-B-35 (closed by PR #90; see the "Done" table in `BACKLOG.md`). A different, unexplained failure of a re-authentication
-test in CI is B-52.
+B-35 (closed by PR #90; see the "Done" table in `BACKLOG.md`). A different failure of a re-authentication
+test in CI (the clients test, `security_clients.rb`, an `:expired` event) was explained by PR #102: 300 ms lifetimes
+leave 15 to 45 ms of margin and the fake broker, on the client's reactor, judged a punctual request late after a stalled
+turn; the test now gives the fake a 200 ms expiry grace (not a client defect). The other flakes are B-52.

@@ -7,7 +7,7 @@ Entries marked "breaking" describe changes relative to those unpublished drafts,
 
 ## Unreleased
 
-Changes made after 0.3.0 was prepared (pull requests #82 to #91). They are listed here, not in 0.3.0, because 0.3.0 is
+Changes made after 0.3.0 was prepared (pull requests #82 to #91, then the robustness round: #35 and #96 to #103). They are listed here, not in 0.3.0, because 0.3.0 is
 not published yet; fold them into it when it is.
 
 ### Behaviour changes on upgrade
@@ -34,9 +34,39 @@ not published yet; fold them into it when it is.
   changes): the position is resolved again with `auto_offset_reset`, or, with `:none`, the partition raises
   `LogTruncationError`. Before, the old position was kept: a shorter new log was taken for a truncation and skipped to
   its end, a longer one silently lost its first records (PR #94).
+- **A close before the first response frame is a retriable `ConnectionClosedError`**, not `SecurityProtocolMismatchError`
+  (PR #101). Before, any connection that was closed before the first response (a restarting broker, a proxy that flaps)
+  raised the mismatch error ("probably expects TLS"), which `Admin` did not retry. Now `Admin` retries it like any
+  connection failure, and `SecurityProtocolMismatchError` (`retriable?` and `transient?` are false) is raised only on
+  evidence: a plaintext client that reads a TLS record, a TLS handshake that a non-TLS peer answers, or a successful
+  probe of the other protocol (a plaintext connection for a TLS client, a TLS handshake for a plaintext one) at the
+  second early close in a row to one address, then at every tenth. Code that rescued `SecurityProtocolMismatchError` to
+  catch every early close must also rescue `ConnectionClosedError`. `Cluster#early_closes` exposes the tracker
+  (`Connection::EarlyCloseTracker`, one per `Cluster`).
+- **SIGTERM, SIGHUP and SIGINT now shut clients down gracefully without a `trap`** (PR #103), in a reactor that holds a
+  `Producer`, `Consumer` or `Admin`. Before, Ruby's default SIGTERM cancelled every fiber, the clients' own included:
+  `Producer.open` lost all buffered records and a group consumer never left the group (the member held its partitions
+  until the session timeout). Now `Producer.open`, `Producer.new` with `close` in an `ensure` and a producer that is never
+  closed deliver every accepted record, and consumers commit and send LeaveGroup. **`Async::Kafka.consume` drains its
+  handlers, commits and leaves, then re-raises the `SignalException`**, so the process still ends with the signal's own
+  status (before, SIGTERM killed it without the drain); a Ctrl-C of a `consume` that started its own reactor still
+  returns nil. A second signal ends the process at once. The producer's flush is bounded by `delivery_timeout`
+  (there is no producer `close_timeout`): keep it below the pod's termination grace period. Applications that trap the
+  signal themselves are unchanged. The hook uses internals of `Async::Scheduler` (`async ~> 2.46`) behind a
+  compatibility check; on an incompatible async it is switched off with one warning. Not covered: `exit`/`SystemExit`.
+  Backlog B-54, B-55.
 
 ### Added
 
+- **Robustness test suites** (PRs #97 to #100, test and CI only, no change to the gem): process kills and signals in
+  child processes against a real broker (SIGKILL of idempotent and transactional producers and of a
+  consume-transform-produce loop, SIGTERM and SIGINT of producers and group members, `docker kill` of the group
+  coordinator); chaos on a three-broker cluster (a frozen broker, a rolling restart, a full outage, a broker that comes
+  back on a new IP; the `cluster-chaos` CI job); network faults through Toxiproxy (latency, slow close, bandwidth limits,
+  cuts mid-frame, resets, a black hole, half-open connections, a proxy that goes down; the `network` CI job); and a leak
+  soak (nightly, 30 minutes, `soak/run.rb`). No unbounded leak was found; two defects were (the two entries above in
+  "Behaviour changes on upgrade" and "Fixed"). What they do not cover: backlog B-53, B-56.
+- **Ruby 4.0** (PR #35): the unit tests run on Ruby 4.0.10 in CI. The integration jobs still run Ruby 3.3 and 3.4 only.
 - **Admin: more calls** (PR #91): `describe_cluster`, `describe_acls`, `create_acls`, `delete_acls`, `delete_records`
   and `remove_group_members`; `alter_configs` takes `append:` and `subtract:` (IncrementalAlterConfigs APPEND and
   SUBTRACT). Still missing: partition reassignment, describing log dirs, the legacy `AlterConfigs`. Backlog B-37.
@@ -74,6 +104,20 @@ not published yet; fold them into it when it is.
 
 ### Fixed
 
+- **Security: `Security::Sasl::Token` leaked the OAUTHBEARER bearer token in YAML on Ruby 4.0** (PR #35). Psych dumps the
+  members of a `Data` object, so `to_yaml` (and anything built on it) of a `Token`, or of an object holding one,
+  printed the token value. `Token#encode_with` and `#as_json` now mask it, as `Secret` does; `inspect` and `to_s` were
+  already masked. Upgrade if you run Ruby 4.0 and may dump configuration or errors to YAML or JSON.
+- `Admin` calls retry a connection that was closed before its first response instead of failing at once (PR #101; see
+  "Behaviour changes on upgrade").
+- Records buffered by a producer, and the group membership of a consumer, were lost when the process got Ruby's default
+  SIGTERM or SIGHUP (PR #103; see "Behaviour changes on upgrade"). Also fixed there: a client could not open a connection
+  (for example to a new leader) after the task that created it had finished (`Connection#start_reader` parented its
+  reader fiber to a finished task).
+- Test-only: the re-authentication clients test no longer fails now and then (PR #102; the fake broker gets a 200 ms
+  expiry grace, the cause was a stalled test reactor, not a client defect), and the restart integration test no longer
+  assumes a restart takes more than a second (PR #96; Kafka 4.4 restarts in under a second). The fake broker hangs up
+  with a socket shutdown instead of a cross-fiber close, for Ruby 4.0 (PR #35).
 - Gzip decoding no longer drops concatenated members after the first (PR #90; see "Behaviour changes on upgrade").
 - A consumer that was closed no longer keeps redialling a failing coordinator lookup until `api_timeout`
   (`Coordinator#ensure!(abandon:)`, PR #90).

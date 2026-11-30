@@ -1,7 +1,7 @@
 # Backlog
 
-One register of everything that is open or unverified, as of version 0.3.0 (prepared, not published), `main` at `0260b73`
-(the merge of PR #88; round 4 is PRs #82 to #91). It records facts, not priorities: the order is by area, the ids are stable (`B-01`, ...) and
+One register of everything that is open or unverified, as of version 0.3.0 (prepared, not published), `main` at `6e1b0d0`
+(the merge of PR #103; the robustness round is PRs #35 and #96 to #103, on top of round 4, PRs #82 to #91). It records facts, not priorities: the order is by area, the ids are stable (`B-01`, ...) and
 never renumbered, and nothing here says what to do first. Flaky tests are not listed unless one was seen failing in CI:
 the test suite is otherwise treated as stable.
 
@@ -40,6 +40,10 @@ says so. Detailed findings with reproductions are in [`INVESTIGATIONS.md`](INVES
 | B-46 | Research sources not read in full | UNVERIFIED | Compatibility |
 | B-50 | A connection loss to a producer leader does not hold the retry for the metadata round | KNOWN LIMIT | Producer |
 | B-52 | Tests that failed once in CI and passed on rerun (flakes) | UNVERIFIED | Tooling/Environment |
+| B-53 | RSS steps after broker restarts in the soak; no plateau shown over more than 30 minutes | UNVERIFIED | Tooling/Environment |
+| B-54 | Graceful shutdown on SIGTERM hooks `Async::Scheduler` internals (`async ~> 2.46`) | KNOWN LIMIT | Consumer/Groups |
+| B-55 | The producer has no `close_timeout`: a flush at close is bounded by `delivery_timeout` only | KNOWN LIMIT | Producer |
+| B-56 | Fault suites do not cover real packet loss, TLS through the proxy, multi-broker network faults, transactional producers under faults, KIP-848; integration jobs run Ruby 3.3 and 3.4 only | PARTIAL | Tooling/Environment |
 
 The other 29 ids (B-01, B-02, ...) are in [Done](#done).
 
@@ -169,6 +173,22 @@ The other 29 ids (B-01, B-02, ...) are in [Done](#done).
   as the leader until its session times out (about 9 s), so the refreshed metadata names the same node.
 - **Repro:** n/a.
 
+### B-55. The producer has no `close_timeout`: a flush at close is bounded by `delivery_timeout` only
+
+- **Status:** KNOWN LIMIT
+- **What:** `Consumer.new` takes `close_timeout` (default 10 s); `Producer` has no such option. `close` (and the
+  graceful close after SIGTERM, B-54) waits until every accepted record is acknowledged or failed: the bound is the
+  records' `delivery_timeout` (default 120 s) or the `timeout:` given to an explicit `close(timeout:)`. With a broker out
+  of reach a producer therefore spends up to `delivery_timeout` closing. A pod's termination grace period (30 s by
+  default in Kubernetes) ends with SIGKILL, so `delivery_timeout` must be kept below it; `docs/producer.md`
+  ("Signals and process death") says so.
+- **Evidence:** `producer/config.rb` and `producer.rb` (no `close_timeout` option; `close(timeout:)`),
+  `consumer/config.rb` (`close_timeout`), `teardown.rb` (the guard closes producers with the ordinary `close`),
+  `test/async/kafka/signal_teardown.rb` (unreachable broker with `delivery_timeout: 1`: handles fail with
+  `DeliveryTimeoutError`, the process ends about 1 s after the signal), `test/integration/process_kills.rb`.
+- **Known / not known:** Known: the bound, and the 1 s case above. Not known: whether a `close_timeout` option is wanted.
+- **Repro:** n/a.
+
 ## Consumer/Groups
 
 ### B-18. KIP-848 (new group protocol)
@@ -198,6 +218,28 @@ The other 29 ids (B-01, B-02, ...) are in [Done](#done).
   the 4.1 to 4.4 brokers of the CI matrix were not looked up.
 - **Repro:** `bundle exec sus test/async/kafka/group_consumer_protocol.rb`; against a broker,
   `KAFKA_CONTAINER=... bundle exec sus test/integration/consumer_groups.rb`.
+
+### B-54. Graceful shutdown on SIGTERM hooks `Async::Scheduler` internals (`async ~> 2.46`)
+
+- **Status:** KNOWN LIMIT
+- **What:** `Teardown` (PR #103) makes Ruby's default SIGTERM/SIGHUP behave like Ctrl-C in a reactor that holds a client:
+  it extends that scheduler object with a `scheduler_close` hook and a `cancel` override and starts one guard task, and
+  relies on `Scheduler#stop`, `#run`, `#children`, `#closed?` and on how async's `run_loop` and `terminate` treat a
+  `SignalException`. None of that is public async API. `Teardown.incompatibility` checks the methods and parameter
+  shapes of the scheduler class once per class (remembered); when something is missing it logs one warning ("graceful
+  shutdown on SIGTERM disabled: unsupported async version ...") and no hook is installed, so SIGTERM behaves as before
+  (buffered records lost, no LeaveGroup). The check looks at signatures, not at behaviour: a new async version that keeps
+  them and changes the semantics would not be noticed. The gemspec allows `async ~> 2.46`. Also not covered:
+  `exit`/`SystemExit` or another non-signal exception escaping a task (same terminate path as before), and a
+  consumer that auto-commits and is cancelled mid-batch commits the position `poll` handed out (the usual auto-commit
+  edge).
+- **Evidence:** `teardown.rb` (`Hook`, `State`, `incompatibility`, `check`, `watch`), `test/async/kafka/signal_teardown.rb`
+  (18 tests, fake broker, the signal raised into the main thread from another thread), `test/integration/process_kills.rb`
+  (real broker, child processes), `async-kafka.gemspec`.
+- **Known / not known:** Known: traced against async 2.46.0 and io-event 1.22.3 (PR #103). Not known: behaviour with other
+  async 2.x versions or Ruby versions other than the CI ones (3.3, 3.4; unit tests also on 4.0.10); the integration
+  process-kill suite was not run on Ruby 4.0 (B-56).
+- **Repro:** `bundle exec sus test/async/kafka/signal_teardown.rb`.
 
 ### B-22. Only `Async::Kafka.consume` starts its own reactor
 
@@ -405,21 +447,67 @@ The other 29 ids (B-01, B-02, ...) are in [Done](#done).
 
 ### B-52. Tests that failed once in CI and passed on rerun (flakes)
 
-- **Status:** UNVERIFIED (seen in CI, not reproduced locally; no cause established)
+- **Status:** UNVERIFIED (seen in CI, not reproduced locally; no cause established for the three below)
 - **What:** (1) `test/async/kafka/runtime.rb`, "bounds Consumer#close: a clock that is past the deadline at once cancels
-  a stalled async commit immediately" (near line 159) failed once in a pull-request run: the assertion near line 178
-  saw a `handle.error` that was not `ConsumerClosedError`. CI run 46425732584; it passed on rerun. (2)
-  `test/async/kafka/security_clients.rb`, "keeps a producer and a group consumer correct across several
-  re-authentications" failed twice in one run on Ruby 3.4 (an `:expired` event was seen); it did not reproduce locally.
-  CI run 46415538930; it passed on rerun. (3) `test/async/kafka/group_commit.rb` near line 190 (a 0.01 s request
-  timeout) failed once on Ruby 3.3 in CI run 46432956366 and passed on later runs. (A fourth, the integration test
-  "appends to and subtracts from cleanup.policy" on Kafka 4.1.2, run 46439665711, was a stale read right after the
-  alter; the test now re-reads until the value shows, PR #95.)
-- **Evidence:** the two test files; the two run ids (GitHub Actions of the repository). B-47 is an earlier,
+  a stalled async commit immediately" (the test starts at line 159): the assertion at line 178 saw a `handle.error` that
+  was not `ConsumerClosedError`. Seen twice: CI run 46425732584 (a pull-request run) and run 46489238775 (branch
+  `sigterm-close`, job `test (3.3)`; the `test (4.0.10)` job of that run passed); both passed on rerun or in other jobs.
+  (2) `test/async/kafka/producer.rb`, "groups the batches of all partitions of one broker into one request" (the test
+  starts at line 273; `linger: 0.1`): the assertions at lines 277 and 278 failed in run 46476277293 (job `test (3.4)`,
+  branch `network-faults`), which is the second time this test failed (the first run id is not recorded). The test
+  depends on the six `produce` calls landing in one linger window. (3) `test/async/kafka/group_commit.rb` near line 190
+  (a 0.01 s request timeout) failed once on Ruby 3.3 in CI run 46432956366 and passed on later runs.
+- **Explained, no longer open:** `test/async/kafka/security_clients.rb`, "keeps a producer and a group consumer correct
+  across several re-authentications" (an `:expired` event was seen; CI runs 46415538930 and others): not a client
+  defect. The fake judges a request when it processes it, on the reactor shared with the client; with 300 ms lifetimes
+  the client re-authenticates 15 to 45 ms before the session ends, so one stalled turn of more than 15 ms made a punctual
+  request look expired. Fixed in the test (PR #102): `secured_run` passes `expiry_grace_ms: 200`, and a deterministic
+  test with an injected clock shows grace 0 + 40 ms late is `:expired`, grace 200 + 40 ms is not, grace 200 + 400 ms is.
+  The integration test "appends to and subtracts from cleanup.policy" on Kafka 4.1.2 (run 46439665711) was a stale read
+  right after the alter; the test now re-reads until the value shows (PR #95).
+- **Evidence:** the three test files above; the run ids (GitHub Actions of the repository). B-47 is an earlier,
   different failure of a re-authentication test.
-- **Known / not known:** Known: the failures happened and passed on rerun. Not known: the cause of either, the failure
-  rate, whether it is timing in the test or a client defect.
-- **Repro:** none; run `bundle exec sus test/async/kafka/runtime.rb` and `test/async/kafka/security_clients.rb` repeatedly.
+- **Known / not known:** Known: the failures happened and passed on rerun. Not known: the cause of (1) to (3), the
+  failure rate, whether it is timing in the test or a client defect.
+- **Repro:** none; run `bundle exec sus test/async/kafka/runtime.rb`, `test/async/kafka/producer.rb` and
+  `test/async/kafka/group_commit.rb` repeatedly.
+
+### B-53. RSS steps after broker restarts in the soak; no plateau shown over more than 30 minutes
+
+- **Status:** UNVERIFIED
+- **What:** The soak (`soak/run.rb`, PR #97) found no unbounded leak: in a 10-minute run on `main` (workflow run
+  46493399611, passed) the heap grew by 1.8 %, and file descriptors, `Connection` objects and live tasks stayed flat. RSS
+  went from 51.6 MB to 72.0 MB, inside the slack of the check (20 % plus 16 MB), stepping at the broker restarts (every 4
+  minutes in CI). The steps are attributed to malloc high-water marks of the batches buffered while the broker is
+  down; that attribution was not verified, and whether RSS plateaus or keeps growing slowly after many restarts was not
+  established: no run was longer than about 30 minutes. A slow growth below the slack over that window would not show.
+  Note: finished tasks stay referenced by closed `Connection` objects (bounded by the pool's slots); the soak prints
+  them at the end of a run (`finished_task_report`) and `live_tasks` excludes them.
+- **Evidence:** `soak/run.rb` (`LIMITS`, `rss_kb`, `finished_task_report`), `soak/analysis.rb`, `test/soak_analysis.rb`,
+  `.github/workflows/soak.yaml` (nightly 30 minutes, `workflow_dispatch` with `duration_minutes` and
+  `restart_every_minutes`), `docs/TESTING.md` ("The soak"). The 25-minute runs in PR #97 (46480334592, 46486765933)
+  passed; run 46474490626 failed on tasks and buffers before the slack was widened.
+- **Known / not known:** Known: the figures above. Not known: the cause of the RSS steps, behaviour beyond 30 minutes;
+  not covered by the soak at all: multi-broker leader changes, TLS/SASL, transactions, KIP-848, compression codecs.
+- **Repro:** `SOAK_DURATION=3600 bundle exec rake soak` against a broker whose container is restarted every few minutes
+  (see `docs/TESTING.md`).
+
+### B-56. Fault suites do not cover real packet loss, TLS through the proxy, multi-broker network faults, transactional producers under faults, KIP-848; integration jobs run Ruby 3.3 and 3.4 only
+
+- **Status:** PARTIAL
+- **What:** The process-kill suite (PR #98), the chaos cluster suite (PR #99) and the network suite (PR #100) found no
+  client bug; what they do not cover: real packet loss and reordering (Toxiproxy cannot drop packets; stalls and slices
+  stand in for loss), TLS or SASL through the proxy, several brokers behind the proxy, a proxy that corrupts bytes, DNS failures, a transactional producer under
+  faults (the chaos and network workloads use an idempotent producer; the process-kill suite kills transactional
+  producers, but not under network faults), KIP-848 under the network faults (the chaos suite runs a second consumer
+  group with `group_protocol: :consumer`). The unit tests run on Ruby 3.3, 3.4 and 4.0.10 (PR #35), but every integration
+  job (`integration`, `examples`, `security`, `restart`, `cluster`, `cluster-chaos`, `network`, `soak`) runs Ruby 3.3 or
+  3.4 only: nothing real-broker was run on Ruby 4.0, including the SIGTERM and process-kill tests.
+- **Evidence:** `docs/TESTING.md` (the network suite's "not covered" list), `.github/workflows/test.yaml` (matrix of the
+  `test` job: `3.3`, `3.4`, `4.0.10`; `ruby-version` of the other jobs), `test/integration/network/`,
+  `test/integration/cluster/chaos_*.rb`, `test/integration/process_kills.rb`.
+- **Known / not known:** Known: the lists above. Not known: whether any of them would show a defect.
+- **Repro:** n/a.
 
 ## Done
 
