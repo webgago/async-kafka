@@ -61,11 +61,12 @@ status report. What is built and what is not: [`STATUS.md`](STATUS.md); what is 
    the task that created it is gone (an async 2.x child outlives a stopped parent). Pause and resume per partition. The
    KIP-848 member is a second class with the same interface (`ConsumerProtocolMember`).
 6. **Admin**: topic, group, config, partition and group-offset calls through the controller or the group coordinator
-   (B-37 lists what is missing).
+   (B-37 lists what is missing); every call has a retry budget (`api_timeout`).
 
 API versions to target (confirmed against the JSON definitions and fixed in `ClientVersions::PREFERRED_MAX`,
-`lib/async/kafka/versions.rb`): Metadata v12, Produce up to v11 (v13 needs Kafka 4.1+ brokers), Fetch v12, JoinGroup v7,
-OffsetCommit and OffsetFetch v9, ApiVersions v3 (B-04).
+`lib/async/kafka/versions.rb`): Metadata v12, Produce up to v12 (v12 only for transaction protocol v2; topic ids in Produce are v13, which needs
+Kafka 4.1+ schemas, B-04), Fetch v13 (topic ids, with a fallback to names), JoinGroup v7, OffsetCommit and OffsetFetch
+v9, ApiVersions v3.
 
 ## 4. Consumer semantics
 

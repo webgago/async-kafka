@@ -32,7 +32,8 @@ end
 All four Kafka security protocols work for `Cluster`, `Producer`, `Consumer`, `Async::Kafka.consume`/`Processor` and the
 async-runner `consume`/`kafka_defaults` helpers: `:plaintext` (default), `:ssl`, `:sasl_plaintext` and `:sasl_ssl`,
 with the SASL mechanisms PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER, including re-authentication
-(KIP-368). **GSSAPI/Kerberos is not supported**, and neither are SASL delegation tokens.
+(KIP-368), and delegation tokens over SCRAM (see [Delegation tokens](#delegation-tokens)). **GSSAPI/Kerberos is not
+supported.**
 
 The options are the same everywhere (they travel through `**cluster_options`), inline or as one prebuilt object (every option of every class, with its default, unit and Java equivalent, is listed in [OPTIONS.md](OPTIONS.md)):
 
