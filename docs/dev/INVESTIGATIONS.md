@@ -102,8 +102,9 @@ environment variables (`KAFKA_BOOTSTRAP`, `KAFKA_CONTAINER`, `DELAY`, `WARM`, `A
 
 ### Options (recorded, not decided)
 
-- In the integration test, wait until the topic is usable before producing in acks 0 mode (for example one acks 1
-  produce or a metadata poll until the leaders are ready), then expect an exact count.
+- In the integration test, wait until the topic is usable before producing in acks 0 mode (done: the scenario calls
+  `it_wait_partitions_ready` in `test/integration/producer.rb`, so the test no longer loses records itself; the client
+  limit is unchanged), then expect an exact count.
 - Document the acks 0 limit: the handle confirms only the socket write; a broker rejection (just-created topic, leader
   move) loses the records silently.
 - Optionally trigger a metadata refresh when the reader sees the broker close a connection shortly after an acks 0
@@ -258,9 +259,10 @@ the broker could already have expired. PR #31 makes the request path close the g
 
 ### Not established
 
-- A real GC pause or a genuinely busy reactor was only simulated by a CPU spin that blocks the reactor
-  (`spin_past_expiry` in `security_reauth.rb`); the fix was not exercised against a real broker with a short
-  `connections.max.reauth.ms` under such a pause. The live security suite uses a 5 s lifetime
+- A genuinely busy reactor was simulated by a CPU spin that blocks the reactor (`spin_past_expiry` in
+  `security_reauth.rb`) and, since PR #90, the late timer is also tested with a real GC pause (the test forces
+  collections and asserts that at least one ran); the fix was not exercised against a real broker with a short
+  `connections.max.reauth.ms` under a busy reactor. The live security suite uses a 5 s lifetime
   (`docs/TESTING.md`, `connections.max.reauth.ms=5000`).
 - How the race was first noticed is not recorded in the repository.
 
@@ -270,4 +272,5 @@ the broker could already have expired. PR #31 makes the request path close the g
 
 ### Related backlog ids
 
-B-35.
+B-35 (closed by PR #90; see the "Done" table in `BACKLOG.md`). A different, unexplained failure of a re-authentication
+test in CI is B-52.

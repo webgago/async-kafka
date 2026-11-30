@@ -7,6 +7,81 @@ Entries marked "breaking" describe changes relative to those unpublished drafts,
 
 ## Unreleased
 
+Changes made after 0.3.0 was prepared (pull requests #82 to #91). They are listed here, not in 0.3.0, because 0.3.0 is
+not published yet; fold them into it when it is.
+
+### Behaviour changes on upgrade
+
+- **Adaptive partitioning is on by default** for records without a key (`partitioner_adaptive_partitioning: true`, as in
+  Java): the sticky partitioner now favours partitions with a shorter queue. Set `partitioner_adaptive_partitioning:
+  false` for the old, uniform choice.
+- **Transactional producers use transaction protocol v2** (KIP-890 part 2: Produce v12, EndTxn v5, TxnOffsetCommit v5, an
+  epoch bump per transaction) on brokers whose finalized `transaction.version` is 2 or more. Kafka 4.0's default is 2, so
+  against a 4.0 or newer broker a producer that ran protocol v1 before now runs v2; Kafka 3.9.2 reports 0 and stays on
+  v1. The protocol is chosen once, at `init_transactions`.
+- **Admin calls raise `Deadline::Exceeded` when their retries run out**, with the last broker error as its `cause`,
+  instead of raising that error at once. `Deadline::Exceeded` is a `ConnectionError` (a `RequestTimeoutError`), so code
+  that rescues the broker error class of a retriable error must also rescue it. A persistent retriable error (for
+  example a controller that is not available) now takes up to `api_timeout` (default 60 s) to surface; pass `timeout:` to
+  a call, or `api_timeout:` to `Admin.new`, to shorten it.
+- **Fetch v13 topic ids and incremental fetch sessions are on by default.** The consumer names topics by id against
+  brokers that offer Fetch 13 and falls back to names otherwise. Fetch requests after the first one list only what
+  changed. Pass `fetch_sessions: false` to `Consumer.new` to turn sessions off.
+- **Gzip decoding returns every concatenated member** (before, all but the first were silently dropped) and **rejects a
+  corrupt trailing member**: trailing bytes that start with the gzip magic number but are not a valid member raise
+  `Protocol::DecodeError`. Other trailing bytes are still ignored.
+
+### Added
+
+- **Admin: more calls** (PR #91): `describe_cluster`, `describe_acls`, `create_acls`, `delete_acls`, `delete_records`
+  and `remove_group_members`; `alter_configs` takes `append:` and `subtract:` (IncrementalAlterConfigs APPEND and
+  SUBTRACT). Still missing: partition reassignment, describing log dirs, the legacy `AlterConfigs`. Backlog B-37.
+- **Admin: delegation tokens** (PR #82): `create_delegation_token`, `renew_delegation_token`,
+  `expire_delegation_token` and `describe_delegation_tokens`, and SCRAM sign-in with a token
+  (`sasl: {tokenauth: true}`). Backlog B-34.
+- **TLS certificate reload** (PR #82): `ssl: {reload_interval:}` (default 10 s) checks the certificate, key and CA files
+  (modification time, size, inode) before a new connection and rebuilds the context when one changed; `ssl_context:`
+  also accepts a callable. Open connections keep their session. Rotation against a real broker and CA was not run.
+- **Admin retry budget** (PR #84): the `api_timeout` option (default 60 s) and a per-call `timeout:`. Backlog B-51.
+- **Fetch sessions** (PR #89): `consumer/fetch_session.rb` and the `fetch_sessions` option (default true), KIP-227. A
+  Fetch of 1000 partitions encodes to 33048 bytes in full and 29 bytes incrementally. Epoch wrap and closing the session
+  of a busy lane were not tested end to end; a cluster test is in progress and not part of this release. Backlog B-01.
+- **Fetch v13 topic ids** (PR #83), with UNKNOWN_TOPIC_ID and INCONSISTENT_TOPIC_ID refreshing the metadata. Produce
+  stays at v12 (topic ids in Produce are v13, Kafka 4.1). Backlog B-04.
+- **Leader hints in Fetch answers** (PR #85): the consumer follows `current_leader`. No real broker was seen sending it.
+  **Adaptive partitioning** (KIP-794): the options `partitioner_adaptive_partitioning`,
+  `partitioner_availability_timeout` and `partitioner_ignore_keys`. Backlog B-14.
+- **KIP-848** (PR #87): broker-side regex subscriptions (ConsumerGroupHeartbeat v1 `SubscribedTopicRegex`) for patterns
+  that cannot match a name starting with `_` (any other pattern is resolved on the client and logged),
+  `consumer.rebalance` instrumentation events from the new member, and `Admin#describe_group` through
+  ConsumerGroupDescribe for groups on the consumer protocol. Backlog B-18.
+- **CI integration matrix** (PR #88): Kafka 4.0.0 (Ruby 3.3 and 3.4), 3.9.2, 4.1.2, 4.2.2, 4.3.2 and 4.4.0; the
+  security, restart and cluster jobs run on 4.0.0 and 4.4.0. Kafka 3.0 to 3.8 are still not exercised. Backlog B-43.
+
+### Changed
+
+- Producer transactions run protocol v2 when the broker allows it (see "Behaviour changes on upgrade"). Backlog B-12.
+  Remaining: the protocol is not re-checked per transaction, and the abort path of a coordinator failover was not seen
+  on a real cluster.
+- `ConsumerGroupHeartbeat` and `ConsumerGroupDescribe` are negotiated up to v1; `Produce` up to v12 and `Fetch` up to
+  v13; `EndTxn` and `TxnOffsetCommit` up to v5 (used only with transaction protocol v2).
+- The acks=0 integration test waits for the partitions to be ready before producing. The client limit it showed is
+  unchanged (backlog B-11).
+
+### Fixed
+
+- Gzip decoding no longer drops concatenated members after the first (PR #90; see "Behaviour changes on upgrade").
+- A consumer that was closed no longer keeps redialling a failing coordinator lookup until `api_timeout`
+  (`Coordinator#ensure!(abandon:)`, PR #90).
+
+### Verified, no change
+
+PR #90 checked the accepted limits of the 2026-11 handoff (backlog B-30): a partition never has more than five batches in
+flight; a commit already on the wire is not recalled (client side only); after a `docker stop` of a producer's leader
+there were no dials and no Produce requests to it, after `docker kill` 10 to 12 refused dials over about 10 s and no
+Produce written, and holding the retry would not help while the controller still lists the dead leader (B-50). The
+re-authentication late timer is also tested with a real GC pause (B-35).
+
 ## 0.3.0 (release date to be set when published)
 
 The first published release; it contains everything in 0.2.0 (below) plus the following.
