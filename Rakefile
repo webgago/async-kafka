@@ -81,11 +81,23 @@ namespace :test do
       end
     end
 
-    desc "Multi-broker tests (leader change, fetch sessions across a leader change, topic ids across delete and recreate, follower fetching, KIP-320 truncation, transaction coordinator failover, group coordinator kill); start the cluster with docker compose -f test/integration/cluster/docker-compose.yml up -d --wait, they stop and start its containers"
-    task :cluster do
+    cluster_files = %w[producer_leader_change fetch_session_leader_change topic_id_recreate follower_fetching log_truncation transaction_coordinator_failover group_coordinator_kill]
+    chaos_files = %w[chaos_pause chaos_rolling_restart chaos_full_outage chaos_new_ip]
+    run_cluster_files = lambda do |files|
       ENV["KAFKA_CLUSTER"] = "1"
       # Each file leaves all three brokers running; separate processes keep one from leaking state into the next.
-      %w[producer_leader_change fetch_session_leader_change topic_id_recreate follower_fetching log_truncation transaction_coordinator_failover group_coordinator_kill].each {|file| sh "bundle exec sus test/integration/cluster/#{file}.rb"}
+      files.each {|file| sh "bundle exec sus test/integration/cluster/#{file}.rb"}
+    end
+
+    desc "Multi-broker tests, functional and chaos (cluster:basic and cluster:chaos); start the cluster with docker compose -f test/integration/cluster/docker-compose.yml up -d --wait, they stop and start its containers"
+    task cluster: %w[cluster:basic cluster:chaos]
+
+    namespace :cluster do
+      desc "Multi-broker tests (leader change, fetch sessions across a leader change, topic ids across delete and recreate, follower fetching, KIP-320 truncation, transaction coordinator failover, group coordinator kill)"
+      task(:basic) {run_cluster_files.call(cluster_files)}
+
+      desc "Chaos tests on the cluster, with a producer and a consumer group running throughout (frozen broker, rolling restart, full outage, broker on a new IP; the last one runs its client in a ruby container); about 7 minutes"
+      task(:chaos) {run_cluster_files.call(chaos_files)}
     end
 
     desc "Network fault tests (latency, loss, bandwidth, resets, black holes, a proxy that goes down); start the broker and Toxiproxy with docker compose -f test/integration/network/docker-compose.yml up -d --wait"

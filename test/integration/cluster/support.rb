@@ -139,8 +139,20 @@ if ENV["KAFKA_CLUSTER"]
     end
   end
 
+  def cl_paused?(node)
+    Open3.capture2("docker", "inspect", "-f", "{{.State.Paused}}", cl_container(node)).first.strip == "true"
+  end
+
+  # Freezes every process of the broker: its sockets stay open and nothing answers (docker pause).
+  def cl_pause(node) = cl_docker("pause", cl_container(node))
+
+  def cl_unpause(node) = cl_docker("unpause", cl_container(node))
+
   def cl_all_running!
-    (1..3).each {|n| cl_start(n) unless cl_running?(n)}
+    (1..3).each do |n|
+      cl_unpause(n) if cl_paused?(n)
+      cl_start(n) unless cl_running?(n)
+    end
   end
 
   # Creates a 3-replica topic and waits until every partition has its full ISR.
