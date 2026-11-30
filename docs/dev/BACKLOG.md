@@ -1,6 +1,6 @@
 # Backlog
 
-One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`) plus the changes merged since (PRs #37 to #54, `370aa34`). It records facts, not priorities:
+One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`) plus the changes merged since (PRs #37 to #56, `2dcaf9d`). It records facts, not priorities:
 the order is by area, the ids are stable (`B-01`, ...), and nothing here says what to do first. Flaky tests are not
 listed unless one was seen failing in CI (B-47): the test suite is otherwise treated as stable.
 
@@ -63,6 +63,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-46 | Research sources not read in full | UNVERIFIED | Compatibility |
 | B-47 | A SASL re-authentication ordering test failed once in CI | DONE | Security |
 | B-48 | A second Metadata round when the fetcher's "no leader yet" mark races the tracker's first round | KNOWN LIMIT | Protocol/Fetch |
+| B-49 | Producer retries reach the old leader while a metadata round is in flight | KNOWN LIMIT | Producer |
 
 ## Protocol/Fetch
 
@@ -844,3 +845,29 @@ default should follow Java. PR #44 did not re-fetch the Java defaults from kafka
   not re-run.
 - **Repro:** `bundle exec sus test/async/kafka/consumer_errors.rb` under CPU load (8 or more busy `ruby -e 'loop{}'`
   processes), before PR #53's assertion change (the merged test now tolerates the second request).
+
+### B-49. Producer retries reach the old leader while a metadata round is in flight
+
+- **Status:** KNOWN LIMIT (found while fixing two flaky tests in PR #56, merged; not changed)
+- **What:** After a `NOT_LEADER_OR_FOLLOWER`, the producer asks for a metadata round and retries the batch after
+  `retry_backoff`. The retry does not wait for that round: when the backoff is shorter than the round, the batch goes to
+  the old leader again, fails again, and spends another of its `retries`. A failure sent after the round began rightly
+  asks for one more round (`MetadataTracker#stale!` with `sent_at`), so a slow round can also cost a second Metadata
+  request. PR #56 saw 45 failed Produce calls during a Metadata round delayed to 300 ms on the fake brokers.
+- **Evidence:** `producer/sender.rb` (`STALE_METADATA_CODES`, `handle_partition`, `retry_or_fail`),
+  `cluster/metadata_tracker.rb` (`stale!`, `sent_at`); the test "refreshes metadata exactly once for many concurrent
+  NOT_LEADER failures and then follows the new leaders" in `test/async/kafka/producer_delivery.rb`, which failed once in
+  CI (main run 46334793983, Ruby 3.3: 2 Metadata requests instead of 1) and now uses `retry_backoff: 0.5` so the round
+  finishes before the retries. PR #56 measurement with a delayed Metadata response: retry_backoff 0.01 gave 2 requests
+  (50 ms and 300 ms rounds), 0.5 gave 1.
+- **Origin:** PR #56 body, 2026-11-30.
+- **Known / not known:** Known: the mechanism and the measurement above, on the fake brokers only. Not known: the cost
+  against a real broker after a leader change (not measured); whether holding a partition's retries until its round
+  finishes (as the Java client's metadata wait does in effect) would be better (not tried). The same PR also fixed the
+  integration test "shares one Metadata request between concurrent refreshes" (`test/integration/broker.rb`), which
+  failed intermittently on `integration (3.4)`: a forced refresh that arrives after the previous round finished
+  legitimately starts a new one, and the reactor could finish round 1 between the test's own spawns; the test now holds
+  the Metadata request until all ten callers have entered `refresh_metadata!`. That was a test race, not a client
+  defect, so it has no entry of its own.
+- **Repro:** delay the Metadata response of the fake brokers (for example by 300 ms) and run the producer_delivery test
+  above with the default test `retry_backoff` (0.01 s).
