@@ -22,6 +22,9 @@ module Async
         "CreatePartitions" => 3, "IncrementalAlterConfigs" => 1,
         # Group offsets: OffsetDelete has one version.
         "OffsetDelete" => 0,
+        # Admin cluster, ACLs and records: DescribeCluster v2 only adds fenced brokers (KIP-1073); the ACL calls' v3 adds the
+        # USER resource type and DeleteRecords v2 is the flexible one: the newest of each.
+        "DescribeCluster" => 1, "DescribeAcls" => 3, "CreateAcls" => 3, "DeleteAcls" => 3, "DeleteRecords" => 2,
         # Transactions: the newest versions of the classic protocol (KIP-98 / KIP-890 part 1). AddPartitionsToTxn
         # v4+ is for brokers only; EndTxn v5 and TxnOffsetCommit v5 belong to transaction protocol v2 (KIP-890
         # part 2), which bumps the epoch on every transaction and is not implemented.
