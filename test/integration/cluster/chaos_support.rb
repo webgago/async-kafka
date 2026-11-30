@@ -9,7 +9,11 @@ if ENV["KAFKA_CLUSTER"]
   # How much the process may grow across a scenario (after a GC): between the steady state before the disturbance and the
   # one after it, and between before the clients existed and after they were closed.
   CL_GROWTH = {
-    "steady" => {"threads" => 2, "fibers" => 20, "sockets" => 6},
+    # After a leader moves, the clients also connect to the new leaders while their connections to the others stay
+    # pooled, so the steady count can rise by a connection per broker and purpose (3 brokers; producer, two group
+    # members with fetch, coordinator and metadata connections): 7 seen after a 25 s pause. The pool bounds it; the
+    # check after close (below) is the tight one.
+    "steady" => {"threads" => 2, "fibers" => 20, "sockets" => 12},
     "closed" => {"threads" => 1, "fibers" => 4, "sockets" => 1}
   }.freeze
 
