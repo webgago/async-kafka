@@ -282,7 +282,8 @@ module Async
         end
 
         # Dials host:port and returns a handshaken SSLSocket. Raises TlsError for certificate and protocol
-        # failures, SecurityProtocolMismatchError when the peer does not speak TLS, and the usual socket errors
+        # failures, SecurityProtocolMismatchError when the peer answers with something that is not TLS, ConnectionClosedError
+        # when it closes during the handshake (ambiguous; Connection escalates a streak of them), and the usual socket errors
         # (SystemCallError, SocketError) for connect problems.
         def self.connect(config, host, port, connect_timeout:, tcp: nil)
           context = config.connection_context # (checks for rotated files; before dialing, so a failure leaks no socket)
@@ -348,18 +349,28 @@ module Async
           address = "#{host}:#{port}"
           case error
           when OpenSSL::SSL::SSLError
-            if error.message.match?(NOT_TLS) || error.message.match?(/unexpected eof|returned=[56]\b/i)
-              mismatch(address, host, port, "closed the connection or answered with something that is not TLS " \
-                "during the TLS handshake (#{error.message})")
+            if error.message.match?(NOT_TLS)
+              mismatch(address, host, port, "answered with something that is not TLS during the TLS handshake " \
+                "(#{error.message})")
+            elsif error.message.match?(/unexpected eof|returned=[56]\b/i)
+              closed_during_handshake(address, host, port, error.message)
             else
               TlsError.new("TLS handshake with #{address} failed: #{error.message}", host: host, port: port)
             end
           when EOFError, Errno::ECONNRESET, Errno::EPIPE
-            mismatch(address, host, port, "closed the connection during the TLS handshake")
+            closed_during_handshake(address, host, port, error.class.name)
           else
             error
           end
         end
+
+        # A close during the handshake is ambiguous (a plaintext listener drops a ClientHello, but so does a
+        # restarting broker): a transient ConnectionClosedError; Connection promotes a streak of them to a mismatch.
+        def self.closed_during_handshake(address, host, port, detail)
+          ConnectionClosedError.new("#{address} closed the connection during the TLS handshake (#{detail})",
+            host: host, port: port, request_sent: false)
+        end
+        private_class_method :closed_during_handshake
 
         def self.mismatch(address, host, port, what)
           SecurityProtocolMismatchError.new(

@@ -45,6 +45,30 @@ module Async
         socket
       end
 
+      # Counts, per address, the connections that were closed by the peer before the first response frame, in a
+      # row (a successful first response resets the count; a close more than `window` seconds after the previous
+      # one starts a new streak). It only decides WHEN to look for evidence (see Connection#early_close): a streak
+      # alone proves nothing, as a restarting broker behind a port forward drops dials for as long as it is down.
+      # One per Cluster.
+      class EarlyCloseTracker
+        attr_accessor :window
+
+        def initialize(window: 30)
+          @window = window
+          @streaks = {}
+        end
+
+        # Records a close at `now`; returns the number of closes in the current streak (1 for the first).
+        def record(address, now)
+          count, last = @streaks[address]
+          count = 0 if count.nil? || now - last > @window
+          @streaks[address] = [count + 1, now]
+          count + 1
+        end
+
+        def reset(address) = @streaks.delete(address)
+      end
+
       # Private marker so our own deadlines are not confused with a caller's Async::TimeoutError.
       class DeadlineExceeded < StandardError; end
       private_constant :DeadlineExceeded
@@ -52,6 +76,16 @@ module Async
       Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot, :write_started, :on_write,
         :bytes_in)
       private_constant :Pending
+
+      # Swallows the probe's "verification is disabled" warning.
+      SILENT_LOGGER = Object.new.tap do |logger|
+        %i[debug info warn error].each {|level| logger.define_singleton_method(level) {|*, &| nil}}
+      end.freeze
+      private_constant :SILENT_LOGGER
+
+      # Early closes in a row after which the other protocol is probed, and then how often (see #early_close).
+      PROBE_AFTER = 2
+      PROBE_EVERY = 10
 
       # Re-authenticate after this fraction of the session lifetime (a random point in the range, as franz-go does).
       REAUTH_FRACTION = (0.85..0.95)
@@ -67,8 +101,9 @@ module Async
 
       def initialize(host, port, node_id: nil, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
         request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: MAX_FRAME_SIZE, parent: nil, security: nil,
-        runtime: Runtime.default)
+        runtime: Runtime.default, early_closes: nil)
         @host = host
+        @early_closes = early_closes || EarlyCloseTracker.new
         @port = port
         @node_id = node_id
         @client_id = client_id
@@ -196,6 +231,8 @@ module Async
       rescue DeadlineExceeded, IO::TimeoutError, Errno::ETIMEDOUT
         raise ConnectTimeoutError.new("timed out connecting to #{address} after #{@connect_timeout}s",
           host: @host, port: @port)
+      rescue ConnectionClosedError => e # the TLS handshake ended in EOF/reset: a close before the first frame
+        raise early_close(e)
       rescue SystemCallError, SocketError, IOError => e
         raise ConnectFailedError.new("could not connect to #{address}: #{e.message}", host: @host, port: @port)
       end
@@ -205,25 +242,65 @@ module Async
         @reader = parent.async(transient: true, annotation: "kafka reader #{address}") {read_loop}
       end
 
-      # A peer that closes before sending a single byte back is, most often, a listener of the other kind
-      # (TLS vs plaintext); say so, as the cause is otherwise hard to guess.
+      # A close before the first response frame is a transient connection failure by default (a restarting broker,
+      # a proxy flap): ConnectionClosedError, retriable, with the TLS/plaintext hint as a possibility. The same
+      # address doing it on several fresh connections in a row (EarlyCloseTracker) is positive evidence of a
+      # listener of the other kind: then SecurityProtocolMismatchError. Any answered request resets the streak.
       def negotiate_versions_checked
-        negotiate_versions
+        versions = negotiate_versions
+        @early_closes.reset(address)
+        versions
       rescue ConnectionError => e
         closed_early = e.is_a?(ConnectionClosedError) || e.instance_of?(ConnectionError)
-        raise unless @frames_read.zero? && closed_early && !e.is_a?(RequestTimeoutError)
-        raise SecurityProtocolMismatchError.new(mismatch_text(e), host: @host, port: @port)
+        raise unless @frames_read.zero? && closed_early && !e.is_a?(RequestTimeoutError) &&
+          !e.is_a?(SecurityProtocolMismatchError)
+        raise early_close(e)
+      end
+
+      # The error for a peer that closed before answering (during version negotiation or the TLS handshake).
+      # Retriable ConnectionClosedError, unless there is positive evidence of a protocol mismatch. A close alone is
+      # none (a restart looks the same, for however long it lasts), so from the second early close in a row the
+      # connection checks it: the other protocol is tried once on a throwaway connection, and a listener that
+      # answers it (a plaintext Kafka listener for a TLS client, a TLS handshake for a plaintext client) is the
+      # proof. A broker that is restarting or unreachable answers neither, so it stays retriable.
+      def early_close(error)
+        count = @early_closes.record(address, @runtime.now)
+        text = mismatch_text(error)
+        if count >= PROBE_AFTER && (count == PROBE_AFTER || (count % PROBE_EVERY).zero?) && other_protocol_answers?
+          SecurityProtocolMismatchError.new("#{text} (a #{@security&.tls? ? "plaintext" : "TLS"} connection to " \
+            "#{address} succeeds, so the listener is of the other kind)", host: @host, port: @port)
+        else
+          ConnectionClosedError.new(text, host: @host, port: @port, request_sent: false)
+        end
+      end
+
+      # Whether #address speaks the protocol we are NOT configured for: a plaintext ApiVersions exchange for a
+      # TLS client, a completed TLS handshake (certificate not checked) for a plaintext one. Never raises.
+      def other_protocol_answers?
+        if @security&.tls?
+          Connection.new(@host, @port, connect_timeout: @connect_timeout, request_timeout_overhead: 2,
+            runtime: @runtime, early_closes: EarlyCloseTracker.new).tap(&:connect).close
+        else
+          tls = Security.new(protocol: :ssl, ssl: {verify: false, hostname_verification: false}, logger: SILENT_LOGGER)
+          io = Async::Task.current.with_timeout(@connect_timeout, DeadlineExceeded) do
+            tls.socket_factory.call(@host, @port, connect_timeout: @connect_timeout)
+          end
+          close_quietly(io)
+        end
+        true
+      rescue StandardError, DeadlineExceeded
+        false
       end
 
       def mismatch_text(error)
         if @security&.tls?
-          "#{address} closed the connection right after the TLS handshake, before answering the first request " \
-            "(#{error.message}). The listener may not be a TLS listener, or it rejected the client certificate " \
-            "(mutual TLS); check security_protocol and the ssl: client certificate"
+          "#{address} closed the connection before answering the first request (#{error.message}). Possible causes: " \
+            "a broker restart or a network fault; the listener is not a TLS listener, or it rejected the client " \
+            "certificate (mutual TLS): check security_protocol and the ssl: client certificate"
         else
-          "#{address} closed the connection before answering the first request (#{error.message}). The listener " \
-            "probably expects TLS: check that security_protocol (:ssl or :sasl_ssl for a TLS listener) matches the " \
-            "broker listener"
+          "#{address} closed the connection before answering the first request (#{error.message}). Possible causes: " \
+            "a broker restart or a network fault; the listener expects TLS: check that security_protocol (:ssl or " \
+            ":sasl_ssl for a TLS listener) matches the broker listener"
         end
       end
 
