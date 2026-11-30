@@ -173,14 +173,19 @@ JWT helpers: `Async::Kafka::Security::OAuth::Jwt.claims(token)`, `.expires_at(to
 `authzid:` with OAUTHBEARER is sent in the GS2 header of RFC 7628 / RFC 5801, `n,a=<authzid>,`, with `=` written `=3D` and `,` written `=2C`. Kafka's
 broker may refuse an authorization id that differs from the token's principal.
 
-**Mismatches.** A TLS client against a plaintext listener, or a plaintext client against a TLS listener, fails fast
-with `Async::Kafka::SecurityProtocolMismatchError` (a `ConnectionError`, because a restarting broker looks the same)
-whose message names the likely misconfiguration. A TLS 1.3 broker that rejects the client certificate does so after
+**Mismatches.** A close before the first response (or during the TLS handshake) is, by default, a transient
+`ConnectionClosedError` (retriable, nothing sent): a restarting broker, a proxy flap or a pod being replaced look the
+same. Its message names a TLS/plaintext mismatch as one possible cause. `Async::Kafka::SecurityProtocolMismatchError`
+(a `ConnectionError`, not retriable, not transient: producer, consumer and Admin raise it at once instead of retrying)
+is raised only on positive evidence: a plaintext client receiving what looks like a TLS record, a TLS handshake that
+fails with a non-TLS answer ("wrong version number", an HTTP reply), or the same address closing before the first
+response on 3 fresh connections in a row within 30 seconds (the count is kept per cluster and reset by any connection
+that gets an answer). So a real mismatch against a listener that just drops the connection surfaces after the third
+dial, within a few seconds. A TLS 1.3 broker that rejects the client certificate does so after
 the handshake, with a certificate alert (`certificate required`, `bad certificate`, ...): while the connection is
 being set up that is raised as a non-retriable `Async::Kafka::TlsError` naming the client certificate, for every caller
-of that connection attempt and for later ones. Only an early EOF or reset right after the handshake (the listener may
-simply not be TLS, or it dropped the connection without an alert) keeps the retriable
-`SecurityProtocolMismatchError` hint that mentions mutual TLS.
+of that connection attempt and for later ones. An early EOF or reset right after the handshake follows the rule above
+(its hint mentions mutual TLS).
 
 **Re-authentication (KIP-368).** When the broker announces a session lifetime (`connections.max.reauth.ms`) the
 connection re-authenticates in place at 85-95% of it: requests in flight finish first, new requests wait in arrival

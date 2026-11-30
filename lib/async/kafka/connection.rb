@@ -45,6 +45,28 @@ module Async
         socket
       end
 
+      # Counts, per address, the connections that were closed by the peer before the first response frame, in a
+      # row (a successful first response resets it). THRESHOLD such closes within WINDOW seconds are taken as a
+      # listener of the other protocol kind (TLS vs plaintext) rather than a restart: 3 fresh dials is a handful
+      # of backoff delays (under a few seconds), while a broker restart or proxy flap rarely closes three
+      # consecutive dials and the next success clears the count. One tracker per Cluster.
+      class EarlyCloseTracker
+        THRESHOLD = 3
+        WINDOW = 30
+
+        def initialize = @streaks = {}
+
+        # Records a close at `now`; returns the current streak length for `address`.
+        def record(address, now)
+          count, first = @streaks[address]
+          count, first = 0, now if count.nil? || now - first > WINDOW
+          @streaks[address] = [count + 1, first]
+          count + 1
+        end
+
+        def reset(address) = @streaks.delete(address)
+      end
+
       # Private marker so our own deadlines are not confused with a caller's Async::TimeoutError.
       class DeadlineExceeded < StandardError; end
       private_constant :DeadlineExceeded
@@ -67,8 +89,9 @@ module Async
 
       def initialize(host, port, node_id: nil, client_id: "async-kafka", socket_factory: nil, connect_timeout: 10,
         request_timeout_overhead: 10, max_in_flight: 5, max_frame_size: MAX_FRAME_SIZE, parent: nil, security: nil,
-        runtime: Runtime.default)
+        runtime: Runtime.default, early_closes: nil)
         @host = host
+        @early_closes = early_closes || EarlyCloseTracker.new
         @port = port
         @node_id = node_id
         @client_id = client_id
@@ -196,6 +219,8 @@ module Async
       rescue DeadlineExceeded, IO::TimeoutError, Errno::ETIMEDOUT
         raise ConnectTimeoutError.new("timed out connecting to #{address} after #{@connect_timeout}s",
           host: @host, port: @port)
+      rescue ConnectionClosedError => e # the TLS handshake ended in EOF/reset: a close before the first frame
+        raise early_close(e)
       rescue SystemCallError, SocketError, IOError => e
         raise ConnectFailedError.new("could not connect to #{address}: #{e.message}", host: @host, port: @port)
       end
@@ -205,25 +230,42 @@ module Async
         @reader = parent.async(transient: true, annotation: "kafka reader #{address}") {read_loop}
       end
 
-      # A peer that closes before sending a single byte back is, most often, a listener of the other kind
-      # (TLS vs plaintext); say so, as the cause is otherwise hard to guess.
+      # A close before the first response frame is a transient connection failure by default (a restarting broker,
+      # a proxy flap): ConnectionClosedError, retriable, with the TLS/plaintext hint as a possibility. The same
+      # address doing it on several fresh connections in a row (EarlyCloseTracker) is positive evidence of a
+      # listener of the other kind: then SecurityProtocolMismatchError. Any answered request resets the streak.
       def negotiate_versions_checked
-        negotiate_versions
+        versions = negotiate_versions
+        @early_closes.reset(address)
+        versions
       rescue ConnectionError => e
         closed_early = e.is_a?(ConnectionClosedError) || e.instance_of?(ConnectionError)
-        raise unless @frames_read.zero? && closed_early && !e.is_a?(RequestTimeoutError)
-        raise SecurityProtocolMismatchError.new(mismatch_text(e), host: @host, port: @port)
+        raise unless @frames_read.zero? && closed_early && !e.is_a?(RequestTimeoutError) &&
+          !e.is_a?(SecurityProtocolMismatchError)
+        raise early_close(e)
+      end
+
+      # The error for a peer that closed before answering (during version negotiation or the TLS handshake).
+      def early_close(error)
+        streak = @early_closes.record(address, @runtime.now)
+        text = mismatch_text(error)
+        if streak >= EarlyCloseTracker::THRESHOLD
+          SecurityProtocolMismatchError.new("#{text} (#{streak} connections to #{address} in a row closed before " \
+            "answering)", host: @host, port: @port)
+        else
+          ConnectionClosedError.new(text, host: @host, port: @port, request_sent: false)
+        end
       end
 
       def mismatch_text(error)
         if @security&.tls?
-          "#{address} closed the connection right after the TLS handshake, before answering the first request " \
-            "(#{error.message}). The listener may not be a TLS listener, or it rejected the client certificate " \
-            "(mutual TLS); check security_protocol and the ssl: client certificate"
+          "#{address} closed the connection before answering the first request (#{error.message}). Possible causes: " \
+            "a broker restart or a network fault; the listener is not a TLS listener, or it rejected the client " \
+            "certificate (mutual TLS): check security_protocol and the ssl: client certificate"
         else
-          "#{address} closed the connection before answering the first request (#{error.message}). The listener " \
-            "probably expects TLS: check that security_protocol (:ssl or :sasl_ssl for a TLS listener) matches the " \
-            "broker listener"
+          "#{address} closed the connection before answering the first request (#{error.message}). Possible causes: " \
+            "a broker restart or a network fault; the listener expects TLS: check that security_protocol (:ssl or " \
+            ":sasl_ssl for a TLS listener) matches the broker listener"
         end
       end
 
