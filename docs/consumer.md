@@ -90,6 +90,33 @@ consumer.offsets_for_times({tp => 1_700_000_000_000})  # {tp => OffsetAndTimesta
 
 `offsets_for_times` takes a `Time` or Integer milliseconds.
 
+## Lag
+
+```ruby
+consumer.lag                  # {TopicPartition["orders", 0] => 12, TopicPartition["orders", 1] => 0}
+consumer.total_lag            # 12
+consumer.lag([tp])            # only these partitions
+consumer.fetched_lag          # no I/O: from the last Fetch responses
+```
+
+`lag` is `end_offsets - position` per partition, for the given partitions or the whole assignment, and `total_lag` is
+their sum. Both ask the brokers (like `end_offsets`), so they block the calling fiber. The rules:
+
+- **Paused partitions** are included. Pausing moves neither the position nor the end offset, so their lag grows.
+- **A partition that is not assigned** raises `NotAssignedError`. Without an assignment, `lag` is `{}` and `total_lag`
+  is 0.
+- **A partition without a position yet** gets it looked up first, like `position` does (`NoOffsetError` with
+  `auto_offset_reset: :none`). With `:latest` that gives a lag of 0.
+- **An empty log** has a lag of 0. A position beyond the end (a `seek` past it) is 0 as well, never negative.
+- **With `isolation_level: :read_committed`** the end offset is the last stable offset, so open transactions are not
+  counted.
+- The lag counts offsets. Transaction markers and compacted-away offsets are included, so it can be larger than the
+  number of records you will still receive.
+
+`fetched_lag` needs no I/O: the high watermark of each partition's last Fetch response minus its position. A partition
+that was never fetched, or has no position, is left out. The value is as old as that response (so it is stale for a
+paused partition), and it uses the high watermark even under `:read_committed`. `Processor#stats` reports it.
+
 ## Partitions are TopicPartitions
 
 `Async::Kafka::TopicPartition["orders", 0]` is what every method that names a partition takes and returns. It is a
@@ -134,6 +161,19 @@ original error as `cause`.
 The failing record is not consumed. The partition is rewound to it, so the error repeats until you `seek` past it.
 
 The [Processor](processing.md#deserializers) has no such loop, so it fails only that message through `on_error`.
+
+## Compression codecs
+
+A consumer decodes fetched batches with `Compression.default`, the process-wide registry (`none` and `gzip` are built
+in; register others with `Compression.register`). To give one consumer its own codecs, pass a registry:
+
+```ruby
+registry = Async::Kafka::Compression::Registry.new.register(:zstd, id: 4, codec: MyZstd)
+consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", compression_registry: registry)
+```
+
+The registry replaces the default one for that consumer (it starts with `none` and `gzip` only). A batch whose codec
+is not in it raises `RecordDecodeError`, see "Errors from poll".
 
 ## Closing
 

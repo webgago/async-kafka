@@ -21,6 +21,10 @@ to earlier unpublished drafts, not to a released version.
   (`Admin::GroupInfo`, `GroupDescription`, `GroupMember`, `ConfigEntry`). Group requests go to the group's
   coordinator (FindCoordinator, looked up again when it moves), `list_groups` asks every broker. The
   `DescribeGroups`, `ListGroups` and `DeleteGroups` messages are now generated (Kafka 4.0.0).
+- Consumer: `compression_registry:` option, a per-consumer codec registry for decoding fetched batches (default
+  `Compression.default`). Backlog B-08.
+- Consumer: `lag`, `total_lag` (end offset minus position, per partition and summed) and `fetched_lag` (no I/O).
+  `ProcessorStats` has a new `lag` field. Backlog B-06 (client metrics in general are still not built).
 
 ### Changed
 

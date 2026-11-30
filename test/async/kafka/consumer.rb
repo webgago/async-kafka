@@ -246,11 +246,29 @@ describe "Async::Kafka::Consumer" do
       end
     end
 
+    it "decodes a codec only the consumer's own compression_registry knows" do
+      registry = CK::Compression::Registry.new.register(:custom, id: 7, codec: CK::Compression::None)
+      expect(CK::Compression.default.registered?(:custom)).to be == false
+      ct_run(compression_registry: registry) do |consumer, broker|
+        ct_log(broker).append(%w[a b], compression: :custom, registry: registry)
+        consumer.assign([TP["t", 0]])
+        expect(ct_values(ct_collect(consumer, 2))).to be == %w[a b]
+      end
+    end
+
+    it "rejects a compression_registry that is not a registry" do
+      Sync do
+        error = ct_outcome {CK::Consumer.new(bootstrap_servers: "127.0.0.1:1", **ct_options(compression_registry: :lz4))}
+        expect(error).to be_a(CK::ConfigError)
+        expect(error.message).to be(:include?, "compression_registry")
+      end
+    end
+
     it "raises a clear error from poll for an unregistered codec, after the records before it" do
       ct_run do |consumer, broker|
-        registry = CK::Compression::Registry.new.register(:lz4, id: 3, codec: CK::Compression::None)
+        registry = CK::Compression::Registry.new.register(:custom, id: 7, codec: CK::Compression::None)
         ct_log(broker).append(%w[a b])
-        ct_log(broker).append(%w[c], compression: :lz4, registry: registry)
+        ct_log(broker).append(%w[c], compression: :custom, registry: registry)
         ct_log(broker, "t", 1).append(%w[x y])
         consumer.assign([TP["t", 0], TP["t", 1]])
         records = []
@@ -265,7 +283,7 @@ describe "Async::Kafka::Consumer" do
         end
         expect(error).to be_a(CK::RecordDecodeError)
         expect(error.message).to be(:include?, "t-0 at offset 2")
-        expect(error.message).to be(:include?, "lz4")
+        expect(error.message).to be(:include?, "codec id 7")
         expect(error.topic).to be == "t"
         expect(error.partition).to be == 0
         records.concat(ct_collect(consumer, 4 - records.size, seconds: 1))

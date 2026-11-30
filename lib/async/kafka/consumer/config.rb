@@ -68,6 +68,13 @@ module Async
           doc: "a broker that led none of the assigned partitions for this long gets its fetch fiber and connection released (they come back if it leads one again)"
         schema.option :api_timeout, default: 30, check: Validate::POSITIVE, unit: "seconds", java: "default.api.timeout.ms",
           doc: "how long beginning_offsets & co. keep retrying retriable errors"
+        schema.option :compression_registry, default: nil, nullable: true, unit: "Compression::Registry",
+          doc: "the codecs used to decompress fetched batches (default: `Compression.default`, the process-wide registry); a consumer with its own registry needs no global registration",
+          check: ->(name, value) {
+            unless value.respond_to?(:codec_for)
+              raise ConfigError, "#{name} must be a Compression::Registry (got #{value.inspect})"
+            end
+          }
         schema.option :client_id, default: "async-kafka-consumer", unit: "string", java: "client.id",
           doc: "sent to the brokers in every request"
         schema.option :group_id, nullable: true, unit: "string", java: "group.id", section: "Groups",
@@ -126,7 +133,7 @@ module Async
         def settings(options)
           options => {isolation_level:, auto_offset_reset:, fetch_min_bytes:, fetch_max_wait:, fetch_max_bytes:,
             max_partition_fetch_bytes:, max_buffered_bytes:, max_buffered_records:, request_timeout:, retry_backoff:,
-            retry_backoff_max:, metadata_wait:, api_timeout:, connections_max_idle:}
+            retry_backoff_max:, metadata_wait:, api_timeout:, connections_max_idle:, compression_registry:}
           if fetch_max_wait >= request_timeout
             raise ConfigError, "fetch_max_wait (#{fetch_max_wait}) must be shorter than request_timeout (#{request_timeout})"
           end
@@ -135,7 +142,8 @@ module Async
             max_partition_fetch_bytes: max_partition_fetch_bytes, max_buffered_bytes: max_buffered_bytes,
             max_buffered_records: max_buffered_records, request_timeout: request_timeout,
             retry_backoff: retry_backoff, retry_backoff_max: retry_backoff_max, metadata_wait: metadata_wait,
-            api_timeout: api_timeout, runtime: Runtime.from(options), connections_max_idle: connections_max_idle)
+            api_timeout: api_timeout, runtime: Runtime.from(options), connections_max_idle: connections_max_idle,
+            compression_registry: compression_registry || Compression.default)
         end
 
         # nil without a group_id (then no group option is validated, but group_instance_id is refused).

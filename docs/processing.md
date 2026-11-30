@@ -165,8 +165,13 @@ Your `on_assigned:`, `on_revoked:` and `on_lost:` callbacks run after the proces
 ## Statistics
 
 `processor.stats` returns a `ProcessorStats` with these fields: `delivered`, `processed`, `failed`, `skipped`,
-`in_flight`, `queued`, `commits`, `stale_commits`, `committed_offsets`, `watermarks`, `paused` and `assigned`. It is meant
+`in_flight`, `queued`, `commits`, `stale_commits`, `committed_offsets`, `watermarks`, `paused`, `assigned` and `lag`. It is meant
 for tests and operators.
+
+`lag` is a Hash `{TopicPartition => offsets behind}` from `Consumer#fetched_lag`: the high watermark of the partition's
+last Fetch response minus the consumer's position, with no request to the broker. It is as old as that response, it
+leaves out a partition that was never fetched, and it is `{}` once the processor has shut down and revoked its
+partitions. For an exact figure call `consumer.lag` on a consumer you own (see [Consumer](consumer.md#lag)).
 
 ## Testing a handler
 

@@ -99,6 +99,8 @@ module Async
       #                             an estimate: key + value + headers + 128 per record.
       #                             A fetched chunk's bytes count until all its records were returned
       # request_timeout::           seconds for non-fetch requests (ListOffsets)
+      # compression_registry::      a Compression::Registry used to decompress fetched batches (default:
+      #                             Compression.default)
       # api_timeout::               seconds `beginning_offsets` & co. keep retrying retriable errors
       # retry_backoff, retry_backoff_max::  jittered exponential backoff of failed fetches and lookups
       # metadata_wait::             seconds a partition may stay without a leader (or its topic be unknown) before
@@ -398,6 +400,34 @@ module Async
           end
         end
       end
+
+      # {TopicPartition => lag}: how many offsets the consumer is behind, `end_offsets - position`, for the given
+      # partitions (default: the assignment). Asks the brokers, like `end_offsets`, so it blocks the calling fiber.
+      # * Paused partitions are included: pausing neither moves the position nor the end offset, so their lag grows.
+      # * A partition that is not assigned raises NotAssignedError (it has no position); an empty list gives {}.
+      # * A partition without a position yet has it looked up first, as `position` does (NoOffsetError with
+      #   auto_offset_reset: :none).
+      # * An empty log is 0 (end offset 0, position 0); a position beyond the end (a `seek` past it) is also 0.
+      # * Under :read_committed the end offset is the last stable offset, so the lag excludes open transactions.
+      # * Control records (transaction markers) and compacted-away offsets count: the lag is in offsets, not in
+      #   records you will still receive.
+      def lag(partitions = nil)
+        check_open!
+        tps = partitions.nil? ? assignment : normalize_all(partitions)
+        return {} if tps.empty?
+        positions = tps.to_h {|tp| [tp, position(tp)]}
+        ends = end_offsets(tps)
+        tps.to_h {|tp| [tp, [ends.fetch(tp) - positions.fetch(tp), 0].max]}
+      end
+
+      # The sum of `lag` (same arguments and rules): 0 without partitions.
+      def total_lag(partitions = nil) = lag(partitions).values.sum
+
+      # Like `lag` but without I/O: the high watermark of each partition's last Fetch response minus its position,
+      # for the partitions that have both (a partition never fetched, or without a position, is left out). It is as
+      # old as that response (stale for a paused partition) and uses the high watermark even under :read_committed.
+      # This is what `Processor#stats` reports; it works after close too (then usually {}).
+      def fetched_lag = @fetcher.fetched_lag
 
       # {TopicPartition => offset} of the first available offset / the offset after the last record (the
       # last stable offset under :read_committed). Leader-routed, retried like fetches; raises when a partition

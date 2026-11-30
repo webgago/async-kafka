@@ -17,7 +17,8 @@ module Async
       # Tunables of the fetch/buffer layer (the Consumer facade validates and builds it).
       Settings = Data.define(:read_committed, :auto_offset_reset, :fetch_min_bytes, :fetch_max_wait,
         :fetch_max_bytes, :max_partition_fetch_bytes, :max_buffered_bytes, :max_buffered_records, :request_timeout,
-        :retry_backoff, :retry_backoff_max, :metadata_wait, :api_timeout, :runtime, :connections_max_idle) do
+        :retry_backoff, :retry_backoff_max, :metadata_wait, :api_timeout, :runtime, :connections_max_idle,
+        :compression_registry) do
         def clock = runtime.clock
         def random = runtime.random
         def logger = runtime.logger
@@ -158,6 +159,14 @@ module Async
 
         # {tp => next offset to be delivered} for partitions whose position is known.
         def snapshot = @positions.snapshot
+
+        # {tp => max(high watermark of the last Fetch response - position, 0)} for the partitions that have both (no I/O).
+        def fetched_lag
+          @positions.states.each_with_object({}) do |state, acc|
+            next unless state.position && state.high_watermark
+            acc[state.tp] = [state.high_watermark - state.position, 0].max
+          end
+        end
 
         # The position, resolving it (ListOffsets per auto_offset_reset) when it is not known yet.
         def position(tp)
@@ -345,7 +354,7 @@ module Async
         def accept(state, entry, data)
           parsed = FetchParser.parse(topic: state.topic, partition: state.partition, fetch_offset: entry.offset,
             data: data.records, read_committed: @settings.read_committed, aborted: data.aborted_transactions,
-            registry: Compression.default)
+            registry: @settings.compression_registry)
           state.high_watermark = data.high_watermark
           if parsed.batches.zero? && parsed.partial
             return grow_fetch_size(state, entry, parsed)
