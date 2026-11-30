@@ -1138,6 +1138,19 @@ describe "Async::Kafka::Admin" do
       end
     end
 
+    it "cuts a slow attempt off when the budget ends, instead of waiting for the broker" do
+      FakeBroker.run(topics: {}) do |broker|
+        broker.directory.add_group("g", coordinator: 1)
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options(request_timeout: 20, **AD_FAST)) do |admin|
+          broker.on(15) {FakeBroker::Hang.new}
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          error = pt_outcome {admin.describe_group("g", timeout: 0.3)}
+          expect(error).to be_a(PK::Deadline::Exceeded)
+          expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2.0
+        end
+      end
+    end
+
     it "rejects a timeout that is not a positive number before sending anything" do
       ad_run(topics: {"orders" => 1}) do |admin, broker|
         [0, -1, "5", :x].each do |timeout|

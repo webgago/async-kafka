@@ -647,7 +647,8 @@ module Async
       # request_timeout, or what is left of the budget when that is less, so a call never outlives its budget by a
       # whole request). `idempotent: false` repeats a request that may have been applied (a connection failed after the
       # send) never. `on_retry` is called as (error, attempt, delay) before each pause. An error that is not retried is
-      # raised as it is; when the budget is spent Deadline::Exceeded is raised with the last error as its cause.
+      # raised as it is; when the budget is spent (an attempt in flight is cut off at that moment) Deadline::Exceeded is raised
+      # with the last error as its cause.
       def retrying(what, budget, idempotent: true, on_retry: nil, &block)
         clock = @coordinator_settings.clock
         classify = ->(error, _attempt) {retriable_error?(error, idempotent) ? :retry : :raise}
@@ -656,8 +657,14 @@ module Async
           raise Deadline::Exceeded.new("#{what} did not complete within #{budget.seconds}s#{reason}"), cause: last_error
         end
         Retry.until_deadline(budget.deadline, backoff: @backoff, classify: classify, timeout: exhausted, on_retry: on_retry,
-          clock: clock) do |attempt|
-          block.call(attempt, [@request_timeout, time_left(budget)].min)
+          clock: clock) do |attempt, last_error|
+          # The whole attempt (metadata, dial, request) is cut off when the budget ends, whatever the transport's own
+          # timeouts (request_timeout plus its overhead) would allow; the loop then reports the budget as spent.
+          Deadline.within(time_left(budget), "#{what} did not complete within #{budget.seconds}s") do
+            block.call(attempt, [@request_timeout, time_left(budget)].min)
+          end
+        rescue Deadline::Exceeded => cut
+          raise Retry::Again.new(last_error || cut)
         end
       end
 

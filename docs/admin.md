@@ -201,7 +201,8 @@ calls that are safe to repeat: the reads (`topics`, `list_groups`, `describe_gro
 Any other error is raised at once: a non-retriable broker answer for the resource (TOPIC_ALREADY_EXISTS,
 INVALID_CONFIG, GROUP_ID_NOT_FOUND, authorization errors, ...), `UnsupportedVersionError`, `ConfigError`.
 
-When the budget runs out the call raises `Deadline::Exceeded` (a `ConnectionError` and `TimeoutError`) whose message
+The budget is a hard limit: an attempt that is still waiting for a broker when it ends is cut off, so a call never
+runs much longer than `timeout:`. When the budget runs out the call raises `Deadline::Exceeded` (a `ConnectionError` and `TimeoutError`) whose message
 names the call and whose `cause` is the last error, so `error.cause` tells you why it kept failing.
 
 The requests that cover several partitions (`alter_group_offsets`, `delete_group_offsets`) are answered per partition.
