@@ -178,11 +178,14 @@ broker may refuse an authorization id that differs from the token's principal.
 same. Its message names a TLS/plaintext mismatch as one possible cause. `Async::Kafka::SecurityProtocolMismatchError`
 (a `ConnectionError`, not retriable, not transient: producer, consumer and Admin raise it at once instead of retrying)
 is raised only on positive evidence: a plaintext client receiving what looks like a TLS record, a TLS handshake that
-fails with a non-TLS answer ("wrong version number", an HTTP reply), or the same address closing before the first
-response on at least 5 fresh connections in a row spread over at least 10 seconds (the count is kept per cluster and
-reset by any connection that gets an answer; the span keeps a restarting broker behind a port forward, which accepts and
-drops dials for a few seconds, from being taken for a mismatch). So a real mismatch against a listener that just drops
-the connection surfaces about 10 seconds in; until then each attempt fails with the retriable error and its hint. A TLS 1.3 broker that rejects the client certificate does so after
+fails with a non-TLS answer ("wrong version number", an HTTP reply), or, for a listener that just drops the
+connection, a probe: on the second early close in a row to the same address (the count is kept per cluster and reset by
+any connection that gets an answer) the client tries the other protocol once on a throwaway connection (a plaintext
+Kafka exchange for a TLS client, a TLS handshake that does not check the certificate for a plaintext one), and a
+listener that answers it proves the mismatch. A broker that is restarting or unreachable answers neither, however
+long it takes, so it stays retriable (the call fails with its own timeout and the hint in the last error). A real
+mismatch therefore surfaces on the second dial.
+A TLS 1.3 broker that rejects the client certificate does so after
 the handshake, with a certificate alert (`certificate required`, `bad certificate`, ...): while the connection is
 being set up that is raised as a non-retriable `Async::Kafka::TlsError` naming the client certificate, for every caller
 of that connection attempt and for later ones. An early EOF or reset right after the handshake follows the rule above

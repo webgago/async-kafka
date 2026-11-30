@@ -288,14 +288,13 @@ describe "Async::Kafka TLS" do
   it "reports a security protocol mismatch for a TLS client against a plaintext listener" do
     FakeBroker.run(topics: {"a" => 1}) do |broker|
       # A listener that just drops the ClientHello looks like a restart on the first dial (transient, with the
-      # hint); the same address doing it on 3 fresh connections in a row is the mismatch verdict.
-      tracker = AKS::Connection::EarlyCloseTracker.new(threshold: 3, min_span: 0.05)
+      # hint); on the second close in a row a plaintext probe shows the listener is plaintext: the mismatch verdict.
+      tracker = AKS::Connection::EarlyCloseTracker.new
       started = sec_now
       first = sec_outcome {sec_connection(broker, security: sec_tls, early_closes: tracker).connect}
       expect(first).to be_a(AKS::ConnectionClosedError)
       expect(first).not.to be_a(AKS::SecurityProtocolMismatchError)
-      sleep 0.06
-      error = 2.times.map {sec_outcome {sec_connection(broker, security: sec_tls, early_closes: tracker).connect}}.last
+      error = sec_outcome {sec_connection(broker, security: sec_tls, early_closes: tracker).connect}
       expect(error).to be_a(AKS::SecurityProtocolMismatchError)
       expect(error.message).to be(:include?, "security_protocol")
       expect(sec_now - started).to be < 2
@@ -304,10 +303,9 @@ describe "Async::Kafka TLS" do
 
   it "reports a security protocol mismatch for a plaintext client against a TLS listener" do
     tls_broker do |broker|
-      tracker = AKS::Connection::EarlyCloseTracker.new(threshold: 3, min_span: 0.05)
+      tracker = AKS::Connection::EarlyCloseTracker.new
       started = sec_now
-      errors = 3.times.map do
-        sleep 0.03
+      errors = 2.times.map do
         sec_outcome {AKS::Connection.new("127.0.0.1", broker.port, connect_timeout: 3, early_closes: tracker).connect}
       end
       expect(errors.first).to be_a(AKS::ConnectionClosedError) # a lone close is transient, a TLS alert would be conclusive

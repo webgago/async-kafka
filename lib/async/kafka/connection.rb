@@ -46,31 +46,25 @@ module Async
       end
 
       # Counts, per address, the connections that were closed by the peer before the first response frame, in a
-      # row (a successful first response resets the count). `threshold` such closes spread over at least `min_span`
-      # seconds, each within `window` seconds of the previous one, are taken as a listener of the other protocol
-      # kind (TLS vs plaintext) rather than a restart. The span matters: a restarting broker behind a port
-      # forward, a proxy flap or a replaced pod accepts and drops dials for several seconds, a back-to-back burst
-      # of dials proves nothing; a mismatch never recovers, so waiting ~10 s costs only latency. One per Cluster
-      # (tests tune the accessors).
+      # row (a successful first response resets the count; a close more than `window` seconds after the previous
+      # one starts a new streak). It only decides WHEN to look for evidence (see Connection#early_close): a streak
+      # alone proves nothing, as a restarting broker behind a port forward drops dials for as long as it is down.
+      # One per Cluster.
       class EarlyCloseTracker
-        attr_accessor :threshold, :min_span, :window
+        attr_accessor :window
 
-        def initialize(threshold: 5, min_span: 10, window: 30)
-          @threshold = threshold
-          @min_span = min_span
+        def initialize(window: 30)
           @window = window
           @streaks = {}
         end
 
-        # Records a close at `now`; returns [closes in the streak, seconds since its first close].
+        # Records a close at `now`; returns the number of closes in the current streak (1 for the first).
         def record(address, now)
-          count, first, last = @streaks[address]
-          count, first = 0, now if count.nil? || now - last > @window
-          @streaks[address] = [count + 1, first, now]
-          [count + 1, now - first]
+          count, last = @streaks[address]
+          count = 0 if count.nil? || now - last > @window
+          @streaks[address] = [count + 1, now]
+          count + 1
         end
-
-        def mismatch?(count, span) = count >= @threshold && span >= @min_span
 
         def reset(address) = @streaks.delete(address)
       end
@@ -82,6 +76,16 @@ module Async
       Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot, :write_started, :on_write,
         :bytes_in)
       private_constant :Pending
+
+      # Swallows the probe's "verification is disabled" warning.
+      SILENT_LOGGER = Object.new.tap do |logger|
+        %i[debug info warn error].each {|level| logger.define_singleton_method(level) {|*, &| nil}}
+      end.freeze
+      private_constant :SILENT_LOGGER
+
+      # Early closes in a row after which the other protocol is probed, and then how often (see #early_close).
+      PROBE_AFTER = 2
+      PROBE_EVERY = 10
 
       # Re-authenticate after this fraction of the session lifetime (a random point in the range, as franz-go does).
       REAUTH_FRACTION = (0.85..0.95)
@@ -254,15 +258,38 @@ module Async
       end
 
       # The error for a peer that closed before answering (during version negotiation or the TLS handshake).
+      # Retriable ConnectionClosedError, unless there is positive evidence of a protocol mismatch. A close alone is
+      # none (a restart looks the same, for however long it lasts), so from the second early close in a row the
+      # connection checks it: the other protocol is tried once on a throwaway connection, and a listener that
+      # answers it (a plaintext Kafka listener for a TLS client, a TLS handshake for a plaintext client) is the
+      # proof. A broker that is restarting or unreachable answers neither, so it stays retriable.
       def early_close(error)
-        count, span = @early_closes.record(address, @runtime.now)
+        count = @early_closes.record(address, @runtime.now)
         text = mismatch_text(error)
-        if @early_closes.mismatch?(count, span)
-          SecurityProtocolMismatchError.new("#{text} (#{count} connections to #{address} in a row, over #{span.round}s, " \
-            "closed before answering: this is not a restart)", host: @host, port: @port)
+        if count >= PROBE_AFTER && (count == PROBE_AFTER || (count % PROBE_EVERY).zero?) && other_protocol_answers?
+          SecurityProtocolMismatchError.new("#{text} (a #{@security&.tls? ? "plaintext" : "TLS"} connection to " \
+            "#{address} succeeds, so the listener is of the other kind)", host: @host, port: @port)
         else
           ConnectionClosedError.new(text, host: @host, port: @port, request_sent: false)
         end
+      end
+
+      # Whether #address speaks the protocol we are NOT configured for: a plaintext ApiVersions exchange for a
+      # TLS client, a completed TLS handshake (certificate not checked) for a plaintext one. Never raises.
+      def other_protocol_answers?
+        if @security&.tls?
+          Connection.new(@host, @port, connect_timeout: @connect_timeout, request_timeout_overhead: 2,
+            runtime: @runtime, early_closes: EarlyCloseTracker.new).tap(&:connect).close
+        else
+          tls = Security.new(protocol: :ssl, ssl: {verify: false, hostname_verification: false}, logger: SILENT_LOGGER)
+          io = Async::Task.current.with_timeout(@connect_timeout, DeadlineExceeded) do
+            tls.socket_factory.call(@host, @port, connect_timeout: @connect_timeout)
+          end
+          close_quietly(io)
+        end
+        true
+      rescue StandardError, DeadlineExceeded
+        false
       end
 
       def mismatch_text(error)
