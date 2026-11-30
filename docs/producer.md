@@ -354,7 +354,9 @@ treat SIGTERM (and SIGHUP and the other signals Ruby raises as `SignalException`
 are cancelled once, the library's fibers keep running until the clients are closed, and a client still open when its
 task is gone is closed (and flushed) by the library. This is a hook on the scheduler of the reactor that holds a client,
 not a trap: the library never installs a signal handler, and an application that does trap keeps working the same way.
-It applies to a reactor in which a client was created; the reactor ends with the original signal afterwards.
+It applies to a reactor in which a client was created; the reactor ends with the original signal afterwards. The hook relies on
+internals of `Async::Scheduler` (gemspec `async ~> 2.46`); the library checks them once, and with an async that differs it logs
+one warning ("graceful shutdown on SIGTERM disabled") and keeps async's default behaviour, so a trap is then needed again.
 
 If you prefer to stop on your own terms, trapping still works: trap the signal, leave your loop and call `close`
 yourself (a trap handler may only set a flag):

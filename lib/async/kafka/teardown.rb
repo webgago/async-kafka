@@ -86,7 +86,13 @@ module Async
       # Mixed into the scheduler of a reactor that holds a client (see the module comment).
       module Hook
         def scheduler_close(error = $!)
-          Teardown.stop_gracefully(self, error) if Teardown.default_signal?(error)
+          begin
+            Teardown.stop_gracefully(self, error) if Teardown.default_signal?(error)
+          rescue SignalException
+            Kernel.raise # a second signal: out of the graceful phase at once (async closes the scheduler below)
+          rescue Exception => e # rubocop:disable Lint/RescueException
+            Teardown.warn_failed_hook(e) # whatever happens, the scheduler must still close
+          end
         ensure
           super()
         end
@@ -118,10 +124,49 @@ module Async
         scheduler.run
       end
 
+      @compatibility = {}
+      @compatibility_lock = Mutex.new
+
+      # nil when `scheduler_class` has the methods and parameter shapes the hook relies on (checked once per class and
+      # remembered), else a String saying what is missing. The warning for an unsupported async is logged once.
+      def self.incompatibility(scheduler_class = Async::Scheduler)
+        @compatibility_lock.synchronize do
+          return @compatibility[scheduler_class] if @compatibility.key?(scheduler_class)
+          reason = check(scheduler_class)
+          if reason
+            version = defined?(Async::VERSION) ? Async::VERSION : "unknown"
+            Runtime::LOGGER.warn(self, "graceful shutdown on SIGTERM disabled: unsupported async version #{version} (#{reason})")
+          end
+          @compatibility[scheduler_class] = reason
+        end
+      end
+
+      def self.check(scheduler_class)
+        return "Async::Cancel is missing" unless defined?(Async::Cancel)
+        {scheduler_close: :optional_positional, cancel: :cause, stop: :cause}.each do |name, need|
+          return "Scheduler##{name} is missing" unless scheduler_class.method_defined?(name)
+          parameters = scheduler_class.instance_method(name).parameters
+          ok = case need
+          when :cause then parameters.any? {|type, key| (%i[key keyreq].include?(type) && key == :cause) || type == :keyrest}
+          else parameters.empty? || parameters.any? {|type, _| %i[opt rest].include?(type)}
+          end
+          return "Scheduler##{name} has an unexpected signature #{parameters.inspect}" unless ok
+        end
+        %i[children run closed?].each do |name|
+          return "Scheduler##{name} is missing" unless scheduler_class.method_defined?(name)
+        end
+        nil
+      end
+
+      def self.warn_failed_hook(error)
+        Runtime::LOGGER.warn(self, "graceful shutdown after a signal failed", error)
+      end
+
       # Called by the constructors of Producer, Consumer and Admin (inside their reactor) once they are complete.
       def self.watch(client, owner)
         scheduler = Fiber.scheduler
         return unless scheduler.is_a?(Async::Scheduler)
+        return if incompatibility(scheduler.class)
         state = scheduler.instance_variable_get(:@async_kafka_teardown)
         state ||= scheduler.instance_variable_set(:@async_kafka_teardown, State.new(scheduler))
         state.add(client, owner)

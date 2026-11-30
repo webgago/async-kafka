@@ -259,4 +259,48 @@ describe "Clients when a signal ends the reactor (default signal handling, no tr
       end
     end
   end
+
+  with "the async compatibility guard" do
+    it "accepts the installed async" do
+      expect(Async::Kafka::Teardown.incompatibility).to be == nil
+    end
+
+    it "does not extend the scheduler, warns once and lets a client work and close when the signatures differ" do
+      incompatible = Class.new(Async::Scheduler) do
+        def cancel(later = false) = super(later)
+      end
+      Async::Kafka::Teardown.instance_variable_get(:@compatibility).delete(incompatible)
+      warnings = []
+      logger = Object.new
+      logger.define_singleton_method(:warn) {|*args| warnings << args.map(&:to_s).join(" ")}
+      original = Async::Kafka::Runtime::LOGGER
+      Async::Kafka::Runtime.send(:remove_const, :LOGGER)
+      Async::Kafka::Runtime.const_set(:LOGGER, logger)
+      begin
+        2.times {expect(Async::Kafka::Teardown.incompatibility(incompatible)).to be_a(String)}
+      ensure
+        Async::Kafka::Runtime.send(:remove_const, :LOGGER)
+        Async::Kafka::Runtime.const_set(:LOGGER, original)
+      end
+      expect(warnings.size).to be == 1
+      expect(warnings.first).to be(:include?, "graceful shutdown on SIGTERM disabled: unsupported async version")
+    end
+
+    it "leaves the scheduler alone and the client working when the check fails" do
+      Async::Kafka::Teardown.instance_variable_get(:@compatibility)[Async::Reactor] = "stubbed"
+      begin
+        with_broker do |fake|
+          Sync do
+            producer = PK::Producer.new(**producer_options(fake, linger: 0.01))
+            producer.produce("t", "v", partition: 0).wait(timeout: 5)
+            producer.close
+            expect(Fiber.scheduler.singleton_class.include?(Async::Kafka::Teardown::Hook)).to be == false
+          end
+          expect(values(fake)).to be == ["v"]
+        end
+      ensure
+        Async::Kafka::Teardown.instance_variable_get(:@compatibility).delete(Async::Reactor)
+      end
+    end
+  end
 end
