@@ -74,6 +74,40 @@ protocol type. A group that does not exist raises `Errors::GroupIdNotFound` (the
 that broker answers NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE or COORDINATOR_LOAD_IN_PROGRESS the admin looks the
 coordinator up again and retries (3 attempts, with `retry_backoff`), so a group that moves does not fail the call.
 
+## Group offsets
+
+```ruby
+admin.list_group_offsets("billing")
+# => {#<data TopicPartition topic="orders", partition=0> => #<data Async::Kafka::Admin::CommittedOffset offset=42, leader_epoch=3, metadata="">, ...}
+admin.list_group_offsets("billing", partitions: [["orders", 0]])   # only these
+
+admin.alter_group_offsets("billing", {["orders", 0] => 0, ["orders", 1] => 100})   # => nil
+admin.reset_group_offsets("billing", "orders", to: :earliest)   # or :latest, or a Time; returns {TopicPartition => offset}
+admin.delete_group_offsets("billing", [["orders", 2]])          # => nil
+```
+
+`list_group_offsets` returns the committed offsets sorted by topic and partition (the offset is the next one the group
+reads). Without `partitions:` it lists every partition the group has an offset for; a partition without one is left
+out. It works while the group is running.
+
+`alter_group_offsets`, `reset_group_offsets` and `delete_group_offsets` change what the group reads next, so they
+are for a group with no running consumers:
+
+- `alter_group_offsets` (and `reset_group_offsets`, which is built on it) commits with generation -1 and no member id.
+  The broker refuses that for a group that has members and the call raises `Errors::UnknownMemberId` (or
+  `Errors::IllegalGeneration`) with a message saying to stop the consumers first. A group that does not exist is created.
+  `reset_group_offsets` looks the offsets up with ListOffsets for every partition of the topic. For a `Time` it takes the
+  first record at or after it, and the end of the partition when there is none.
+- `delete_group_offsets` removes the committed offsets (the group then starts from its `auto_offset_reset`). Partitions
+  of a topic that a running member of the group is subscribed to fail with `Errors::GroupSubscribedToTopic`; an unknown
+  group raises `Errors::GroupIdNotFound`.
+
+The broker answers per partition. When some partitions fail, the call raises the first error after the others were
+applied, and its message names every partition that failed. Arguments are checked first: a non-empty group id,
+partitions as `TopicPartition` or `["topic", n]`, offsets that are non-negative Integers (`ConfigError` otherwise).
+`delete_group_offsets` needs a broker with OffsetDelete (Kafka 2.4 and later). Like the other group calls these go to
+the group's coordinator and look it up again when it moves.
+
 ## Reading configs
 
 ```ruby

@@ -53,6 +53,8 @@ require_relative "delete_groups_request"
 require_relative "delete_groups_response"
 require_relative "incremental_alter_configs_request"
 require_relative "incremental_alter_configs_response"
+require_relative "offset_delete_request"
+require_relative "offset_delete_response"
 
 module Async
   module Kafka
@@ -82,7 +84,8 @@ module Async
           36 => {name: "SaslAuthenticate", request: SaslAuthenticateRequest, response: SaslAuthenticateResponse}.freeze,
           37 => {name: "CreatePartitions", request: CreatePartitionsRequest, response: CreatePartitionsResponse}.freeze,
           42 => {name: "DeleteGroups", request: DeleteGroupsRequest, response: DeleteGroupsResponse}.freeze,
-          44 => {name: "IncrementalAlterConfigs", request: IncrementalAlterConfigsRequest, response: IncrementalAlterConfigsResponse}.freeze
+          44 => {name: "IncrementalAlterConfigs", request: IncrementalAlterConfigsRequest, response: IncrementalAlterConfigsResponse}.freeze,
+          47 => {name: "OffsetDelete", request: OffsetDeleteRequest, response: OffsetDeleteResponse}.freeze
         }.freeze
       end
     end

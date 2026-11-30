@@ -15,6 +15,7 @@ describe "Async::Kafka::ClientVersions" do
     expect(AKV::ClientVersions.range(42)).to be == (0..2) # DeleteGroups
     expect(AKV::ClientVersions.range(37)).to be == (0..3) # CreatePartitions
     expect(AKV::ClientVersions.range(44)).to be == (0..1) # IncrementalAlterConfigs
+    expect(AKV::ClientVersions.range(47)).to be == (0..0) # OffsetDelete
   end
 
   it "has a preferred maximum for every generated API, never above what is generated" do
