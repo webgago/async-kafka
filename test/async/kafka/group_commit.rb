@@ -441,7 +441,7 @@ describe "Async::Kafka::Consumer groups: offsets" do
       def open_gate = (@open = true; @gate.signal)
       def error_seen(code) = (@node = nil if code == 16)
 
-      def ensure!(deadline: nil)
+      def ensure!(deadline: nil, abandon: nil)
         return @node if @node
         if @flight
           @waiting += 1
