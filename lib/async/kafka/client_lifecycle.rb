@@ -72,7 +72,8 @@ module Async
       # Checks the reactor and the `bootstrap_servers:` / `cluster:` exclusivity (with neither given,
       # ENV["KAFKA_BOOTSTRAP_SERVERS"] supplies the servers), splits `options` into the
       # client's own (declared in `schema`) and the Cluster's, validates the own ones, and takes the given cluster
-      # or builds one the client then owns (Cluster options given together with `cluster:` are ignored, as before). `forward` names the own options that the new Cluster gets as well
+      # or builds one the client then owns (Cluster options given together with `cluster:` are ignored, with one
+      # warning naming them, see warn_ignored_cluster_options). `forward` names the own options that the new Cluster gets as well
       # (client_id: ...); `unchecked` names own options that are filled in but not validated. Returns the resolved own options (every name of `schema`, defaults filled in).
       # Raises ReactorRequiredError and ConfigError (conflicting arguments, unknown or invalid options, with a
       # "did you mean" hint for a misspelling).
@@ -91,8 +92,17 @@ module Async
         resolved = schema.resolve(own, unchecked: unchecked)
         @parent = Async::Task.current
         @owns_cluster = cluster.nil?
+        warn_ignored_cluster_options(name, cluster_options, resolved[:logger]) if cluster && !cluster_options.empty?
         @cluster = cluster || Cluster.new(bootstrap_servers: bootstrap_servers, **resolved.slice(*forward), **cluster_options)
         resolved
+      end
+
+      # One warning per client construction: the Cluster options passed together with `cluster:` have no effect, the
+      # shared cluster keeps the settings it was created with. Goes to the client's `logger:` (Console by default).
+      def warn_ignored_cluster_options(name, ignored, logger)
+        names = ignored.keys.map {|option| "#{option}:"}.join(", ")
+        (logger || Runtime::LOGGER).warn(self, "Async::Kafka::#{name}: ignoring #{names} because cluster: was given " \
+          "(the shared cluster keeps its own settings; pass these options to Cluster.new instead)")
       end
 
       # One transient fiber that calls the block once when the task that created the client is gone (see OwnerWatch).
