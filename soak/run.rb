@@ -33,9 +33,11 @@ CHURN_PREFIX = "soak-#{RUN}-churn-"
 # column => [absolute slack, percent of the first-quarter median] a series may grow by (last-quarter median minus
 # first-quarter median) before the run fails. Counts that must return to a baseline get a constant slack only: a
 # member's fetchers and connections are alive while it is in the group, so the sawtooth is a few units wide.
+# "tasks" counts finished Async::Task objects too (a closed connection keeps its finished reader task until its pool
+# slot is reused), so it gets a wider slack than "live_tasks", which counts only the running ones.
 LIMITS = {
   "heap_live_slots" => [0, 10], "old_objects" => [0, 10], "rss_kb" => [16384, 20],
-  "fds" => [8, 0], "connections" => [6, 0], "tasks" => [40, 0], "live_tasks" => [30, 0], "fibers" => [40, 0], "threads" => [2, 0],
+  "fds" => [8, 0], "connections" => [6, 0], "tasks" => [60, 0], "live_tasks" => [30, 0], "fibers" => [40, 0], "threads" => [2, 0],
   "ios" => [10, 0], "batches" => [20, 0], "buffers" => [20, 0], "producers" => [0, 0], "consumers" => [3, 0]
 }.freeze
 

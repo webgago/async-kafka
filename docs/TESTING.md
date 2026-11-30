@@ -144,7 +144,7 @@ container every few minutes.
 
 Every `SOAK_INTERVAL` seconds (10) after a full `GC.start` it samples RSS, `GC.stat` (live slots, old objects,
 allocated and freed totals), open file descriptors, the number of live instances of `Connection`, `Async::Task`,
-`Fiber`, `Thread`, `IO`, producer `Batch`, consumer `PartitionBuffer`, `Producer` and `Consumer` (one
+`Fiber`, `Thread`, `IO` (and, as `live_tasks`, only the unfinished tasks), producer `Batch`, consumer `PartitionBuffer`, `Producer` and `Consumer` (one
 `ObjectSpace.each_object` pass), and the workload counters (produced, delivered, processed, errors, storms, ...). The
 samples go to `SOAK_CSV` (`soak-samples.csv`).
 
@@ -152,11 +152,11 @@ Pass/fail looks only at the samples after the warm-up (`SOAK_WARMUP`, 20 % of th
 series it compares the median of the first quarter of those samples with the median of the last quarter (medians,
 because members joining and leaving put a sawtooth on every count) and fails the run when the last exceeds the first by
 more than the series' slack: memory-like series (`heap_live_slots`, `old_objects`: 10 %, `rss_kb`: 20 % plus 16 MB, because a broker outage leaves a malloc high-water mark of buffered batches behind, a step per restart and flat in between) by a
-percentage, counts that must return to a baseline (`fds`, `connections`, `tasks`, `fibers`, `threads`, `ios`, `batches`,
+percentage, counts that must return to a baseline (`fds`, `connections`, `tasks`, `live_tasks`, `fibers`, `threads`, `ios`, `batches`,
 `buffers`, `producers`, `consumers`) by a few units (the `LIMITS` table in `soak/run.rb`; `SOAK_SLACK_<COLUMN>` overrides
 one). The report also prints the least-squares slope per minute and the fitted growth of every series, and the 15
 largest object-count changes by class between the first and the last post-warm-up sample, which is where to start
-looking when a series fails (then add `ObjectSpace.trace_object_allocations` around the suspect class). A run in which
+looking when a series fails, together with the live tasks by annotation and the finished-but-still-referenced tasks (with the classes referencing a few of them) printed at the end (then add `ObjectSpace.trace_object_allocations` around the suspect class). A run in which
 nothing was delivered or processed fails too. `SOAK_NO_FAIL=1` reports without failing.
 
 CI: `.github/workflows/soak.yaml`, on `schedule` (nightly, 30 minutes) and `workflow_dispatch` (inputs

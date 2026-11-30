@@ -4,9 +4,6 @@ name: Soak
 # connection cuts; fails when memory, objects, connections or file descriptors keep growing after the warm-up. Never
 # runs on pull requests: nightly, or by hand with a duration (minutes).
 on:
-  # TEMPORARY: lets the branch be tested before the workflow exists on main (workflow_dispatch needs it there).
-  push:
-    branches: [leak-soak]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -54,7 +51,7 @@ jobs:
           exit 1
       - name: Soak
         run: |
-          minutes="${{ github.event.inputs.duration_minutes || (github.event_name == 'schedule' && '30' || '25') }}"
+          minutes="${{ github.event.inputs.duration_minutes || '30' }}"
           restart="${{ github.event.inputs.restart_every_minutes || '4' }}"
           export SOAK_DURATION=$((minutes * 60))
           if [ "$restart" -gt 0 ]; then
