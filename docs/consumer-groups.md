@@ -307,14 +307,71 @@ supports nor tests mixing the two in one live group.)
 Limits of phase 1 (no plan to hide them):
 
 - Client-side assignors (sticky, roundrobin, custom objects) do not apply; only the broker's `uniform` and `range`.
-- Pattern subscriptions (`subscribe([/orders.*/])`) are resolved client-side, as with the classic protocol: the member
-  matches the pattern against the cluster's topics every `metadata_max_age` and sends the topic *names* (it does not use
-  the server-side regex subscription of ConsumerGroupHeartbeat v1).
+- Pattern subscriptions are resolved by the broker when the pattern can be translated to its regex syntax, and by the
+  member otherwise; see [Regex subscriptions on the consumer protocol](#regex-subscriptions-on-the-consumer-protocol).
 - The `LeaveGroup` reason is not sent (the heartbeat has no such field; it is only logged).
 - Upgrading or downgrading a live group between the protocols is not supported.
 - Rack-aware assignment follows the broker's assignor; `client_rack` is sent as the member's rack.
-- `Admin` does not describe consumer-protocol groups beyond what DescribeGroups returns (ConsumerGroupDescribe is
-  generated but not used yet).
+- `Admin#describe_group` uses ConsumerGroupDescribe for these groups (Kafka 4.0 reports them Dead to DescribeGroups);
+  see [Admin](admin.md#consumer-groups).
+- The member sends `consumer.rebalance` (and, through the shared committer, `consumer.commit`) events like the classic
+  member; see [Instrumentation](#instrumentation-on-the-consumer-protocol).
+
+### Regex subscriptions on the consumer protocol
+
+With `group_protocol: :consumer` a Regexp in `subscribe` is sent to the broker in ConsumerGroupHeartbeat v1
+(`SubscribedTopicRegex`; Kafka 4.0.0 advertises v1) instead of being matched against the cluster's topics by the
+member. The broker compiles it with RE2/J, matches it against the whole topic name, and recomputes the group's
+assignment itself when matching topics appear or disappear. The member then sends no topic names for the pattern and
+does not poll metadata for it (`metadata_max_age` has no effect on the pattern).
+
+```ruby
+consumer.subscribe([/orders-.*/])          # one regex sent: ^(?:(?:orders-.*))$
+consumer.subscribe(["audit", /a\d/, /b.*/]) # names plus one regex, the patterns joined with |
+```
+
+The Ruby pattern is translated, never passed through. The translation accepts the subset whose meaning is the same in
+Ruby and RE2: literals, `.`, `^`, `$`, `|`, `( )` and `(?: )`, character classes (ranges, negation, `\d \w \s`,
+`[:alpha:]` style classes), the greedy and lazy quantifiers `* + ? {n} {n,} {n,m}` (up to 1000), escaped punctuation, and
+the option `i` (sent as `(?i:...)`). Several patterns are joined into one alternation. Everything else makes the member
+**resolve the pattern itself, as it does with the classic protocol**, and logs the reason once (a warning, naming the
+pattern): the options `m` and `x`, lookahead and lookbehind, atomic and named groups, inline flags (which
+`/#{other_regexp}/` produces), backreferences, possessive quantifiers, escapes such as `\A \z \b \h \p{..}`, a `{` that is
+not a quantifier, non-ASCII characters. If one pattern of a subscription cannot be translated, none of them is sent as a
+regex. The member also resolves on the client when the coordinator does not speak ConsumerGroupHeartbeat v1 (an info
+line), and when the broker answers INVALID_REGULAR_EXPRESSION for a translated regex (a warning; it then resolves for
+the rest of that subscription).
+
+How the two ways differ:
+
+- Internal topics: the client never matches `__consumer_offsets` and the like. The broker's regex is matched against
+  every topic it knows; on Kafka 4.0.0 `/.*/` assigned `__consumer_offsets` and `__transaction_state` partitions in a
+  check run by hand. Write patterns that cannot match them (for example `/orders-.*/`) when you use `.*`.
+- Timing: new and deleted topics are noticed on the broker's schedule, not every `metadata_max_age`; the integration
+  test (`test/integration/consumer_groups.rb`) allows a minute and a half and needed tens of seconds against 4.0.0.
+- Explicit names next to a pattern work as before (the broker subscribes to their union); a name stays subscribed even
+  when the topic does not exist yet.
+- Regex syntax: RE2/J instead of Ruby's. Only what the list above accepts is sent, so for those patterns the meaning is
+  the same on topic names (which are limited to ASCII letters, digits, `.`, `_` and `-`).
+- A pattern that matches nothing joins with no partitions and receives some when a topic that matches appears.
+
+### Instrumentation on the consumer protocol
+
+The member emits `consumer.rebalance.async_kafka` with the keys of the classic member (`group_id`, `phase`, `reason`,
+`generation`, `member_id`, `leader`, `cooperative`, `revoked`, `assigned`, `duration`; see [metrics](metrics.md)), plus
+the commit events of the shared committer. The values differ where the protocol does:
+
+- `generation` is the member epoch; `leader` is always false (the broker assigns); `cooperative` is always true.
+- A rebalance is one reconciliation of a new target assignment: `:revoked` (`revoked` = partitions given up, 0 if none,
+  after `on_revoked` and the commit), then `:assigned` (`assigned` = partitions owned afterwards, as with the classic
+  cooperative protocol). A target that changes nothing sends nothing.
+- `reason` is `:initial` for the first assignment after joining (and after an idle spell or `unsubscribe`), `:lost` for
+  the membership lost to fencing or UNKNOWN_MEMBER_ID (`:revoked` with the old epoch and the count `on_lost` got, then
+  `:assigned` once the member is back), and `:rebalance` otherwise.
+- `duration` runs from the first heartbeat of a join, from the loss, or from the start of the reconciliation.
+
+Heartbeat errors are logged and acted on (retry, lose the membership, fail the consumer) but are not events, as with the
+classic member.
 
 ## Things to know
 

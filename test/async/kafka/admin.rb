@@ -373,6 +373,90 @@ describe "Async::Kafka::Admin" do
       end
     end
 
+    describe "a group on the KIP-848 protocol" do
+      CGD = PK::Protocol::Messages::ConsumerGroupDescribeResponse unless defined?(CGD)
+
+      def ad_tps(topic, *partitions) = CGD::TopicPartitions.new(topic_id: "\x01".b * 16, topic_name: topic, partitions: partitions)
+
+      def ad_consumer_group(id = "kip", **fields)
+        members = [
+          CGD::Member.new(member_id: "m1", instance_id: "static-1", rack_id: "r1", member_epoch: 7, client_id: "c1", client_host: "/10.0.0.1",
+            subscribed_topic_names: %w[orders audit], subscribed_topic_regex: "", member_type: 1,
+            assignment: CGD::Assignment.new(topic_partitions: [ad_tps("orders", 1, 0)]),
+            target_assignment: CGD::Assignment.new(topic_partitions: [ad_tps("orders", 0), ad_tps("audit", 0)])),
+          CGD::Member.new(member_id: "m2", member_epoch: 6, client_id: "c2", client_host: "/10.0.0.2", subscribed_topic_names: [],
+            subscribed_topic_regex: "^(?:(?:ev.*))$", member_type: 0,
+            assignment: CGD::Assignment.new(topic_partitions: []), target_assignment: CGD::Assignment.new(topic_partitions: []))
+        ]
+        CGD::DescribedGroup.new(group_id: id, group_state: "Reconciling", group_epoch: 9, assignment_epoch: 8, assignor_name: "uniform",
+          members: members, **fields)
+      end
+
+      it "describes it with ConsumerGroupDescribe when DescribeGroups reports it Dead, with the extra fields" do
+        ad_run(topics: {}) do |admin, broker|
+          broker.directory.consumer_groups["kip"] = ad_consumer_group
+          group = admin.describe_group("kip")
+          expect(group).to be_a(PK::Admin::GroupDescription)
+          expect(group.group_id).to be == "kip"
+          expect(group.state).to be == "Reconciling"
+          expect(group.protocol_type).to be == "consumer"
+          expect(group.protocol).to be == "uniform"
+          expect(group.group_protocol).to be == :consumer
+          expect([group.group_epoch, group.assignment_epoch]).to be == [9, 8]
+          one, two = group.members
+          expect(one).to be_a(PK::Admin::GroupMember)
+          expect([one.member_id, one.group_instance_id, one.client_id, one.client_host]).to be == ["m1", "static-1", "c1", "/10.0.0.1"]
+          expect(one.assignment).to be == [PK::TopicPartition.new(topic: "orders", partition: 0), PK::TopicPartition.new(topic: "orders", partition: 1)]
+          expect(one.target_assignment).to be == [PK::TopicPartition.new(topic: "audit", partition: 0), PK::TopicPartition.new(topic: "orders", partition: 0)]
+          expect([one.member_epoch, one.rack_id, one.subscribed_topics, one.subscribed_topic_regex, one.classic_member]).to be ==
+            [7, "r1", %w[audit orders], nil, false]
+          expect([two.member_epoch, two.rack_id, two.subscribed_topics, two.subscribed_topic_regex, two.classic_member, two.assignment, two.target_assignment]).to be ==
+            [6, nil, [], "^(?:(?:ev.*))$", true, [], []]
+          expect(broker.requests_for(15).size).to be == 1
+          expect(broker.requests_for(69).map {|r| r.message.group_ids}).to be == [["kip"]]
+        end
+      end
+
+      it "leaves a classic group on DescribeGroups alone (no ConsumerGroupDescribe, classic fields only)" do
+        directory = FakeBroker::Directory.new({"orders" => 1})
+        directory.add_group("billing", members: [ad_member("m1", partitions: [["orders", 0]])])
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            group = admin.describe_group("billing")
+            expect(broker.requests_for(69)).to be(:empty?)
+            expect([group.group_protocol, group.group_epoch, group.assignment_epoch]).to be == [:classic, nil, nil]
+            member = group.members.first
+            expect([member.member_epoch, member.target_assignment, member.rack_id, member.subscribed_topics, member.subscribed_topic_regex, member.classic_member]).to be ==
+              [nil, nil, nil, nil, nil, nil]
+          end
+        end
+      end
+
+      it "still raises GroupIdNotFound for a group neither API knows" do
+        ad_run(topics: {}) do |admin, broker|
+          error = pt_outcome {admin.describe_group("ghost")}
+          expect(error).to be_a(PK::Errors::GroupIdNotFound)
+          expect(broker.requests_for(69).size).to be == 1
+        end
+      end
+
+      it "raises GroupIdNotFound when the broker does not speak ConsumerGroupDescribe" do
+        ranges = PK::Protocol::Messages::REGISTRY.reject {|key, _| key == 69}.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+        FakeBroker.run(topics: {}, ranges: ranges) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            expect(pt_outcome {admin.describe_group("ghost")}).to be_a(PK::Errors::GroupIdNotFound)
+          end
+        end
+      end
+
+      it "maps the group errors of ConsumerGroupDescribe to Errors classes" do
+        ad_run(topics: {}) do |admin, broker|
+          broker.directory.consumer_groups["kip"] = ad_consumer_group(error_code: 30, error_message: "no")
+          expect(pt_outcome {admin.describe_group("kip")}).to be_a(PK::Errors::GroupAuthorizationFailed)
+        end
+      end
+    end
+
     it "maps the broker's group errors to Errors classes" do
       ad_run(topics: {}) do |admin, broker|
         broker.on(15) do |request|

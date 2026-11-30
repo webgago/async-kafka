@@ -27,7 +27,8 @@ module Async
         # part 2), which bumps the epoch on every transaction and is not implemented.
         "AddPartitionsToTxn" => 3, "AddOffsetsToTxn" => 4, "EndTxn" => 4, "TxnOffsetCommit" => 4,
         # The next-generation consumer group protocol (KIP-848): ConsumerGroupHeartbeat v1 adds the regex
-        # subscription (not used yet); ConsumerGroupDescribe v1 is the newest generated.
+        # subscription (used when the pattern translates, see Consumer::Group::Re2Pattern); ConsumerGroupDescribe v1
+        # (member type) is the newest generated.
         "ConsumerGroupHeartbeat" => 1, "ConsumerGroupDescribe" => 1
       }.freeze
 

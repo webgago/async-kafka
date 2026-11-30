@@ -40,12 +40,26 @@ module Async
       GroupInfo = Data.define(:group_id, :protocol_type, :state)
 
       # One member of a described group. `assignment` is an Array of TopicPartition for a consumer group (empty while
-      # the member has none), nil for other protocol types or an assignment that cannot be read.
-      GroupMember = Data.define(:member_id, :group_instance_id, :client_id, :client_host, :assignment)
+      # the member has none), nil for other protocol types or an assignment that cannot be read. The remaining fields
+      # are filled for a group on the KIP-848 protocol (`group_protocol: :consumer`, ConsumerGroupDescribe) and nil
+      # for a classic group: `member_epoch`, `target_assignment` (what the broker wants the member to own; the
+      # difference to `assignment` is a rebalance in progress), `rack_id`, `subscribed_topics` (sorted names),
+      # `subscribed_topic_regex` (nil without a regex subscription) and `classic_member` (true for a member that joined
+      # with the classic protocol, false for one on the new protocol, nil when the broker does not say).
+      GroupMember = Data.define(:member_id, :group_instance_id, :client_id, :client_host, :assignment, :member_epoch,
+        :target_assignment, :rack_id, :subscribed_topics, :subscribed_topic_regex, :classic_member) do
+        def initialize(member_epoch: nil, target_assignment: nil, rack_id: nil, subscribed_topics: nil,
+          subscribed_topic_regex: nil, classic_member: nil, **fields) = super
+      end
 
-      # `describe_group` result: `protocol` is the partition assignment strategy ("range", ...) once the group has
-      # chosen one.
-      GroupDescription = Data.define(:group_id, :state, :protocol_type, :protocol, :members)
+      # `describe_group` result: `protocol` is the partition assignment strategy ("range", ...; the broker-side
+      # assignor, "uniform" or "range", for a group on the new protocol) once the group has chosen one.
+      # `group_protocol` is :classic or :consumer (KIP-848); `group_epoch` and `assignment_epoch` are the group's
+      # epochs on the new protocol and nil for a classic group.
+      GroupDescription = Data.define(:group_id, :state, :protocol_type, :protocol, :members, :group_protocol,
+        :group_epoch, :assignment_epoch) do
+        def initialize(group_protocol: :classic, group_epoch: nil, assignment_epoch: nil, **fields) = super
+      end
 
       # One config of `describe_configs`. `value` is nil for a sensitive config; `source` is one of :dynamic_topic,
       # :dynamic_broker, :dynamic_default_broker, :static_broker, :default, :dynamic_broker_logger, :client_metrics,
@@ -181,7 +195,9 @@ module Async
       end
 
       # Describes one consumer group, asking its coordinator. Raises Errors::GroupIdNotFound for a group the
-      # coordinator does not know (it reports those as state "Dead").
+      # coordinator does not know (it reports those as state "Dead"). A group on the new protocol of KIP-848
+      # (`group_protocol: :consumer`) is Dead to DescribeGroups on Kafka 4.0, so the call then asks ConsumerGroupDescribe
+      # and returns that group with the extra fields of GroupDescription and GroupMember (see docs/admin.md).
       def describe_group(group_id)
         check_open!
         validate_group!(group_id)
@@ -191,7 +207,9 @@ module Async
           group = coordinator.request(message, version: version, timeout: @request_timeout).groups.find {|g| g.group_id == group_id}
           raise Errors.exception_for(Errors::Code::COORDINATOR_NOT_AVAILABLE, "DescribeGroups #{group_id.inspect}: no answer for the group") unless group
           check_group(group, "DescribeGroups #{group_id.inspect}")
+          group.group_state == "Dead" ? (consumer_group_described(coordinator, group_id) || group) : group
         end
+        return consumer_group_description(described) if described.is_a?(Protocol::Messages::ConsumerGroupDescribeResponse::DescribedGroup)
         raise Errors.exception_for(Errors::Code::GROUP_ID_NOT_FOUND, "DescribeGroups #{group_id.inspect}: the group is Dead") if
           described.group_state == "Dead"
         GroupDescription.new(group_id: group_id, state: described.group_state, protocol_type: described.protocol_type,
@@ -521,6 +539,38 @@ module Async
 
       def validate_group!(group_id)
         raise ConfigError, "group_id must be a non-empty String (got #{group_id.inspect})" unless group_id.is_a?(String) && !group_id.empty?
+      end
+
+      # The group as ConsumerGroupDescribe sees it, or nil when the coordinator has no such group of the new protocol
+      # (or does not speak the API).
+      def consumer_group_described(coordinator, group_id)
+        version = begin
+          coordinator.version_for(Protocol::Messages::ConsumerGroupDescribeRequest)
+        rescue UnsupportedVersionError
+          return nil
+        end
+        message = Protocol::Messages::ConsumerGroupDescribeRequest.new(group_ids: [group_id], include_authorized_operations: false)
+        group = coordinator.request(message, version: version, timeout: @request_timeout).groups.find {|g| g.group_id == group_id}
+        return nil if group.nil? || [Errors::Code::GROUP_ID_NOT_FOUND, Errors::Code::UNSUPPORTED_VERSION].include?(group.error_code)
+        check_group(group, "ConsumerGroupDescribe #{group_id.inspect}")
+      end
+
+      def consumer_group_description(group)
+        partitions = lambda do |assignment|
+          assignment.topic_partitions.flat_map {|t| t.partitions.map {|p| TopicPartition.new(topic: t.topic_name, partition: p)}}
+            .sort_by {|tp| [tp.topic, tp.partition]}
+        end
+        members = group.members.map do |m|
+          GroupMember.new(member_id: m.member_id, group_instance_id: m.instance_id, client_id: m.client_id,
+            client_host: m.client_host, assignment: partitions.call(m.assignment), member_epoch: m.member_epoch,
+            target_assignment: partitions.call(m.target_assignment), rack_id: m.rack_id,
+            subscribed_topics: m.subscribed_topic_names.sort,
+            subscribed_topic_regex: (m.subscribed_topic_regex.nil? || m.subscribed_topic_regex.empty?) ? nil : m.subscribed_topic_regex,
+            classic_member: {0 => true, 1 => false}[m.member_type])
+        end
+        GroupDescription.new(group_id: group.group_id, state: group.group_state, protocol_type: "consumer",
+          protocol: group.assignor_name, members: members, group_protocol: :consumer, group_epoch: group.group_epoch,
+          assignment_epoch: group.assignment_epoch)
       end
 
       def group_member(member, protocol_type)

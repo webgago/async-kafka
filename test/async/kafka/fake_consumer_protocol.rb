@@ -16,14 +16,16 @@ require "set"
 module FakeConsumerProtocol
   Messages = Async::Kafka::Protocol::Messages
   CMember = Struct.new(:member_id, :instance_id, :client_id, :epoch, :subscribed, :assigned, :revoking, :owned,
-    :sent, :assignor, :rebalance_timeout, :last_seen, :left, keyword_init: true)
+    :sent, :assignor, :rebalance_timeout, :last_seen, :left, :regex, keyword_init: true)
 
   FENCED = 110
   UNKNOWN_MEMBER = 25
   STALE = 113
   UNRELEASED = 111
+  INVALID_REGEX = 128
 
-  attr_accessor :consumer_heartbeat_interval, :consumer_session_timeout
+  # consumer_reject_regex: answer a heartbeat that carries a regex with INVALID_REGULAR_EXPRESSION (the RE2 refusal).
+  attr_accessor :consumer_heartbeat_interval, :consumer_session_timeout, :consumer_reject_regex
 
   def consumer_members(group_id) = @groups[group_id].cmembers
 
@@ -59,6 +61,7 @@ module FakeConsumerProtocol
     m = request.message
     g = @groups[m.group_id]
     @log << [:consumer_heartbeat, request.client_id, m.member_epoch]
+    return chb_error(INVALID_REGEX, m, "invalid regex") if consumer_reject_regex && !m.subscribed_topic_regex.to_s.empty?
     return chb_error(UNKNOWN_MEMBER, m, "empty member id") if m.member_id.nil? || m.member_id.empty?
     return consumer_leave(g, m) if m.member_epoch.negative?
     return consumer_join(g, m, request) if m.member_epoch.zero?
@@ -114,6 +117,7 @@ module FakeConsumerProtocol
   def consumer_update(g, member, m, joining: false)
     member.last_seen = @clock.call
     member.subscribed = m.subscribed_topic_names.sort if m.subscribed_topic_names
+    member.regex = (m.subscribed_topic_regex.empty? ? nil : m.subscribed_topic_regex) if m.subscribed_topic_regex
     member.owned = Set.new(owned_partitions(m.topic_partitions)) if m.topic_partitions
     member.revoking &= member.owned if m.topic_partitions
     bump_group_epoch(g) if group_signature(g) != g.csignature || joining
@@ -141,7 +145,7 @@ module FakeConsumerProtocol
   # ---- the target assignment and the reconciliation of one member ----
 
   def group_signature(g)
-    g.cmembers.values.map {|x| [x.member_id, x.subscribed]}.sort_by(&:first)
+    g.cmembers.values.map {|x| [x.member_id, subscription_of(x)]}.sort_by(&:first)
   end
 
   def bump_group_epoch(g)
@@ -149,14 +153,22 @@ module FakeConsumerProtocol
     g.cepoch += 1
   end
 
+  # The topics of a member: its names plus the topics its regex matches in the whole name (what the broker resolves).
+  def subscription_of(member)
+    return member.subscribed unless member.regex
+    pattern = Regexp.new("\\A(?:#{member.regex})\\z")
+    matched = @brokers.first.directory.topics.keys.select {|name| pattern.match?(name)}
+    ((member.subscribed || []) + matched).uniq.sort
+  end
+
   # {member_id => Set of [topic, partition]}: every topic's partitions in contiguous chunks over its subscribers.
   def target_assignment(g)
     members = g.cmembers.values.sort_by(&:member_id)
     result = members.to_h {|x| [x.member_id, Set.new]}
-    topics = members.flat_map {|x| x.subscribed || []}.uniq.sort
+    topics = members.flat_map {|x| subscription_of(x) || []}.uniq.sort
     topics.each do |topic|
       count = @brokers.first.directory.topics[topic]&.size or next
-      subs = members.select {|x| x.subscribed&.include?(topic)}
+      subs = members.select {|x| subscription_of(x)&.include?(topic)}
       next if subs.empty?
       per, extra = count.divmod(subs.size)
       start = 0
