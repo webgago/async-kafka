@@ -6,8 +6,10 @@ describe "Async::Kafka re-authentication (KIP-368)" do
   # `random` pins the jitter: re-authentication starts at 85% of the lifetime.
   PinnedRandom = Class.new {def rand = 0.0}
 
-  def reauth_broker(lifetime_ms: 400, enforce: true, **options, &block)
-    sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: lifetime_ms, enforce_expiry: enforce)
+  # `expiry_grace_ms` is the scheduling tolerance of the enforced expiry (see FakeSasl): the fake judges a request when it
+  # processes it, on the reactor the client shares, so a stalled reactor must not turn a punctual client into a late one.
+  def reauth_broker(lifetime_ms: 400, enforce: true, expiry_grace_ms: 0, **options, &block)
+    sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: lifetime_ms, enforce_expiry: enforce, expiry_grace_ms: expiry_grace_ms)
     FakeBroker.run(topics: {"a" => 1}, sasl: sasl, **options, &block)
   end
 
@@ -40,7 +42,8 @@ describe "Async::Kafka re-authentication (KIP-368)" do
   end
 
   it "re-authenticates on the same connection before the lifetime ends, across several lifetimes" do
-    reauth_broker(lifetime_ms: 250) do |broker|
+    # The 200 ms grace is far below the 1.1 s the loop runs: a client that did not re-authenticate is still cut off.
+    reauth_broker(lifetime_ms: 250, expiry_grace_ms: 200) do |broker|
       conn = reauth_connection(broker, mechanism: :plain)
       started = sec_now
       count = 0

@@ -67,7 +67,10 @@ module Async
 
       # What Consumer::Group::Coordinator reads from its settings.
       CoordinatorSettings = Struct.new(:logger, :retry_backoff, :retry_backoff_max, :clock, :random)
-      GROUP_ATTEMPTS = 3
+      # A coordinator can stay unusable for seconds on a fresh cluster (the first FindCoordinator creates
+      # __consumer_offsets; its leader then answers NOT_COORDINATOR / COORDINATOR_LOAD_IN_PROGRESS until it is
+      # elected and loaded), so the lookups are repeated for several seconds with the default backoff.
+      GROUP_ATTEMPTS = 8
 
       # The options of an Admin (docs/OPTIONS.md lists them). The Cluster's own options (connect_timeout:,
       # security_protocol:, ...) are accepted as well and passed on to the Cluster the admin creates.
@@ -540,7 +543,8 @@ module Async
       end
 
       # Runs the block with the (looked-up) coordinator of the group. When the coordinator is not ready or has moved
-      # the lookup is repeated and the block run again, up to GROUP_ATTEMPTS times.
+      # the lookup is repeated and the block run again, up to GROUP_ATTEMPTS times, with an exponential backoff
+      # (retry_backoff doubling up to retry_backoff_max).
       #
       # The coordinator (and its private connections, which the cluster keys by owner) lives for one call only: a
       # coordinator kept per group would hold a socket for every group ever inspected until #close, which is unbounded
@@ -556,7 +560,7 @@ module Async
         rescue KafkaError => e
           raise unless COORDINATOR_TROUBLE.include?(e.code) && attempts < GROUP_ATTEMPTS
           coordinator.error_seen(e.code)
-          sleep([@coordinator_settings.retry_backoff * attempts, @coordinator_settings.retry_backoff_max].min)
+          sleep([@coordinator_settings.retry_backoff * (2**(attempts - 1)), @coordinator_settings.retry_backoff_max].min)
           retry
         ensure
           @coordinators.delete(coordinator)
