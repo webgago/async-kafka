@@ -770,6 +770,26 @@ describe "Async::Kafka::Admin" do
         end
       end
 
+      it "retries when a partition answers NOT_COORDINATOR" do
+        directory = ad_offsets_directory("g" => {offsets: {["orders", 0] => 4}})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            calls = 0
+            broker.on(9) do |request|
+              calls += 1
+              response = broker.send(:offset_fetch, request)
+              if calls == 1
+                part = response.groups.first.topics.first.partitions.first
+                part.error_code = 16
+              end
+              response
+            end
+            expect(admin.list_group_offsets("g", partitions: [tp("orders", 0)]).transform_values(&:offset)).to be == {tp("orders", 0) => 4}
+            expect(calls).to be == 2
+          end
+        end
+      end
+
       it "validates the arguments" do
         ad_run(topics: {}) do |admin, broker|
           expect {admin.list_group_offsets("")}.to raise_exception(PK::ConfigError)

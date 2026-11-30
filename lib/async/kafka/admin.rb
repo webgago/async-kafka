@@ -308,11 +308,13 @@ module Async
             Errors.raise_for(response.error_code, context) if version >= 2
             response.topics
           end
-          topics.flat_map do |t|
+          entries = topics.flat_map do |t|
             t.partitions.map {|p| [TopicPartition.new(t.name, p.partition_index), p]}
           end
+          # inside the block: a coordinator error of one partition makes the lookup run again
+          entries.each {|tp, p| Errors.raise_for(p.error_code, "#{context} for #{tp}")}
+          entries
         end
-        found.each {|tp, p| Errors.raise_for(p.error_code, "#{context} for #{tp}")}
         found.reject {|_, p| p.committed_offset < 0}.sort_by(&:first).to_h do |tp, p|
           [tp, CommittedOffset.new(offset: p.committed_offset, leader_epoch: p.committed_leader_epoch.to_i < 0 ? nil : p.committed_leader_epoch,
             metadata: p.metadata || "")]
