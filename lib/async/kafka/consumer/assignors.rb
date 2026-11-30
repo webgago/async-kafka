@@ -195,18 +195,25 @@ module Async
             owned
           end
 
-          # Every round moves one partition from a member to one with at least two fewer (or along a chain of
-          # members, so only the ends change count); the sum of squared counts shrinks, so it ends.
+          # Every round makes the cheapest available transfer: from a member to one with at least two fewer, or along
+          # a chain of members (only the ends change count). The fewest moves win, across all donors, so a direct
+          # transfer beats another donor's chain. The sum of squared counts shrinks, so it ends. A group whose counts
+          # differ by at most one has no donor and costs nothing.
           def rebalance(ids, load, subscribed)
             loop do
-              moved = ids.sort_by {|id| [-load[id].size, id]}.any? do |donor|
+              lightest = ids.map {|id| load[id].size}.min
+              donors = ids.select {|id| load[id].size >= lightest + 2}.sort_by {|id| [-load[id].size, id]}
+              best = nil
+              donors.each do |donor|
                 path = chain_to_light_member(donor, ids, load, subscribed)
-                path&.each do |from, to, tp|
-                  load[from] = load[from] - [tp]
-                  load[to] = (load[to] + [tp]).sort_by {|x| [x.topic, x.partition]}
-                end
+                best = path if path && (best.nil? || path.size < best.size)
+                break if best && best.size == 1
               end
-              break unless moved
+              break unless best
+              best.each do |from, to, tp|
+                load[from] = load[from] - [tp]
+                load[to] = (load[to] + [tp]).sort_by {|x| [x.topic, x.partition]}
+              end
             end
           end
 

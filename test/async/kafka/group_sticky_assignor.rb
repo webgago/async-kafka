@@ -126,6 +126,28 @@ describe "Async::Kafka::Consumer::Assignors::Sticky" do
     expect(sticky.assign(members, {"t" => 2})).to be == {"a" => tps("t", 0), "b" => tps("t", 1)}
   end
 
+  it "prefers a direct transfer over another donor's longer chain" do
+    members = [
+      member("c0", %w[a b], owned: [["a", 0], ["b", 0], ["b", 1], ["b", 2]], generation: 1),
+      member("c1", %w[a b c], owned: [["c", 0], ["c", 1], ["c", 2]], generation: 1),
+      member("c2", %w[a c])
+    ]
+    before = {"c0" => tps("a", 0) + tps("b", 0, 1, 2), "c1" => tps("c", 0, 1, 2), "c2" => []}
+    result = sticky.assign(members, {"a" => 1, "b" => 3, "c" => 3})
+    expect(sizes(result)).to be == [2, 2, 3]
+    expect(moved(before, result)).to be == 2
+    expect(result["c2"]).to be == tps("a", 0) + tps("c", 2)
+  end
+
+  it "assigns an already balanced group of 500 members quickly without moving anything" do
+    members = (0...500).map {|i| member(format("c%03d", i), ["t"], owned: [["t", i]], generation: 1)}
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    result = sticky.assign(members, {"t" => 500})
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    expect(result.all? {|id, tps| tps == [TP["t", id[1..].to_i]]}).to be == true
+    expect(elapsed).to be < 1.0
+  end
+
   describe "subscription metadata and user data" do
     it "round-trips the owned partitions and the generation through a v2 subscription" do
       blob = sticky.subscription_metadata(["a", "b"], owned: [TP["a", 0], TP["a", 2], TP["b", 1]], generation: 7)
