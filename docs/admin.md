@@ -97,7 +97,7 @@ group.members.map {|m| [m.member_id, m.member_epoch, m.assignment.size, m.target
 
 `describe_group` and `delete_group` go to the coordinator of the group, which the admin finds with FindCoordinator. When
 that broker answers NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE or COORDINATOR_LOAD_IN_PROGRESS the admin looks the
-coordinator up again and retries (3 attempts, with `retry_backoff`), so a group that moves does not fail the call.
+coordinator up again and retries (see [Retries](#retries-and-timeouts)), so a group that moves does not fail the call.
 
 ## Group offsets
 
@@ -186,7 +186,9 @@ The options, with their defaults and units, are in the [options reference](OPTIO
 - `request_timeout:` is how many seconds the broker may take to carry out one request (default 30).
 - `metadata_wait:` is how many seconds `create_topic`, `delete_topic` and `create_partitions` wait for the change to show in the metadata
   (default 30). The call then fails with the topic's own error.
-- `retry_backoff:` and `retry_backoff_max:` pace the coordinator lookups of the group calls.
+- `api_timeout:` is how many seconds one call keeps retrying (default 60, Java's `default.api.timeout.ms`); every call
+  also takes `timeout:` to override it. See [Retries and timeouts](#retries-and-timeouts).
+- `retry_backoff:` and `retry_backoff_max:` pace the retries (default 0.1 s, doubling up to 1 s, jittered).
 - `client_id:` defaults to `"async-kafka-admin"`.
 
 Other options, such as `security_protocol:`, go to the `Cluster` the admin creates (they are ignored with `cluster:`, which logs a warning naming them).
@@ -196,6 +198,39 @@ A misspelled option raises `ConfigError` with a "did you mean" hint. See [Securi
 
 `Admin` closes the `Cluster` it created itself with `bootstrap_servers:`, but not one you gave it with `cluster:`.
 
-Requests go to the controller of the cluster. When a broker answers NOT_CONTROLLER, the admin refreshes the metadata and
-sends the request again, up to five attempts with a growing pause (also when the controller cannot be reached and
-nothing was sent).
+Requests go to the controller of the cluster (topic calls) or to the coordinator of the group (group calls).
+
+## Retries and timeouts
+
+Like the Java `AdminClient`, every call retries what may go away on its own, until a deadline: `api_timeout` seconds (60
+by default), or the `timeout:` you pass to the call.
+
+```ruby
+admin.create_topic("orders", timeout: 10)   # give up after 10 seconds, retries included
+```
+
+Retried, with `retry_backoff` growing to `retry_backoff_max` between the attempts:
+
+- the broker's retriable errors (the `retriable` flag of the error table): NOT_CONTROLLER, NOT_COORDINATOR,
+  COORDINATOR_NOT_AVAILABLE, COORDINATOR_LOAD_IN_PROGRESS, REQUEST_TIMED_OUT, LEADER_NOT_AVAILABLE and so on, except
+  UNKNOWN_TOPIC_OR_PARTITION, which is an answer ("no such topic") and raised at once;
+- a cluster or broker that cannot be reached, and a connection that failed.
+
+Between attempts the admin refreshes the metadata (so a moved controller is found) or looks the group's coordinator up
+again. A request that may already have been applied (it was sent and then the connection failed) is repeated only by
+calls that are safe to repeat: the reads (`topics`, `list_groups`, `describe_group`, `describe_configs`,
+`list_group_offsets`) and `alter_configs`, `alter_group_offsets`, `delete_group_offsets`, `reset_group_offsets`. For
+`create_topic`, `delete_topic`, `create_partitions` and `delete_group` such a failure raises `ConnectionError` (its
+`maybe_delivered?` is true) instead, because a second attempt could fail with a misleading TOPIC_ALREADY_EXISTS or similar.
+
+Any other error is raised at once: a non-retriable broker answer for the resource (TOPIC_ALREADY_EXISTS,
+INVALID_CONFIG, GROUP_ID_NOT_FOUND, authorization errors, ...), `UnsupportedVersionError`, `ConfigError`.
+
+The budget is a hard limit: an attempt that is still waiting for a broker when it ends is cut off, so a call never
+runs much longer than `timeout:`. When the budget runs out the call raises `Deadline::Exceeded` (a `ConnectionError` and `TimeoutError`) whose message
+names the call and whose `cause` is the last error, so `error.cause` tells you why it kept failing.
+
+The requests that cover several partitions (`alter_group_offsets`, `delete_group_offsets`) are answered per partition.
+If any failed partition's error is not retriable, the call raises that error at once (the other partitions were
+applied, and the message names every partition that failed). If all of them are retriable, the whole request is sent
+again, which is harmless because these requests can be repeated.

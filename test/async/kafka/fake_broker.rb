@@ -218,7 +218,7 @@ class FakeBroker
   attr_reader :port, :requests, :max_pending, :connections_accepted, :node_id, :directory, :produce_calls,
     :fetch_calls, :list_offsets_calls, :epoch_calls, :sasl, :tls_failures, :tls_handshakes
   attr_accessor :tls
-  # leader_hints: answer NOT_LEADER_OR_FOLLOWER to Produce with the new leader and its epoch (KIP-951);
+  # leader_hints: answer NOT_LEADER_OR_FOLLOWER to Produce (and, in Fetch, NOT_LEADER_OR_FOLLOWER / FENCED_LEADER_EPOCH) with the new leader and its epoch (KIP-951);
   # hint_endpoints: the node ids whose endpoints go into the answer's node_endpoints (default: none).
   attr_accessor :produce_hook, :fetch_hook, :throttle_ms, :leader_hints, :hint_endpoints
 
@@ -929,7 +929,12 @@ class FakeBroker
         errors ||= code != 0
         total += bytes.bytesize
         preferred = (message.rack_id.to_s.empty? || leader != @node_id) ? nil : @directory.preferred_replica(*tp)
-        Messages::FetchResponse::PartitionData.new(partition_index: part.partition, error_code: code,
+        # KIP-951 (Fetch v12+): NOT_LEADER_OR_FOLLOWER and FENCED_LEADER_EPOCH name the current leader and its epoch.
+        current = Messages::FetchResponse::LeaderIdAndEpoch.new
+        if @leader_hints && [6, 74].include?(code) && leader
+          current = Messages::FetchResponse::LeaderIdAndEpoch.new(leader_id: leader, leader_epoch: log.leader_epoch)
+        end
+        Messages::FetchResponse::PartitionData.new(current_leader: current, partition_index: part.partition, error_code: code,
           high_watermark: log.high_watermark, last_stable_offset: log.last_stable_offset,
           log_start_offset: log.start_offset, diverging_epoch: diverging, records: bytes, preferred_read_replica: preferred || -1,
           aborted_transactions: aborted.map {|a| Messages::FetchResponse::AbortedTransaction.new(producer_id: a.producer_id, first_offset: a.first_offset)})

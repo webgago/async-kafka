@@ -25,10 +25,18 @@ module Async
     #
     # Like the other clients it must be used inside an Async reactor (`Sync { ... }`), and it closes the Cluster it
     # created itself (with `bootstrap_servers:`) but not one it was given (`cluster:`). Requests go to the cluster's
-    # controller; when a broker answers NOT_CONTROLLER (or the controller cannot be reached) the metadata is refreshed and the
-    # request sent again, up to five attempts with a growing pause.
-    # Group requests go to the group's coordinator (FindCoordinator, looked up again when it moves), `list_groups`
-    # asks every broker.
+    # controller; group requests go to the group's coordinator (FindCoordinator), `list_groups` asks every broker.
+    #
+    # Every call retries what is worth retrying until a deadline, like the Java AdminClient (`default.api.timeout.ms`):
+    # retriable broker errors (NOT_CONTROLLER, NOT_COORDINATOR, COORDINATOR_LOAD_IN_PROGRESS, REQUEST_TIMED_OUT,
+    # LEADER_NOT_AVAILABLE, ... as the error table flags them), connection failures and a cluster that cannot be
+    # reached are repeated with jittered exponential backoff (`retry_backoff` up to `retry_backoff_max`), refreshing
+    # the metadata or looking the coordinator up again between attempts, for `api_timeout` seconds (60) or the call's
+    # own `timeout:`. When the budget is spent the call raises Deadline::Exceeded, whose `cause` is the last error. Any
+    # other error, and the answer for a resource (TOPIC_ALREADY_EXISTS, UNKNOWN_TOPIC_OR_PARTITION, ...), is raised at
+    # once. A request that may already have been applied (sent, then the connection failed) is repeated only for calls
+    # that are safe to repeat: the reads, `alter_configs`, `alter_group_offsets`, `delete_group_offsets` and
+    # `reset_group_offsets`; `create_topic`, `delete_topic`, `create_partitions` and `delete_group` raise instead.
     class Admin
       include ClientLifecycle
 
@@ -82,10 +90,12 @@ module Async
 
       # What Consumer::Group::Coordinator reads from its settings.
       CoordinatorSettings = Struct.new(:logger, :retry_backoff, :retry_backoff_max, :clock, :random)
-      # A coordinator can stay unusable for seconds on a fresh cluster (the first FindCoordinator creates
-      # __consumer_offsets; its leader then answers NOT_COORDINATOR / COORDINATOR_LOAD_IN_PROGRESS until it is
-      # elected and loaded), so the lookups are repeated for several seconds with the default backoff.
-      GROUP_ATTEMPTS = 8
+
+      # The retry budget of one call: `seconds` it may take in all, ending at `deadline` on the admin's clock.
+      Budget = Struct.new(:seconds, :deadline)
+      # Retriable according to the error table, but an answer, not a transient condition, for an admin call: the
+      # topic is not there (delete_topic, describe_configs of a missing topic, ...), repeating does not create it.
+      NOT_RETRIED = [Errors::Code::UNKNOWN_TOPIC_OR_PARTITION].freeze
 
       # The options of an Admin (docs/OPTIONS.md lists them). The Cluster's own options (connect_timeout:,
       # security_protocol:, ...) are accepted as well and passed on to the Cluster the admin creates.
@@ -94,9 +104,11 @@ module Async
           doc: "sent to the brokers in every request"
         schema.import Options::COMMON, :request_timeout, :retry_backoff, :retry_backoff_max, :metadata_wait, :clock,
           :random, :logger, :instrumentation
+        schema.option :api_timeout, default: 60, check: Validate::POSITIVE, unit: "seconds", java: "default.api.timeout.ms",
+          doc: "how long one admin call keeps retrying retriable errors (retries included; each call can override it with `timeout:`); the call then raises Deadline::Exceeded with the last error as its cause"
         schema.amend :request_timeout, doc: "how long the broker may take to carry out one request"
-        schema.amend :retry_backoff, doc: "first delay before the coordinator of a group is looked up again " \
-          "(jittered, exponential up to retry_backoff_max)"
+        schema.amend :retry_backoff, doc: "first delay between the attempts of an admin call (jittered, exponential up " \
+          "to retry_backoff_max)"
         schema.amend :metadata_wait, default: 30,
           doc: "how long `create_topic`, `delete_topic` and `create_partitions` wait for the change to show in the metadata; the call then fails with the topic's own error"
       end
@@ -113,24 +125,29 @@ module Async
       # you mean" hint). `clock:`, `random:` and `logger:` are @api private test hooks.
       #
       # request_timeout::  seconds the broker may take to carry out one request (default 30)
+      # api_timeout::      seconds one call keeps retrying retriable errors, retries included (default 60; each call takes
+      #                    `timeout:` to override it)
       # metadata_wait::    seconds `create_topic`, `delete_topic` and `create_partitions` wait for the change to show in the metadata
       #                    (default 30); the call fails with the topic's own error when it does not
       def initialize(bootstrap_servers: nil, cluster: nil, **options)
         resolved = setup_cluster!("Admin", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
           options: options, forward: %i[client_id clock random logger instrumentation])
         @request_timeout = resolved[:request_timeout]
-        @request_timeout_ms = (@request_timeout * 1000).to_i
+        @api_timeout = resolved[:api_timeout]
         @metadata_wait = resolved[:metadata_wait]
         @coordinator_settings = CoordinatorSettings.new(resolved[:logger], resolved[:retry_backoff],
           resolved[:retry_backoff_max], resolved[:clock], resolved[:random])
+        @backoff = Retry::Backoff.from(@coordinator_settings)
         @closed = false
         @coordinators = {}
       end
 
       # Creates a topic and returns nil once it shows in the metadata. Raises Errors::TopicAlreadyExists when it
       # exists, unless `if_not_exists: true`. `config` is a Hash of topic configs ({"retention.ms" => 86_400_000}).
-      def create_topic(name, partitions: 1, replication_factor: 1, config: {}, if_not_exists: false)
+      # Every call takes `timeout:` (seconds, default `api_timeout`): the budget for its retries, see the class comment.
+      def create_topic(name, partitions: 1, replication_factor: 1, config: {}, if_not_exists: false, timeout: nil)
         check_open!
+        budget = budget_for(timeout)
         validate_name!(name)
         validate_count!(:partitions, partitions)
         validate_count!(:replication_factor, replication_factor)
@@ -141,9 +158,11 @@ module Async
         end
         topic = Protocol::Messages::CreateTopicsRequest::CreatableTopic.new(name: name, num_partitions: partitions,
           replication_factor: replication_factor, configs: configs)
-        request = -> {Protocol::Messages::CreateTopicsRequest.new(topics: [topic], timeout_ms: @request_timeout_ms)}
         begin
-          check_result(with_controller {|node| @cluster.request(node, request.call)}.topics.first, "CreateTopics #{name.inspect}")
+          with_controller("CreateTopics #{name.inspect}", budget, idempotent: false) do |node, left|
+            response = @cluster.request(node, Protocol::Messages::CreateTopicsRequest.new(topics: [topic], timeout_ms: milliseconds(left)))
+            check_result(response.topics.first, "CreateTopics #{name.inspect}")
+          end
         rescue Errors::TopicAlreadyExists
           raise unless if_not_exists
         end
@@ -152,22 +171,24 @@ module Async
       end
 
       # Every topic of the cluster, internal ones included, sorted by name.
-      def topics
+      def topics(timeout: nil)
         check_open!
-        @cluster.refresh_metadata!(force: true).topics.values.sort_by(&:name).map do |info|
+        snapshot = retrying("topics", budget_for(timeout)) {@cluster.refresh_metadata!(force: true)}
+        snapshot.topics.values.sort_by(&:name).map do |info|
           TopicInfo.new(name: info.name, partitions: info.partitions.size, internal: info.is_internal ? true : false)
         end
       end
 
       # Deletes a topic and returns nil once it is gone from the metadata. Raises Errors::UnknownTopicOrPartition
       # when it does not exist.
-      def delete_topic(name)
+      def delete_topic(name, timeout: nil)
         check_open!
         validate_name!(name)
-        response = with_controller do |node|
-          @cluster.request(node, delete_topics_request(name, @cluster.connection(node).version_for(Protocol::Messages::DeleteTopicsRequest)))
+        with_controller("DeleteTopics #{name.inspect}", budget_for(timeout), idempotent: false) do |node, left|
+          version = @cluster.connection(node).version_for(Protocol::Messages::DeleteTopicsRequest)
+          response = @cluster.request(node, delete_topics_request(name, version, milliseconds(left)))
+          check_result(response.responses.first, "DeleteTopics #{name.inspect}")
         end
-        check_result(response.responses.first, "DeleteTopics #{name.inspect}")
         wait_for_metadata(name) {|info| info.nil? || info.error_code == Errors::Code::UNKNOWN_TOPIC_OR_PARTITION}
         nil
       end
@@ -176,18 +197,20 @@ module Async
       # `states:` (e.g. ["Stable"]) lists only groups in those states; brokers older than ListGroups v4 cannot
       # filter and raise UnsupportedVersionError for it. A broker that cannot answer (down, still loading its groups)
       # fails the call with its error: the list would otherwise be silently incomplete.
-      def list_groups(states: nil)
+      def list_groups(states: nil, timeout: nil)
         check_open!
         states = Array(states).map(&:to_s)
-        snapshot = @cluster.refresh_metadata!(force: true)
-        listed = snapshot.brokers.keys.flat_map do |node|
-          version = @cluster.connection(node).version_for(Protocol::Messages::ListGroupsRequest)
-          raise UnsupportedVersionError, "the broker does not support filtering ListGroups by state (needs v4, has v#{version})" if
-            !states.empty? && version < 4
-          message = Protocol::Messages::ListGroupsRequest.new(states_filter: states)
-          response = @cluster.request(node, message, version: version, timeout: @request_timeout)
-          Errors.raise_for(response.error_code, "ListGroups on node #{node}")
-          response.groups
+        listed = retrying("ListGroups", budget_for(timeout)) do |_attempt, left|
+          snapshot = @cluster.refresh_metadata!(force: true)
+          snapshot.brokers.keys.flat_map do |node|
+            version = @cluster.connection(node).version_for(Protocol::Messages::ListGroupsRequest)
+            raise UnsupportedVersionError, "the broker does not support filtering ListGroups by state (needs v4, has v#{version})" if
+              !states.empty? && version < 4
+            message = Protocol::Messages::ListGroupsRequest.new(states_filter: states)
+            response = @cluster.request(node, message, version: version, timeout: left)
+            Errors.raise_for(response.error_code, "ListGroups on node #{node}")
+            response.groups
+          end
         end
         listed.uniq(&:group_id).sort_by(&:group_id).map do |group|
           GroupInfo.new(group_id: group.group_id, protocol_type: group.protocol_type, state: group.group_state)
@@ -197,17 +220,19 @@ module Async
       # Describes one consumer group, asking its coordinator. Raises Errors::GroupIdNotFound for a group the
       # coordinator does not know (it reports those as state "Dead"). A group on the new protocol of KIP-848
       # (`group_protocol: :consumer`) is Dead to DescribeGroups on Kafka 4.0, so the call then asks ConsumerGroupDescribe
-      # and returns that group with the extra fields of GroupDescription and GroupMember (see docs/admin.md).
-      def describe_group(group_id)
+      # and returns that group with the extra fields of GroupDescription and GroupMember (see docs/admin.md). Both
+      # requests share the one `timeout:` budget.
+      def describe_group(group_id, timeout: nil)
         check_open!
         validate_group!(group_id)
-        described = with_group_coordinator(group_id) do |coordinator|
+        budget = budget_for(timeout)
+        described = with_group_coordinator(group_id, "DescribeGroups #{group_id.inspect}", budget) do |coordinator, left|
           version = coordinator.version_for(Protocol::Messages::DescribeGroupsRequest)
           message = Protocol::Messages::DescribeGroupsRequest.new(groups: [group_id])
-          group = coordinator.request(message, version: version, timeout: @request_timeout).groups.find {|g| g.group_id == group_id}
+          group = coordinator.request(message, version: version, timeout: left).groups.find {|g| g.group_id == group_id}
           raise Errors.exception_for(Errors::Code::COORDINATOR_NOT_AVAILABLE, "DescribeGroups #{group_id.inspect}: no answer for the group") unless group
           check_group(group, "DescribeGroups #{group_id.inspect}")
-          group.group_state == "Dead" ? (consumer_group_described(coordinator, group_id) || group) : group
+          group.group_state == "Dead" ? (consumer_group_described(coordinator, group_id, [@request_timeout, time_left(budget)].min) || group) : group
         end
         return consumer_group_description(described) if described.is_a?(Protocol::Messages::ConsumerGroupDescribeResponse::DescribedGroup)
         raise Errors.exception_for(Errors::Code::GROUP_ID_NOT_FOUND, "DescribeGroups #{group_id.inspect}: the group is Dead") if
@@ -218,13 +243,13 @@ module Async
 
       # Deletes a group and returns nil. Raises Errors::NonEmptyGroup while it has members and
       # Errors::GroupIdNotFound when it does not exist.
-      def delete_group(group_id)
+      def delete_group(group_id, timeout: nil)
         check_open!
         validate_group!(group_id)
-        with_group_coordinator(group_id) do |coordinator|
+        with_group_coordinator(group_id, "DeleteGroups #{group_id.inspect}", budget_for(timeout), idempotent: false) do |coordinator, left|
           version = coordinator.version_for(Protocol::Messages::DeleteGroupsRequest)
           message = Protocol::Messages::DeleteGroupsRequest.new(groups_names: [group_id])
-          result = coordinator.request(message, version: version, timeout: @request_timeout).results.find {|r| r.group_id == group_id}
+          result = coordinator.request(message, version: version, timeout: left).results.find {|r| r.group_id == group_id}
           raise Errors.exception_for(Errors::Code::COORDINATOR_NOT_AVAILABLE, "DeleteGroups #{group_id.inspect}: no answer for the group") unless result
           check_group(result, "DeleteGroups #{group_id.inspect}")
         end
@@ -234,21 +259,24 @@ module Async
       # The configs of a topic (`:topic`, name) or a broker (`:broker`, node id), as ConfigEntry objects sorted by
       # name, default and sensitive ones included (their `value` is nil for the latter). `keys:` limits the answer
       # to those configs. A broker's configs are read from that broker.
-      def describe_configs(resource_type, resource_name, keys: nil)
+      def describe_configs(resource_type, resource_name, keys: nil, timeout: nil)
         check_open!
         type = CONFIG_RESOURCE_TYPES.fetch(resource_type) do
           raise ConfigError, "resource_type must be :topic or :broker (got #{resource_type.inspect})"
         end
         raise ConfigError, "keys must be an Array of config names" unless keys.nil? || keys.is_a?(Array)
-        node, name = config_target(resource_type, resource_name)
-        version = @cluster.connection(node).version_for(Protocol::Messages::DescribeConfigsRequest)
-        resource = Protocol::Messages::DescribeConfigsRequest::DescribeConfigsResource.new(resource_type: type,
-          resource_name: name, configuration_keys: keys&.map(&:to_s))
-        response = @cluster.request(node, Protocol::Messages::DescribeConfigsRequest.new(resources: [resource]),
-          version: version, timeout: @request_timeout)
-        result = response.results.first or
-          raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "DescribeConfigs #{resource_type} #{name.inspect}: no answer")
-        check_result(result, "DescribeConfigs #{resource_type} #{name.inspect}")
+        context = "DescribeConfigs #{resource_type} #{resource_name.inspect}"
+        result = retrying(context, budget_for(timeout)) do |_attempt, left|
+          node, name = config_target(resource_type, resource_name)
+          version = @cluster.connection(node).version_for(Protocol::Messages::DescribeConfigsRequest)
+          resource = Protocol::Messages::DescribeConfigsRequest::DescribeConfigsResource.new(resource_type: type,
+            resource_name: name, configuration_keys: keys&.map(&:to_s))
+          response = @cluster.request(node, Protocol::Messages::DescribeConfigsRequest.new(resources: [resource]),
+            version: version, timeout: left)
+          answer = response.results.first or
+            raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "#{context}: no answer")
+          check_result(answer, context)
+        end
         result.configs.sort_by(&:name).map do |c|
           ConfigEntry.new(name: c.name, value: c.value, source: CONFIG_SOURCES.fetch(c.config_source, :unknown),
             read_only: c.read_only, sensitive: c.is_sensitive)
@@ -259,19 +287,20 @@ module Async
       # Errors::UnknownTopicOrPartition for a missing topic) and returns nil once the metadata shows the new count.
       # `count` is the NEW TOTAL number of partitions (a topic can only grow). With `validate_only: true` the broker
       # checks the request without changing anything and the call returns right after its answer.
-      def create_partitions(topic, count, validate_only: false)
+      def create_partitions(topic, count, validate_only: false, timeout: nil)
         check_open!
         validate_name!(topic)
         validate_count!(:count, count)
         raise ConfigError, "validate_only must be true or false (got #{validate_only.inspect})" unless [true, false].include?(validate_only)
 
-        request = -> {
-          entry = Protocol::Messages::CreatePartitionsRequest::CreatePartitionsTopic.new(name: topic, count: count, assignments: nil)
-          Protocol::Messages::CreatePartitionsRequest.new(topics: [entry], timeout_ms: @request_timeout_ms, validate_only: validate_only)
-        }
-        result = with_controller {|node| @cluster.request(node, request.call, timeout: @request_timeout)}.results.find {|r| r.name == topic}
-        raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "CreatePartitions #{topic.inspect}: no answer for the topic") unless result
-        check_result(result, "CreatePartitions #{topic.inspect}")
+        context = "CreatePartitions #{topic.inspect}"
+        entry = Protocol::Messages::CreatePartitionsRequest::CreatePartitionsTopic.new(name: topic, count: count, assignments: nil)
+        with_controller(context, budget_for(timeout), idempotent: false) do |node, left|
+          request = Protocol::Messages::CreatePartitionsRequest.new(topics: [entry], timeout_ms: milliseconds(left), validate_only: validate_only)
+          result = @cluster.request(node, request, timeout: left).results.find {|r| r.name == topic}
+          raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "#{context}: no answer for the topic") unless result
+          check_result(result, context)
+        end
         wait_for_metadata(topic) {|info| info&.partitions && info.partitions.size >= count} unless validate_only
         nil
       end
@@ -281,7 +310,7 @@ module Async
       # configs that are not named keep their value. Raises the resource's error (Errors::InvalidConfig for a
       # config or value the broker refuses, Errors::UnknownTopicOrPartition for a missing topic); the broker applies
       # all of the resource's changes or none. A broker's configs are changed on that broker.
-      def alter_configs(resource_type, resource_name, set: {}, delete: [])
+      def alter_configs(resource_type, resource_name, set: {}, delete: [], timeout: nil)
         check_open!
         type = CONFIG_RESOURCE_TYPES.fetch(resource_type) do
           raise ConfigError, "resource_type must be :topic or :broker (got #{resource_type.inspect})"
@@ -294,17 +323,19 @@ module Async
         both = set.keys & delete
         raise ConfigError, "config named in both set: and delete: (#{both.join(", ")})" unless both.empty?
 
-        node, name = config_target(resource_type, resource_name)
         alterable = Protocol::Messages::IncrementalAlterConfigsRequest::AlterableConfig
         configs = set.map {|key, value| alterable.new(name: key, config_operation: CONFIG_SET, value: value)} +
           delete.map {|key| alterable.new(name: key, config_operation: CONFIG_DELETE, value: nil)}
-        resource = Protocol::Messages::IncrementalAlterConfigsRequest::AlterConfigsResource.new(resource_type: type,
-          resource_name: name, configs: configs)
-        response = @cluster.request(node, Protocol::Messages::IncrementalAlterConfigsRequest.new(resources: [resource]),
-          timeout: @request_timeout)
-        result = response.responses.find {|r| r.resource_type == type && r.resource_name == name} or
-          raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "IncrementalAlterConfigs #{resource_type} #{name.inspect}: no answer")
-        check_result(result, "IncrementalAlterConfigs #{resource_type} #{name.inspect}")
+        context = "IncrementalAlterConfigs #{resource_type} #{resource_name.inspect}"
+        retrying(context, budget_for(timeout)) do |_attempt, left|
+          node, name = config_target(resource_type, resource_name)
+          resource = Protocol::Messages::IncrementalAlterConfigsRequest::AlterConfigsResource.new(resource_type: type,
+            resource_name: name, configs: configs)
+          response = @cluster.request(node, Protocol::Messages::IncrementalAlterConfigsRequest.new(resources: [resource]), timeout: left)
+          result = response.responses.find {|r| r.resource_type == type && r.resource_name == name} or
+            raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "#{context}: no answer")
+          check_result(result, context)
+        end
         nil
       end
 
@@ -313,14 +344,14 @@ module Async
       # the group has a committed offset for is returned. A partition without a committed offset is left out.
       # Works for active groups too. Raises Errors::GroupIdNotFound only where the broker does (most answer an empty
       # Hash for an unknown group).
-      def list_group_offsets(group_id, partitions: nil)
+      def list_group_offsets(group_id, partitions: nil, timeout: nil)
         check_open!
         validate_group!(group_id)
         wanted = partitions && group_partitions!(partitions, :partitions)
         context = "OffsetFetch #{group_id.inspect}"
-        found = with_group_coordinator(group_id) do |coordinator|
+        found = with_group_coordinator(group_id, context, budget_for(timeout)) do |coordinator, left|
           version = coordinator.version_for(Protocol::Messages::OffsetFetchRequest)
-          response = coordinator.request(offset_fetch_request(group_id, wanted, version), version: version, timeout: @request_timeout)
+          response = coordinator.request(offset_fetch_request(group_id, wanted, version), version: version, timeout: left)
           topics = if version >= 8
             group = response.groups.find {|g| g.group_id == group_id}
             raise Errors.exception_for(Errors::Code::COORDINATOR_NOT_AVAILABLE, "#{context}: no answer for the group") unless group
@@ -351,14 +382,14 @@ module Async
       # offset the group will read. Other failures of a partition (Errors::UnknownTopicOrPartition,
       # Errors::OffsetMetadataTooLarge, ...) are raised after the whole request was answered, the message names every
       # partition that failed; the other partitions were committed.
-      def alter_group_offsets(group_id, offsets)
+      def alter_group_offsets(group_id, offsets, timeout: nil)
         check_open!
         validate_group!(group_id)
         offsets = group_offsets!(offsets)
         context = "OffsetCommit #{group_id.inspect}"
-        with_group_coordinator(group_id) do |coordinator|
+        with_group_coordinator(group_id, context, budget_for(timeout)) do |coordinator, left|
           version = coordinator.version_for(Protocol::Messages::OffsetCommitRequest)
-          response = coordinator.request(offset_commit_request(group_id, offsets), version: version, timeout: @request_timeout)
+          response = coordinator.request(offset_commit_request(group_id, offsets), version: version, timeout: left)
           failed = response.topics.flat_map do |t|
             t.partitions.reject {|p| p.error_code.zero?}.map {|p| [TopicPartition.new(t.name, p.partition_index), p.error_code]}
           end
@@ -376,20 +407,20 @@ module Async
       # partitions are deleted; the message names every partition that failed). Raises Errors::GroupIdNotFound for
       # an unknown group, Errors::NonEmptyGroup when the group has members and no subscription to the topic can be
       # told apart, and the broker's error for a partition (Errors::UnknownTopicOrPartition, ...).
-      def delete_group_offsets(group_id, partitions)
+      def delete_group_offsets(group_id, partitions, timeout: nil)
         check_open!
         validate_group!(group_id)
         wanted = group_partitions!(partitions, :partitions)
         raise ConfigError, "partitions must not be empty" if wanted.empty?
         context = "OffsetDelete #{group_id.inspect}"
-        with_group_coordinator(group_id) do |coordinator|
+        with_group_coordinator(group_id, context, budget_for(timeout)) do |coordinator, left|
           version = coordinator.version_for(Protocol::Messages::OffsetDeleteRequest)
           topics = wanted.group_by(&:topic).map do |name, list|
             Protocol::Messages::OffsetDeleteRequest::OffsetDeleteRequestTopic.new(name: name,
               partitions: list.map {|tp| Protocol::Messages::OffsetDeleteRequest::OffsetDeleteRequestPartition.new(partition_index: tp.partition)})
           end
           response = coordinator.request(Protocol::Messages::OffsetDeleteRequest.new(group_id: group_id, topics: topics),
-            version: version, timeout: @request_timeout)
+            version: version, timeout: left)
           Errors.raise_for(response.error_code, context)
           failed = response.topics.flat_map do |t|
             t.partitions.reject {|p| p.error_code.zero?}.map {|p| [TopicPartition.new(t.name, p.partition_index), p.error_code]}
@@ -406,8 +437,9 @@ module Async
       # (`to: :latest`) or the first record at or after a Time (`to: Time`; the end for a partition without such a
       # record). The group must be empty (see #alter_group_offsets). Returns the new offsets as
       # {TopicPartition => offset}.
-      def reset_group_offsets(group_id, topic, to:)
+      def reset_group_offsets(group_id, topic, to:, timeout: nil)
         check_open!
+        budget = budget_for(timeout)
         validate_group!(group_id)
         validate_name!(topic)
         timestamp = case to
@@ -416,13 +448,15 @@ module Async
         when Time then (to.to_r * 1000).floor
         else raise ConfigError, "to must be :earliest, :latest or a Time (got #{to.inspect})"
         end
-        info = @cluster.refresh_metadata!(topics: [topic], force: true).topics[topic]
-        Errors.raise_for(info.error_code, "topic #{topic.inspect}") if info
-        raise Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "topic #{topic.inspect} does not exist") unless info
+        info = retrying("topic #{topic.inspect}", budget) do
+          found = @cluster.refresh_metadata!(topics: [topic], force: true).topics[topic]
+          Errors.raise_for(found.error_code, "topic #{topic.inspect}") if found
+          found or raise Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "topic #{topic.inspect} does not exist")
+        end
         tps = info.partitions.map {|p| TopicPartition.new(topic, p.partition)}.sort
         offsets = Consumer::Offsets.new(@cluster, isolation_level: 0, request_timeout: @request_timeout,
           retry_backoff: @coordinator_settings.retry_backoff, retry_backoff_max: @coordinator_settings.retry_backoff_max,
-          api_timeout: @request_timeout, clock: @coordinator_settings.clock, random: @coordinator_settings.random)
+          api_timeout: time_left(budget), clock: @coordinator_settings.clock, random: @coordinator_settings.random)
         begin
           found = offsets.lookup(tps.to_h {|tp| [tp, timestamp]})
           if timestamp >= 0
@@ -433,7 +467,7 @@ module Async
           offsets.close
         end
         target = tps.to_h {|tp| [tp, found.fetch(tp).offset]}
-        alter_group_offsets(group_id, target)
+        alter_group_offsets(group_id, target, timeout: time_left(budget))
         target
       end
 
@@ -526,11 +560,13 @@ module Async
           group_instance_id: nil, topics: topics)
       end
 
-      # Raises for [[tp, code], ...]: a coordinator error as it is (the caller looks the coordinator up again),
-      # else the first error with every failed partition named in the message.
+      # Raises for [[tp, code], ...] (a request that went to many partitions at once), naming every failed partition in
+      # the message. The first error that is not retriable wins, so a partition the caller has to act on surfaces at
+      # once; when every failure is retriable the first one is raised and the retry budget sends the whole request
+      # again (these requests are idempotent: partitions that were applied are applied again with the same result).
       def raise_partition_errors(failed, context, hint_codes: [], hint: nil)
         return if failed.empty?
-        first = failed.find {|_, code| COORDINATOR_TROUBLE.include?(code)} || failed.first
+        first = failed.find {|_, code| !retriable_code?(code)} || failed.first
         names = failed.map {|tp, code| "#{tp} (#{Errors.for_code(code).name})"}.join(", ")
         reason = "#{context}: failed for #{names}"
         reason += ": #{hint}" if hint && hint_codes.include?(first[1])
@@ -543,14 +579,14 @@ module Async
 
       # The group as ConsumerGroupDescribe sees it, or nil when the coordinator has no such group of the new protocol
       # (or does not speak the API).
-      def consumer_group_described(coordinator, group_id)
+      def consumer_group_described(coordinator, group_id, left)
         version = begin
           coordinator.version_for(Protocol::Messages::ConsumerGroupDescribeRequest)
         rescue UnsupportedVersionError
           return nil
         end
         message = Protocol::Messages::ConsumerGroupDescribeRequest.new(group_ids: [group_id], include_authorized_operations: false)
-        group = coordinator.request(message, version: version, timeout: @request_timeout).groups.find {|g| g.group_id == group_id}
+        group = coordinator.request(message, version: version, timeout: left).groups.find {|g| g.group_id == group_id}
         return nil if group.nil? || [Errors::Code::GROUP_ID_NOT_FOUND, Errors::Code::UNSUPPORTED_VERSION].include?(group.error_code)
         check_group(group, "ConsumerGroupDescribe #{group_id.inspect}")
       end
@@ -593,30 +629,24 @@ module Async
         result
       end
 
-      # Runs the block with the (looked-up) coordinator of the group. When the coordinator is not ready or has moved
-      # the lookup is repeated and the block run again, up to GROUP_ATTEMPTS times, with an exponential backoff
-      # (retry_backoff doubling up to retry_backoff_max).
+      # Runs the block (given the coordinator and the seconds one request may take) with the looked-up coordinator of
+      # the group, retrying within `budget` like `retrying`; when the coordinator is not ready or has moved it is looked
+      # up again for the next attempt.
       #
       # The coordinator (and its private connections, which the cluster keys by owner) lives for one call only: a
       # coordinator kept per group would hold a socket for every group ever inspected until #close, which is unbounded
       # when a script walks the result of #list_groups. `@coordinators` tracks the ones in use so #close can drop them.
-      def with_group_coordinator(group_id)
+      def with_group_coordinator(group_id, what, budget, idempotent: true)
         coordinator = Consumer::Group::Coordinator.new(cluster: @cluster, group_id: group_id, settings: @coordinator_settings)
         @coordinators[coordinator] = true
-        attempts = 0
-        begin
-          attempts += 1
-          coordinator.ensure!(deadline: @request_timeout)
-          yield coordinator
-        rescue KafkaError => e
-          raise unless COORDINATOR_TROUBLE.include?(e.code) && attempts < GROUP_ATTEMPTS
-          coordinator.error_seen(e.code)
-          sleep([@coordinator_settings.retry_backoff * (2**(attempts - 1)), @coordinator_settings.retry_backoff_max].min)
-          retry
-        ensure
-          @coordinators.delete(coordinator)
-          coordinator.drop_connection!
+        on_retry = ->(error, _attempt, _delay) {coordinator.error_seen(error.code) if error.is_a?(KafkaError)}
+        retrying(what, budget, idempotent: idempotent, on_retry: on_retry) do |_attempt, left|
+          coordinator.ensure!(deadline: left)
+          yield coordinator, left
         end
+      ensure
+        @coordinators.delete(coordinator)
+        coordinator&.drop_connection!
       end
 
       # Raises the Errors:: exception of a per-topic result, with the broker's own message when it sent one.
@@ -626,40 +656,83 @@ module Async
         result
       end
 
-      # Sends to the controller (any broker when the metadata does not name one we know); on NOT_CONTROLLER the
-      # metadata is refreshed and the request goes once more to the new controller.
       # DeleteTopics v6+ names topics in `topics` (DeleteTopicState); v1-v5 use `topic_names`, and the generated
       # request refuses the field that does not belong to the version, so build it for the negotiated one.
-      def delete_topics_request(name, version)
+      def delete_topics_request(name, version, timeout_ms)
         if version >= 6
           state = Protocol::Messages::DeleteTopicsRequest::DeleteTopicState.new(name: name)
-          Protocol::Messages::DeleteTopicsRequest.new(topics: [state], timeout_ms: @request_timeout_ms)
+          Protocol::Messages::DeleteTopicsRequest.new(topics: [state], timeout_ms: timeout_ms)
         else
-          Protocol::Messages::DeleteTopicsRequest.new(topic_names: [name], timeout_ms: @request_timeout_ms)
+          Protocol::Messages::DeleteTopicsRequest.new(topic_names: [name], timeout_ms: timeout_ms)
         end
       end
 
-      CONTROLLER_ATTEMPTS = 5
-
-      def with_controller
-        attempts = 0
-        begin
-          attempts += 1
-          snapshot = @cluster.refresh_metadata!(force: attempts > 1)
+      # Sends to the controller (any broker when the metadata does not name one we know): the block gets the node and
+      # the seconds one request may take, and checks the answer for its resource (`check_result`), so NOT_CONTROLLER
+      # and every other retriable answer retries (`retrying`). The metadata is refreshed before every attempt but the
+      # first, so a moved controller is found; a controller that cannot be reached is retried the same way.
+      def with_controller(what, budget, idempotent: true)
+        retrying(what, budget, idempotent: idempotent) do |attempt, left|
+          snapshot = @cluster.refresh_metadata!(force: attempt > 1)
           node = snapshot.brokers.key?(snapshot.controller_id) ? snapshot.controller_id : snapshot.brokers.keys.first
-          response = yield node
-          results = [:topics, :results, :responses].filter_map {|field| response.public_send(field) if response.respond_to?(field)}.first
-          raise Errors.exception_for(Errors::Code::NOT_CONTROLLER, "node #{node}") if
-            results.any? {|r| r.error_code == Errors::Code::NOT_CONTROLLER}
-          response
-        rescue Errors::NotController, ConnectionError => e
-          # A controller election takes longer than one metadata round: retry with a growing pause, and also when the
-          # controller could not be reached at all (nothing was sent, so resending is safe).
-          raise if attempts >= CONTROLLER_ATTEMPTS || e.is_a?(ConnectionError) && !e.safe_to_resend?
-          sleep([0.1 * (2**(attempts - 1)), 1.0].min)
-          retry
+          yield node, left
         end
       end
+
+      # The retry budget of a call: `timeout:` seconds (default api_timeout) from now.
+      def budget_for(timeout)
+        unless timeout.nil? || timeout.is_a?(Numeric) && timeout.positive?
+          raise ConfigError, "timeout must be a positive number of seconds (got #{timeout.inspect})"
+        end
+        seconds = timeout || @api_timeout
+        Budget.new(seconds, @coordinator_settings.clock.call + seconds)
+      end
+
+      # Seconds left of the budget (never zero: a timeout of 0 would mean "no limit" to some callees).
+      def time_left(budget) = [budget.deadline - @coordinator_settings.clock.call, 0.001].max
+
+      def milliseconds(seconds) = [(seconds * 1000).to_i, 1].max
+
+      # Runs the block until it returns, repeating it while it fails with something worth repeating (`retriable_error?`)
+      # with the admin's jittered exponential backoff (retry_backoff up to retry_backoff_max), for as long as `budget`
+      # lasts. The block gets (attempt, left): the 1-based attempt number and the seconds one request may take (the
+      # request_timeout, or what is left of the budget when that is less, so a call never outlives its budget by a
+      # whole request). `idempotent: false` repeats a request that may have been applied (a connection failed after the
+      # send) never. `on_retry` is called as (error, attempt, delay) before each pause. An error that is not retried is
+      # raised as it is; when the budget is spent (an attempt in flight is cut off at that moment) Deadline::Exceeded is raised
+      # with the last error as its cause.
+      def retrying(what, budget, idempotent: true, on_retry: nil, &block)
+        clock = @coordinator_settings.clock
+        classify = ->(error, _attempt) {retriable_error?(error, idempotent) ? :retry : :raise}
+        exhausted = lambda do |last_error|
+          reason = last_error ? " (last error: #{last_error.class}: #{last_error.message})" : ""
+          raise Deadline::Exceeded.new("#{what} did not complete within #{budget.seconds}s#{reason}"), cause: last_error
+        end
+        Retry.until_deadline(budget.deadline, backoff: @backoff, classify: classify, timeout: exhausted, on_retry: on_retry,
+          clock: clock) do |attempt, last_error|
+          # The whole attempt (metadata, dial, request) is cut off when the budget ends, whatever the transport's own
+          # timeouts (request_timeout plus its overhead) would allow; the loop then reports the budget as spent.
+          Deadline.within(time_left(budget), "#{what} did not complete within #{budget.seconds}s") do
+            block.call(attempt, [@request_timeout, time_left(budget)].min)
+          end
+        rescue Deadline::Exceeded => cut
+          raise Retry::Again.new(last_error || cut)
+        end
+      end
+
+      # Whether a call tries again after `error`: the broker's retriable answers (the error table's flag, minus
+      # NOT_RETRIED), and connection failures, a request that may have been applied only when `idempotent`.
+      def retriable_error?(error, idempotent)
+        case error
+        when KafkaError then retriable_code?(error.code)
+        when SecurityProtocolMismatchError then false # a configuration mistake, the same on every attempt
+        when ConnectionError then idempotent || error.safe_to_resend?
+        when NoBrokerAvailableError then true
+        else false
+        end
+      end
+
+      def retriable_code?(code) = Errors.for_code(code).retriable? && !NOT_RETRIED.include?(code)
 
       def wait_for_metadata(name)
         clock = @cluster.runtime.clock
