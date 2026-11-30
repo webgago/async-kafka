@@ -708,12 +708,293 @@ describe "Async::Kafka::Admin" do
     end
   end
 
+  # ---- group offsets ----
+
+  def tp(topic, partition) = PK::TopicPartition.new(topic, partition)
+
+  describe "group offsets" do
+    def ad_offsets_directory(**groups)
+      directory = FakeBroker::Directory.new({"orders" => 3, "audit" => 1})
+      groups.each {|id, options| directory.add_group(id, state: "Empty", **options)}
+      directory
+    end
+
+    describe "#list_group_offsets" do
+      it "lists every committed offset of a group, sorted, and nothing for an uncommitted partition" do
+        directory = ad_offsets_directory("g" => {offsets: {["orders", 1] => 7, ["audit", 0] => 3, ["orders", 0] => 5}})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            result = admin.list_group_offsets("g")
+            expect(result.keys).to be == [tp("audit", 0), tp("orders", 0), tp("orders", 1)]
+            expect(result.values.map(&:offset)).to be == [3, 5, 7]
+            expect(result[tp("orders", 0)]).to be == PK::Admin::CommittedOffset.new(offset: 5, leader_epoch: nil, metadata: "")
+            expect(broker.requests_for(9).last.message.groups.first.topics).to be == nil
+          end
+        end
+      end
+
+      it "limits the answer to the given partitions (TopicPartitions or pairs)" do
+        directory = ad_offsets_directory("g" => {offsets: {["orders", 1] => 7, ["orders", 0] => 5}})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            result = admin.list_group_offsets("g", partitions: [tp("orders", 1), ["orders", 2]])
+            expect(result.transform_values(&:offset)).to be == {tp("orders", 1) => 7}
+          end
+        end
+      end
+
+      it "works for an active group" do
+        directory = ad_offsets_directory
+        directory.add_group("live", members: [ad_member("m", partitions: [["orders", 0]])], offsets: {["orders", 0] => 9})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            expect(admin.list_group_offsets("live").transform_values(&:offset)).to be == {tp("orders", 0) => 9}
+          end
+        end
+      end
+
+      it "answers an empty Hash for a group without commits" do
+        ad_run(topics: {"orders" => 1}) {|admin| expect(admin.list_group_offsets("nobody")).to be == {}}
+      end
+
+      it "asks the coordinator, looking it up again when it moved" do
+        ad_two_brokers do |admin, directory, one, two|
+          directory.add_group("g", coordinator: 1, offsets: {["orders", 0] => 4})
+          lookups = 0
+          one.on(10) do |request|
+            lookups += 1
+            one.send(:find_coordinator, request, naming: lookups == 1 ? 2 : 1)
+          end
+          expect(admin.list_group_offsets("g").transform_values(&:offset)).to be == {tp("orders", 0) => 4}
+          expect(lookups).to be == 2
+        end
+      end
+
+      it "validates the arguments" do
+        ad_run(topics: {}) do |admin, broker|
+          expect {admin.list_group_offsets("")}.to raise_exception(PK::ConfigError)
+          expect {admin.list_group_offsets("g", partitions: "orders-0")}.to raise_exception(PK::ConfigError)
+          expect {admin.list_group_offsets("g", partitions: [["orders", -1]])}.to raise_exception(PK::ConfigError)
+          expect(broker.requests_for(9)).to be(:empty?)
+        end
+      end
+    end
+
+    describe "#alter_group_offsets" do
+      it "commits the offsets of an empty group as a simple commit and returns nil" do
+        directory = ad_offsets_directory("g" => {offsets: {["orders", 0] => 5}})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            expect(admin.alter_group_offsets("g", {tp("orders", 0) => 1, ["orders", 2] => 8, tp("audit", 0) => 0})).to be == nil
+            expect(directory.groups["g"].offsets).to be == {["orders", 0] => 1, ["orders", 2] => 8, ["audit", 0] => 0}
+            message = broker.requests_for(8).last.message
+            expect(message.generation_id_or_member_epoch).to be == -1
+            expect(message.member_id).to be == ""
+            expect(message.group_instance_id).to be == nil
+          end
+        end
+      end
+
+      it "creates the group when it has no commits yet" do
+        directory = ad_offsets_directory
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            admin.alter_group_offsets("fresh", {tp("orders", 0) => 2})
+            expect(directory.groups["fresh"].offsets).to be == {["orders", 0] => 2}
+          end
+        end
+      end
+
+      it "raises UnknownMemberId, saying the group must be empty, for a group with members" do
+        directory = ad_offsets_directory
+        directory.add_group("live", members: [ad_member("m", partitions: [["orders", 0]])], offsets: {["orders", 0] => 9})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            error = pt_outcome {admin.alter_group_offsets("live", {tp("orders", 0) => 1})}
+            expect(error).to be_a(PK::Errors::UnknownMemberId)
+            expect(error.message).to be(:include?, "live")
+            expect(error.message).to be(:include?, "stop its consumers")
+            expect(directory.groups["live"].offsets).to be == {["orders", 0] => 9}
+          end
+        end
+      end
+
+      it "raises the error of a failed partition, naming it, after the others were committed" do
+        directory = ad_offsets_directory("g" => {})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            error = pt_outcome {admin.alter_group_offsets("g", {tp("orders", 0) => 1, tp("ghost", 0) => 1})}
+            expect(error).to be_a(PK::Errors::UnknownTopicOrPartition)
+            expect(error.message).to be(:include?, "ghost-0")
+            expect(error.message).not.to be(:include?, "orders-0")
+            expect(directory.groups["g"].offsets).to be == {["orders", 0] => 1}
+          end
+        end
+      end
+
+      it "retries on the new coordinator when it moved" do
+        ad_two_brokers do |admin, directory, one, two|
+          directory.add_group("g", coordinator: 1, state: "Empty")
+          lookups = 0
+          one.on(10) do |request|
+            lookups += 1
+            one.send(:find_coordinator, request, naming: lookups == 1 ? 2 : 1)
+          end
+          admin.alter_group_offsets("g", {tp("orders", 0) => 6})
+          expect(directory.groups["g"].offsets).to be == {["orders", 0] => 6}
+          expect(lookups).to be == 2
+        end
+      end
+
+      it "sends the request to the group's coordinator" do
+        ad_two_brokers do |admin, directory, one, two|
+          directory.add_group("g", coordinator: 2, state: "Empty")
+          admin.alter_group_offsets("g", {tp("orders", 0) => 6})
+          expect(one.requests_for(8)).to be(:empty?)
+          expect(two.requests_for(8).size).to be == 1
+        end
+      end
+
+      it "validates the arguments before sending anything" do
+        ad_run(topics: {}) do |admin, broker|
+          expect {admin.alter_group_offsets("", {tp("t", 0) => 1})}.to raise_exception(PK::ConfigError)
+          expect {admin.alter_group_offsets("g", {})}.to raise_exception(PK::ConfigError)
+          expect {admin.alter_group_offsets("g", [[tp("t", 0), 1]])}.to raise_exception(PK::ConfigError)
+          expect {admin.alter_group_offsets("g", {tp("t", 0) => -1})}.to raise_exception(PK::ConfigError)
+          expect {admin.alter_group_offsets("g", {tp("t", 0) => "1"})}.to raise_exception(PK::ConfigError)
+          expect {admin.alter_group_offsets("g", {"t-0" => 1})}.to raise_exception(PK::ConfigError)
+          expect(broker.requests_for(8)).to be(:empty?)
+        end
+      end
+    end
+
+    describe "#delete_group_offsets" do
+      it "deletes the offsets of the given partitions and returns nil" do
+        directory = ad_offsets_directory("g" => {offsets: {["orders", 0] => 5, ["orders", 1] => 6, ["audit", 0] => 1}})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            expect(admin.delete_group_offsets("g", [tp("orders", 0), ["audit", 0]])).to be == nil
+            expect(directory.groups["g"].offsets).to be == {["orders", 1] => 6}
+            message = broker.requests_for(47).last.message
+            expect(message.group_id).to be == "g"
+            expect(message.topics.map(&:name).sort).to be == ["audit", "orders"]
+          end
+        end
+      end
+
+      it "fails the partitions of a subscribed topic with GroupSubscribedToTopic and deletes the others" do
+        directory = ad_offsets_directory
+        directory.add_group("live", members: [ad_member("m", partitions: [["orders", 0]])],
+          offsets: {["orders", 0] => 5, ["audit", 0] => 1})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            error = pt_outcome {admin.delete_group_offsets("live", [tp("orders", 0), tp("audit", 0)])}
+            expect(error).to be_a(PK::Errors::GroupSubscribedToTopic)
+            expect(error.message).to be(:include?, "orders-0")
+            expect(error.message).not.to be(:include?, "audit-0")
+            expect(directory.groups["live"].offsets.keys).to be == [["orders", 0]]
+          end
+        end
+      end
+
+      it "raises GroupIdNotFound for an unknown group and the partition error for an uncommitted partition" do
+        directory = ad_offsets_directory("g" => {offsets: {["orders", 0] => 5}})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            expect(pt_outcome {admin.delete_group_offsets("ghost", [tp("orders", 0)])}).to be_a(PK::Errors::GroupIdNotFound)
+            expect(pt_outcome {admin.delete_group_offsets("g", [tp("orders", 2)])}).to be_a(PK::Errors::UnknownTopicOrPartition)
+          end
+        end
+      end
+
+      it "looks the coordinator up again when it moved" do
+        ad_two_brokers do |admin, directory, one, two|
+          directory.add_group("g", coordinator: 1, state: "Empty", offsets: {["orders", 0] => 4})
+          lookups = 0
+          one.on(10) do |request|
+            lookups += 1
+            one.send(:find_coordinator, request, naming: lookups == 1 ? 2 : 1)
+          end
+          admin.delete_group_offsets("g", [tp("orders", 0)])
+          expect(directory.groups["g"].offsets).to be(:empty?)
+          expect(lookups).to be == 2
+        end
+      end
+
+      it "validates the arguments before sending anything" do
+        ad_run(topics: {}) do |admin, broker|
+          expect {admin.delete_group_offsets("", [tp("t", 0)])}.to raise_exception(PK::ConfigError)
+          expect {admin.delete_group_offsets("g", [])}.to raise_exception(PK::ConfigError)
+          expect {admin.delete_group_offsets("g", nil)}.to raise_exception(PK::ConfigError)
+          expect {admin.delete_group_offsets("g", ["t-0"])}.to raise_exception(PK::ConfigError)
+          expect(broker.requests_for(47)).to be(:empty?)
+        end
+      end
+    end
+
+    describe "#reset_group_offsets" do
+      def reset_directory
+        directory = ad_offsets_directory("g" => {offsets: {["orders", 0] => 5, ["orders", 1] => 5, ["orders", 2] => 5}})
+        directory.log("orders", 0).append([{value: "a", timestamp: 1000}, {value: "b", timestamp: 2000}, {value: "c", timestamp: 3000}, {value: "d", timestamp: 4000}])
+        directory.log("orders", 1).append([{value: "a", timestamp: 500}, {value: "b", timestamp: 900}])
+        directory
+      end
+
+      it "moves the group to the earliest or latest offsets of every partition of the topic" do
+        directory = reset_directory
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            expect(admin.reset_group_offsets("g", "orders", to: :latest)).to be == {tp("orders", 0) => 4, tp("orders", 1) => 2, tp("orders", 2) => 0}
+            expect(directory.groups["g"].offsets).to be == {["orders", 0] => 4, ["orders", 1] => 2, ["orders", 2] => 0}
+            expect(admin.reset_group_offsets("g", "orders", to: :earliest).values).to be == [0, 0, 0]
+            expect(directory.groups["g"].offsets.values).to be == [0, 0, 0]
+          end
+        end
+      end
+
+      it "moves the group to the first record at or after a Time, or to the end where there is none" do
+        directory = reset_directory
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            expect(admin.reset_group_offsets("g", "orders", to: Time.at(2.5)).transform_values {|o| o}).to be == {
+              tp("orders", 0) => 2, tp("orders", 1) => 2, tp("orders", 2) => 0}
+            expect(directory.groups["g"].offsets).to be == {["orders", 0] => 2, ["orders", 1] => 2, ["orders", 2] => 0}
+          end
+        end
+      end
+
+      it "refuses an active group" do
+        directory = reset_directory
+        directory.add_group("live", members: [ad_member("m", partitions: [["orders", 0]])])
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+            expect(pt_outcome {admin.reset_group_offsets("live", "orders", to: :earliest)}).to be_a(PK::Errors::UnknownMemberId)
+          end
+        end
+      end
+
+      it "validates its arguments and refuses an unknown topic" do
+        ad_run(topics: {"orders" => 1}) do |admin|
+          expect {admin.reset_group_offsets("g", "orders", to: :middle)}.to raise_exception(PK::ConfigError)
+          expect {admin.reset_group_offsets("g", "orders", to: 5)}.to raise_exception(PK::ConfigError)
+          expect {admin.reset_group_offsets("", "orders", to: :latest)}.to raise_exception(PK::ConfigError)
+          expect {admin.reset_group_offsets("g", "a b", to: :latest)}.to raise_exception(PK::ConfigError)
+          expect(pt_outcome {admin.reset_group_offsets("g", "ghost", to: :latest)}).to be_a(PK::Errors::UnknownTopicOrPartition)
+        end
+      end
+    end
+  end
+
   it "refuses the group and config calls once closed" do
     ad_run(topics: {"t" => 1}) do |admin|
       admin.close
       expect {admin.describe_group("g")}.to raise_exception(PK::StateError)
       expect {admin.delete_group("g")}.to raise_exception(PK::StateError)
       expect {admin.list_groups}.to raise_exception(PK::StateError)
+      expect {admin.list_group_offsets("g")}.to raise_exception(PK::StateError)
+      expect {admin.alter_group_offsets("g", {PK::TopicPartition.new("t", 0) => 1})}.to raise_exception(PK::StateError)
+      expect {admin.delete_group_offsets("g", [["t", 0]])}.to raise_exception(PK::StateError)
+      expect {admin.reset_group_offsets("g", "t", to: :latest)}.to raise_exception(PK::StateError)
       expect {admin.describe_configs(:topic, "t")}.to raise_exception(PK::StateError)
       expect {admin.create_partitions("t", 2)}.to raise_exception(PK::StateError)
       expect {admin.alter_configs(:topic, "t", set: {"a" => "b"})}.to raise_exception(PK::StateError)

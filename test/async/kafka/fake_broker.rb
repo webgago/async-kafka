@@ -42,7 +42,8 @@ class FakeBroker
 
   # A consumer group the fake brokers know (Admin tests): `coordinator` is the node id that coordinates it (nil: the first
   # broker), `members` are FakeMember entries (metadata and assignment are the raw consumer-protocol bytes).
-  FakeGroup = Struct.new(:id, :coordinator, :state, :protocol_type, :protocol, :members, keyword_init: true)
+  # `offsets` is {[topic, partition] => offset} committed for the group (OffsetCommit / OffsetFetch / OffsetDelete).
+  FakeGroup = Struct.new(:id, :coordinator, :state, :protocol_type, :protocol, :members, :offsets, keyword_init: true)
   FakeMember = Struct.new(:member_id, :group_instance_id, :client_id, :client_host, :metadata, :assignment,
     keyword_init: true)
 
@@ -73,9 +74,9 @@ class FakeBroker
     end
 
     # Registers a consumer group for the Admin group calls.
-    def add_group(id, coordinator: nil, state: "Stable", protocol_type: "consumer", protocol: "range", members: [])
+    def add_group(id, coordinator: nil, state: "Stable", protocol_type: "consumer", protocol: "range", members: [], offsets: {})
       @groups[id] = FakeGroup.new(id: id, coordinator: coordinator, state: state, protocol_type: protocol_type,
-        protocol: protocol, members: members)
+        protocol: protocol, members: members, offsets: offsets.dup)
     end
 
     def coordinator_of(group_id) = @groups[group_id]&.coordinator || @brokers.first.node_id
@@ -314,6 +315,9 @@ class FakeBroker
     when 15 then describe_groups(request)
     when 16 then list_groups(request)
     when 42 then delete_groups(request)
+    when 8 then offset_commit(request)
+    when 9 then offset_fetch(request)
+    when 47 then offset_delete(request)
     when 32 then describe_configs(request)
     when 37 then create_partitions(request)
     when 44 then incremental_alter_configs(request)
@@ -475,6 +479,84 @@ class FakeBroker
       Messages::DeleteGroupsResponse::DeletableGroupResult.new(group_id: id, error_code: code)
     end
     Messages::DeleteGroupsResponse.new(results: results)
+  end
+
+  # A group's offsets (Admin tests). A commit with generation -1 and no member id is the "simple" commit: an unknown
+  # group is created Empty, a group with members refuses it (UNKNOWN_MEMBER_ID).
+  def offset_commit(request)
+    m = request.message
+    group = @directory.groups[m.group_id]
+    topics = m.topics.map do |t|
+      partitions = t.partitions.map do |p|
+        code = if !coordinates?(m.group_id) then 16
+        elsif group && group.members.any? then 25
+        elsif @directory.topics[t.name].nil? then 3
+        else
+          group ||= @directory.add_group(m.group_id, state: "Empty")
+          group.offsets[[t.name, p.partition_index]] = p.committed_offset
+          0
+        end
+        Messages::OffsetCommitResponse::OffsetCommitResponsePartition.new(partition_index: p.partition_index, error_code: code)
+      end
+      Messages::OffsetCommitResponse::OffsetCommitResponseTopic.new(name: t.name, partitions: partitions)
+    end
+    Messages::OffsetCommitResponse.new(topics: topics)
+  end
+
+  def offset_fetch(request)
+    m = request.message
+    id = request.version >= 8 ? m.groups.first.group_id : m.group_id
+    asked = request.version >= 8 ? m.groups.first.topics : m.topics
+    group = @directory.groups[id]
+    code = coordinates?(id) ? 0 : 16
+    stored = (group && code.zero?) ? group.offsets : {}
+    entries = if asked.nil? then stored.keys.group_by(&:first).map {|name, keys| [name, keys.map(&:last)]}
+    else asked.map {|t| [t.name, t.partition_indexes]}
+    end
+    partition_class = request.version >= 8 ? Messages::OffsetFetchResponse::OffsetFetchResponsePartitions : Messages::OffsetFetchResponse::OffsetFetchResponsePartition
+    topic_class = request.version >= 8 ? Messages::OffsetFetchResponse::OffsetFetchResponseTopics : Messages::OffsetFetchResponse::OffsetFetchResponseTopic
+    topics = entries.map do |name, indexes|
+      partitions = indexes.map do |i|
+        partition_class.new(partition_index: i, committed_offset: stored.fetch([name, i], -1), committed_leader_epoch: -1,
+          metadata: stored.key?([name, i]) ? "" : nil, error_code: 0)
+      end
+      topic_class.new(name: name, partitions: partitions)
+    end
+    if request.version >= 8
+      Messages::OffsetFetchResponse.new(groups: [Messages::OffsetFetchResponse::OffsetFetchResponseGroup.new(group_id: id, topics: topics, error_code: code)])
+    else
+      Messages::OffsetFetchResponse.new(topics: topics, error_code: code)
+    end
+  end
+
+  # OffsetDelete: a topic in a member's assignment (of a group that is not Empty) refuses with
+  # GROUP_SUBSCRIBED_TO_TOPIC (86); an unknown group is GROUP_ID_NOT_FOUND.
+  def offset_delete(request)
+    m = request.message
+    group = @directory.groups[m.group_id]
+    group_code = if !coordinates?(m.group_id) then 16
+    elsif group.nil? then 69
+    else 0
+    end
+    topics = m.topics.map do |t|
+      partitions = t.partitions.map do |p|
+        code = if group_code.nonzero? then 0
+        elsif group.state != "Empty" && group_subscribed?(group, t.name) then 86
+        elsif !group.offsets.key?([t.name, p.partition_index]) then 3
+        else group.offsets.delete([t.name, p.partition_index]) && 0
+        end
+        Messages::OffsetDeleteResponse::OffsetDeleteResponsePartition.new(partition_index: p.partition_index, error_code: code)
+      end
+      Messages::OffsetDeleteResponse::OffsetDeleteResponseTopic.new(name: t.name, partitions: partitions)
+    end
+    Messages::OffsetDeleteResponse.new(error_code: group_code, topics: group_code.zero? ? topics : [])
+  end
+
+  # Does a member of the group have the topic in its assignment?
+  def group_subscribed?(group, topic)
+    group.members.any? do |member|
+      Protocol::ConsumerProtocol.decode_assignment(member.assignment).partitions.any? {|t, _| t == topic}
+    end
   end
 
   # Resource type 2 is a topic, 4 a broker. A topic answers its configs (source 1) over a default (source 5); a
