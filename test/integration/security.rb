@@ -450,7 +450,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
 
             # a tool-made ACL shows up too
             is_cli("kafka-acls.sh", "--bootstrap-server", "localhost:9092", "--add", "--allow-principal", principal, "--operation", "Describe", "--topic", topic)
-            expect(admin.describe_acls(principal: principal, operation: :describe).map(&:resource_name)).to be == [topic]
+            expect(admin.describe_acls(principal: principal, resource_type: :topic, operation: :describe).map(&:resource_name)).to be == [topic]
 
             gone = admin.delete_acls([read.to_filter, {principal: principal, resource_type: :group}, {principal: "User:nobody-#{topic}"}])
             expect(gone.map(&:ok?)).to be == [true, true, true]

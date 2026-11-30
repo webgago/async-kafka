@@ -276,6 +276,15 @@ if ENV["KAFKA_BOOTSTRAP"]
         group = ia_unique("admin-members-group")
         Sync do |task|
           IT::Admin.open(bootstrap_servers: IT_BOOTSTRAP) do |admin|
+            # Kafka 4.0 serves the consumer protocol by default; a 3.x broker does not (see consumer_groups.rb)
+            if protocol == :consumer
+              node = admin.describe_cluster.controller_id
+              rebalance = admin.describe_configs(:broker, node, keys: ["group.coordinator.rebalance.protocols"]).first&.value.to_s
+              unless rebalance.include?("consumer")
+                warn "skipped: the broker does not serve the consumer group protocol"
+                next
+              end
+            end
             admin.create_topic(topic, partitions: 2)
             consumers = []
             begin
