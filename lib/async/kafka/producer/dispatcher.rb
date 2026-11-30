@@ -100,6 +100,7 @@ module Async
         def schedule
           now = @config.clock.call
           refresh_leaders
+          @accumulator.release_held(@tracker.completed_epoch) # after routing: a released batch goes to the new leader
           expire_batches(now)
           deadline = refresh_leaderless(now)
           @idempotence.start(@root)
@@ -182,6 +183,8 @@ module Async
         # leader fail with them.
         def metadata_round(topics, error)
           if error
+            # Batches held for this round are retried (and ask again) instead of waiting for a later one.
+            @accumulator.release_held(@tracker.completed_epoch, topics)
             fail_leaderless(topics, error) unless transient?(error)
           else
             fail_topics_with_errors(@cluster.cached_metadata, topics)

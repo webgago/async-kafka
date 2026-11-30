@@ -43,6 +43,15 @@ describe "Async::Kafka::Consumer::PartitionBuffer" do
     expect(changes.sum(&:last)).to be == 0
   end
 
+  it "keeps the latest epoch when consecutive gaps are merged (KIP-320)" do
+    buffer = CBUF::PartitionBuffer.new
+    buffer.push(CBUF::PartitionBuffer::Chunk.new([], 10, 0, nil, 1))
+    buffer.push(CBUF::PartitionBuffer::Chunk.new([], 20, 0, nil, 2))
+    _records, position = buffer.take(10)
+    expect(position).to be == 20
+    expect(buffer.epoch).to be == 2
+  end
+
   it "moves the position past a chunk's gap, and through empty chunks, without returning records for it" do
     buffer = CBUF::PartitionBuffer.new
     buffer.push(cb_chunk([5, 6], next_offset: 10)) # offsets 7..9 hold only markers / compacted records

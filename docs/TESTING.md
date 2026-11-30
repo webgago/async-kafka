@@ -26,6 +26,11 @@ the repo's `docker-compose.yml`, with `KAFKA_CONTAINER` set and the `runner` bun
 `examples/docker-compose.yml`; locally `EXAMPLES_RUNNER=1` also runs `examples/consume.rb` with async-runner),
 `security` (`security/up.sh` and `rake test:integration:security`) and `restart` (`rake test:integration:restart`).
 
+To run against another broker version, set `KAFKA_VERSION` (an `apache/kafka` image tag; default `4.0.0`), for
+example `KAFKA_VERSION=3.9.2 docker compose up -d`, then run the tests as above with `KAFKA_VERSION` still exported
+(tests that depend on the broker version read it). CI's `integration` job runs 4.0.0 on Ruby 3.3 and 3.4 and 3.9.2 on
+Ruby 3.4 through the same variable.
+
 Any broker works (`KAFKA_BOOTSTRAP=host:port`); the tests create the 3-partition topic `async-kafka-it`
 (`KAFKA_TEST_TOPIC` to rename) themselves and assume the broker advertises `localhost:9092`.
 
@@ -52,6 +57,12 @@ otherwise those two tests just wait longer, up to 40 s and 45 s, and report if c
 The processing tests (`test/integration/processing.rb`, same `KAFKA_CONTAINER` needs, plus the runner group for the
 last part) compare committed offsets with `kafka-consumer-groups.sh`, kill a consuming Ruby process with SIGKILL and
 run the real `async-runner` executable (`--forked` and `--threaded`, SIGTERM, exit codes); they take a few minutes.
+
+The compression tests (`test/integration/compression.rb`, `KAFKA_CONTAINER` required, the snappy, extlz4 and zstd-ruby
+gems installed) write snappy, lz4 and zstd batches with our producer and read them with `kafka-console-consumer.sh`,
+write them with `kafka-console-producer.sh` and `kafka-producer-perf-test.sh` (Java client, batches of several hundred
+KB) and read them with our consumer, and check the stored codec with `kafka-dump-log.sh`; they take a few minutes
+(each Java tool starts a JVM).
 
 The producer integration tests (`test/integration/producer.rb`) read records back with the broker's own
 `kafka-console-consumer.sh` and `kafka-dump-log.sh`, which run inside its Docker container. Name the container

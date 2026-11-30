@@ -1,9 +1,9 @@
 # Single-node KRaft broker for integration tests.
-# Usage: docker compose up -d   (broker on localhost:9092)
+# Usage: docker compose up -d   (broker on localhost:9092; KAFKA_VERSION=3.9.2 docker compose up -d for another version)
 # Note: setting any KAFKA_* variable overrides the image defaults entirely, so all required ones are listed.
 services:
   kafka:
-    image: apache/kafka:4.0.0
+    image: apache/kafka:${KAFKA_VERSION:-4.0.0}
     ports:
       - "9092:9092"
     environment:

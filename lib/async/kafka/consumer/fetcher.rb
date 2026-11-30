@@ -178,6 +178,7 @@ module Async
           result = @offsets.lookup({tp => strategy == :earliest ? Offsets::EARLIEST : Offsets::LATEST}).fetch(tp)
           if state.position.nil? && state.current?(token)
             state.position = state.fetch_offset = result.offset
+            state.position_epoch = state.fetch_epoch = epoch_of(result.leader_epoch)
             kick
           end
           state.position or raise Error, "the position of #{state} was changed while it was being looked up"
@@ -342,13 +343,20 @@ module Async
           return unless state.current?(entry.token) && state.fetch_offset == entry.offset
           code = data.error_code
           if code.zero?
-            accept(state, entry, data)
+            divergence = data.diverging_epoch
+            if divergence && divergence.epoch >= 0 && divergence.end_offset >= 0
+              diverged(state, divergence.end_offset, divergence.epoch, "node #{node_id} reported a diverging epoch")
+            else
+              accept(state, entry, data)
+            end
             follow_preferred_replica(state, data.preferred_read_replica)
           elsif code == Errors::Code::OFFSET_OUT_OF_RANGE
             if from_replica?(state, node_id)
               # A follower may lag behind or have been truncated differently: the leader decides (like the Java
-              # client, which drops the preferred replica and fetches from the leader again).
+              # client, which drops the preferred replica and fetches from the leader again). The position is also
+              # checked against the leader's log (KIP-320) when its epoch is known.
               back_to_leader(state, "offset #{entry.offset} is out of range on the replica")
+              state.await_validation
             else
               out_of_range(state, data)
             end
@@ -409,8 +417,10 @@ module Async
           state.error_count = 0
           state.reset_fetch_size if parsed.batches.positive?
           if parsed.next_offset > state.fetch_offset
-            state.buffer.push(PartitionBuffer::Chunk.new(parsed.records, parsed.next_offset, parsed.bytes))
+            epoch = epoch_of(parsed.epoch)
+            state.buffer.push(PartitionBuffer::Chunk.new(parsed.records, parsed.next_offset, parsed.bytes, nil, epoch))
             state.fetch_offset = parsed.next_offset
+            state.fetch_epoch = epoch if epoch
             @events.notify
           end
           if parsed.error
@@ -433,6 +443,59 @@ module Async
           state.fetch_size = [[needed || 0, state.fetch_size * 2].max, cap].min
           state.error_count += 1
           state.backoff_until = clock + backoff(state)
+        end
+
+        # ---- log truncation (KIP-320) ----
+
+        def epoch_of(epoch) = epoch && epoch >= 0 ? epoch : nil
+
+        # The leader says the log below the fetch offset is not the one this consumer read: the log of the position's
+        # epoch ends at `end_offset` (Fetch v12 `diverging_epoch`; same epoch as what an OffsetsForLeaderEpoch asked).
+        # Anything buffered ahead of the position is dropped. When the position itself is beyond that end, records
+        # the application already got no longer exist: the position moves back to `end_offset` (the records from there
+        # on are read again from the new leader); with auto_offset_reset :none the partition raises LogTruncationError.
+        def diverged(state, end_offset, epoch, reason)
+          if state.position > end_offset
+            truncated(state, end_offset, epoch, reason)
+          else
+            state.discard_buffer
+            state.error_count += 1
+            state.backoff_until = clock + backoff(state)
+          end
+          kick
+        end
+
+        def truncated(state, end_offset, epoch, reason)
+          position = state.position
+          if @settings.auto_offset_reset == :none
+            state.discard_buffer
+            state.halt!(LogTruncationError.new(topic: state.topic, partition: state.partition, offset: position,
+              divergent_offset: end_offset, detail: reason))
+            @events.notify
+            return
+          end
+          @logger.warn(self, "the log of #{state} was truncated (#{reason}): the position #{position} is beyond " \
+            "the end offset #{end_offset} of leader epoch #{epoch}; moving back to #{end_offset}. Up to " \
+            "#{position - end_offset} records already delivered may no longer exist in the log, and the records " \
+            "from #{end_offset} on are read again")
+          state.seek(end_offset, epoch_of(epoch))
+          state.error_count = 0
+        end
+
+        # The leader (or the broker) does not know the epoch of the position at all: apply auto_offset_reset like for
+        # an offset out of range.
+        def truncation_unknown(state, reason)
+          strategy = @settings.auto_offset_reset
+          if strategy == :none
+            state.discard_buffer
+            state.halt!(LogTruncationError.new(topic: state.topic, partition: state.partition,
+              offset: state.position, detail: reason))
+            @events.notify
+          else
+            @logger.warn(self, "the leader no longer knows the epoch #{state.position_epoch} of #{state} at position " \
+              "#{state.position} (#{reason}); resetting to #{strategy}")
+            state.reset_to(strategy)
+          end
         end
 
         def out_of_range(state, data)
@@ -557,7 +620,7 @@ module Async
         def schedule
           now = clock
           sync_watches
-          deadlines = [route(now), start_resets(now), expire_replicas(now)]
+          deadlines = [route(now), start_resets(now), start_validations(now), expire_replicas(now)]
           ensure_brokers
           deadlines << evict_brokers(now)
           wake_brokers
@@ -568,14 +631,17 @@ module Async
         # is missing make the manager poll the metadata with backoff and, after `metadata_wait`, report it.
         def route(now)
           snapshot = @cluster.cached_metadata
+          refresh_epochs(snapshot)
           missing = Set.new
           @positions.states.each do |state|
             next if state.leader || state.await_epoch || state.halted
             info = snapshot&.topics&.[](state.topic)
             part = info && info.error_code.zero? ? info.partition(state.partition) : nil
             if part&.leader? && snapshot.brokers.key?(part.leader)
+              previous = state.leader_epoch
               state.leader = part.leader
               state.leader_epoch = part.leader_epoch
+              state.await_validation if epoch_advanced?(previous, part.leader_epoch)
               state.unavailable_since = nil
             else
               state.unavailable_since ||= now
@@ -595,6 +661,25 @@ module Async
           @unavailable_refresh_at
         end
 
+        def epoch_advanced?(previous, epoch) = previous && previous >= 0 && epoch && epoch > previous
+
+        # A routed partition whose leader epoch went up in the metadata (the same broker, a new epoch: a restart or a
+        # leader that came back): the log may have been truncated, so the position is validated (KIP-320) before
+        # fetching goes on. A partition that moved to another broker is rerouted by the failure of its next request
+        # and validated then. Looked at once per metadata snapshot.
+        def refresh_epochs(snapshot)
+          return if snapshot.nil? || snapshot.equal?(@epochs_snapshot)
+          @epochs_snapshot = snapshot
+          @positions.states.each do |state|
+            next unless state.leader
+            info = snapshot.topics[state.topic]
+            part = info && info.error_code.zero? ? info.partition(state.partition) : nil
+            next unless part && part.leader == state.leader && epoch_advanced?(state.leader_epoch, part.leader_epoch)
+            state.leader_epoch = part.leader_epoch
+            state.await_validation
+          end
+        end
+
         def report_unavailable(state, info, part, now)
           return if now - state.unavailable_since < @settings.metadata_wait || state.error
           code = if info.nil? || !info.error_code.zero? then (info && info.error_code) || Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
@@ -610,8 +695,12 @@ module Async
         end
 
         # Asks the tracker to fetch `topics` (paced by the callers: see `route`); it coalesces with everybody else.
+        # A topic that a round in flight already covers (typically the first round of its watch) is not asked for
+        # again: that round's result is newer than the snapshot `route` just read, and if it still shows no leader
+        # the next pass of `route` asks again.
         def ask_for_metadata(topics)
-          @tracker.stale!(topics.to_a)
+          topics = topics.reject {|topic| @tracker.refreshing_topic?(topic)}
+          @tracker.stale!(topics) unless topics.empty?
         rescue ClosedError
           nil
         end
@@ -646,6 +735,73 @@ module Async
             end
           end
           next_check
+        end
+
+        # ---- position validation (KIP-320) ----
+
+        # Asks each leader (OffsetsForLeaderEpoch) where the log of the epoch of the position of its partitions ends.
+        def start_validations(now)
+          groups = Hash.new {|h, k| h[k] = []}
+          soonest = nil
+          @positions.states.each do |state|
+            next unless state.validate && !state.validating
+            next if state.halted || state.paused || state.held || state.leader.nil? || state.await_epoch
+            if state.backoff_until > now
+              soonest = state.backoff_until if soonest.nil? || state.backoff_until < soonest
+              next
+            end
+            state.validating = true
+            groups[state.leader] << [state, state.token, state.position, state.position_epoch]
+          end
+          groups.each do |node_id, entries|
+            @root.async(annotation: "kafka epoch validation #{node_id}") {validate_positions(node_id, entries)}
+          end
+          soonest
+        end
+
+        def validate_positions(node_id, entries)
+          sent_at = clock
+          targets = entries.to_h {|state, _, _, epoch| [state.tp, [epoch, state.leader_epoch]]}
+          begin
+            answers = @offsets.epoch_ends(node_id, targets)
+          rescue UnsupportedVersionError
+            # An old broker cannot tell: carry on without validation (it cannot report a divergence either).
+            entries.each {|state, token, _, _| state.validate = false if state.current?(token)}
+            return
+          rescue Error => e
+            entries.each {|state, token, _, _| fail_partition(state, token, e, sent_at)}
+            return
+          end
+          entries.each do |state, token, position, _|
+            next unless state.current?(token) && state.validate && state.position == position
+            answer = answers[state.tp]
+            code = answer ? answer.error_code : Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
+            if code.zero?
+              validated(state, answer)
+            else
+              error = Errors.exception_for(code, "OffsetsForLeaderEpoch (position validation) for #{state}")
+              fail_partition(state, token, error, sent_at)
+            end
+          end
+        ensure
+          entries.each {|state, _, _, _| state.validating = false}
+          @wakeup.set
+          wake_brokers
+        end
+
+        def validated(state, answer)
+          if answer.end_offset.negative? || answer.leader_epoch.negative?
+            state.validate = false
+            truncation_unknown(state, "OffsetsForLeaderEpoch had no end offset for it")
+          elsif answer.end_offset < state.position
+            state.validate = false
+            truncated(state, answer.end_offset, answer.leader_epoch, "validating the position after a leader change")
+          else
+            state.validate = false
+            state.error_count = 0
+            state.backoff_until = 0
+          end
+          kick
         end
 
         # ---- offset resets (a partition without a position) ----
@@ -690,6 +846,7 @@ module Async
             code = answer ? answer.error_code : Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
             if code.zero? && answer.offset >= 0
               state.position = state.fetch_offset = answer.offset
+              state.position_epoch = state.fetch_epoch = epoch_of(answer.leader_epoch)
               state.error_count = 0
               state.backoff_until = 0
             else

@@ -19,7 +19,7 @@ module Async
       class BrokerFetcher
         FETCH = Protocol::Messages::FetchRequest
         # What one partition looked like when it was put into a request; answers for a changed `token` are dropped.
-        Entry = Struct.new(:state, :token, :offset, :size)
+        Entry = Struct.new(:state, :token, :offset, :size, :epoch)
 
         # Fetch connections per broker: lane 0 is the Fetcher's own, lane 1 belongs to `side_owner`.
         LANES = 2
@@ -90,12 +90,12 @@ module Async
         end
 
         def fetch_states(states, lane)
-          entries = states.map {|s| Entry.new(s, s.token, s.fetch_offset, s.fetch_size)}
+          entries = states.map {|s| Entry.new(s, s.token, s.fetch_offset, s.fetch_size, s.fetch_epoch)}
           sent_at = @fetcher.clock
           begin
             connection = @fetcher.cluster.connection(@node_id, purpose: :fetch, owner: lane.zero? ? @fetcher : @side_owner)
             version = connection.version_for(FETCH)
-            response = connection.request(build_request(entries), version: version)
+            response = connection.request(build_request(entries, version), version: version)
           rescue UnsupportedVersionError => e
             @fetcher.fetch_halted(entries, e)
             return
@@ -122,13 +122,15 @@ module Async
         end
 
         # No fetch sessions (session_id 0 / epoch -1): every request lists its partitions in full.
-        def build_request(entries)
+        #
+        # `last_fetched_epoch` (v12+, KIP-320) is the leader epoch of the batch before the fetch offset, -1 when not known.
+        def build_request(entries, version)
           settings = @fetcher.settings
           topics = entries.group_by {|entry| entry.state.topic}.map do |name, group|
             partitions = group.map do |entry|
               FETCH::FetchPartition.new(partition: entry.state.partition,
                 current_leader_epoch: entry.state.leader_epoch || -1, fetch_offset: entry.offset,
-                last_fetched_epoch: -1, log_start_offset: -1, partition_max_bytes: entry.size)
+                last_fetched_epoch: version >= 12 ? entry.epoch || -1 : -1, log_start_offset: -1, partition_max_bytes: entry.size)
             end
             FETCH::FetchTopic.new(topic: name, partitions: partitions)
           end

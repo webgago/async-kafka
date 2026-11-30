@@ -43,6 +43,8 @@ require_relative "delete_topics_request"
 require_relative "delete_topics_response"
 require_relative "init_producer_id_request"
 require_relative "init_producer_id_response"
+require_relative "offset_for_leader_epoch_request"
+require_relative "offset_for_leader_epoch_response"
 require_relative "describe_configs_request"
 require_relative "describe_configs_response"
 require_relative "sasl_authenticate_request"
@@ -53,6 +55,8 @@ require_relative "delete_groups_request"
 require_relative "delete_groups_response"
 require_relative "incremental_alter_configs_request"
 require_relative "incremental_alter_configs_response"
+require_relative "offset_delete_request"
+require_relative "offset_delete_response"
 
 module Async
   module Kafka
@@ -78,11 +82,13 @@ module Async
           19 => {name: "CreateTopics", request: CreateTopicsRequest, response: CreateTopicsResponse}.freeze,
           20 => {name: "DeleteTopics", request: DeleteTopicsRequest, response: DeleteTopicsResponse}.freeze,
           22 => {name: "InitProducerId", request: InitProducerIdRequest, response: InitProducerIdResponse}.freeze,
+          23 => {name: "OffsetForLeaderEpoch", request: OffsetForLeaderEpochRequest, response: OffsetForLeaderEpochResponse}.freeze,
           32 => {name: "DescribeConfigs", request: DescribeConfigsRequest, response: DescribeConfigsResponse}.freeze,
           36 => {name: "SaslAuthenticate", request: SaslAuthenticateRequest, response: SaslAuthenticateResponse}.freeze,
           37 => {name: "CreatePartitions", request: CreatePartitionsRequest, response: CreatePartitionsResponse}.freeze,
           42 => {name: "DeleteGroups", request: DeleteGroupsRequest, response: DeleteGroupsResponse}.freeze,
-          44 => {name: "IncrementalAlterConfigs", request: IncrementalAlterConfigsRequest, response: IncrementalAlterConfigsResponse}.freeze
+          44 => {name: "IncrementalAlterConfigs", request: IncrementalAlterConfigsRequest, response: IncrementalAlterConfigsResponse}.freeze,
+          47 => {name: "OffsetDelete", request: OffsetDeleteRequest, response: OffsetDeleteResponse}.freeze
         }.freeze
       end
     end

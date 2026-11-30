@@ -202,6 +202,19 @@ time. Create topics with the [Admin](admin.md) class.
 Retriable errors refresh the metadata, once for many concurrent failures, and retry with jittered backoff until
 `delivery_timeout`. Then the records fail with `DeliveryTimeoutError`, which carries `last_error`.
 
+### Leader changes
+
+After an error that means the partition's leader moved (`NOT_LEADER_OR_FOLLOWER`, `LEADER_NOT_AVAILABLE`,
+`UNKNOWN_TOPIC_OR_PARTITION`, the epoch errors, ...) the batch is held until the metadata refresh it asked for has
+completed, and is then sent to the leader of the new metadata. It is not resent to the old leader while the refresh is
+still running, so a slow refresh does not use up `retries`. A held batch still ends at `delivery_timeout`. If the refresh
+itself fails, the batch is retried after its backoff and asks again, as before.
+
+When the broker answers `NOT_LEADER_OR_FOLLOWER` to a Produce v10+ request (KIP-951) it also names the new leader and its
+epoch, and the endpoints of brokers the client may not know. If that epoch is newer than the cached one, the producer
+updates its cached leader at once and resends to the new leader without a Metadata request. An older or equal epoch, or a
+leader it cannot reach, is ignored and the normal refresh runs. Adaptive partitioning is not implemented.
+
 The limit holds for a batch in flight too. Its request is abandoned when the batch's budget is spent. That closes the
 connection, as a request timeout does, and leaves the outcome of the batch unknown. An idempotent producer then renews
 its producer id.

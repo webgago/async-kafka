@@ -208,12 +208,37 @@ partition go to that broker. Positions, offsets and ordering are unchanged. The 
 - a request to the replica fails (connection error, `NOT_LEADER_OR_FOLLOWER`, `REPLICA_NOT_AVAILABLE`,
   `OFFSET_NOT_AVAILABLE`, ...), after the usual backoff;
 - the replica answers `OFFSET_OUT_OF_RANGE`: the position is not reset, the leader is asked instead (a follower may lag
-  behind the leader);
+  behind the leader) and the position is validated against the leader's log (see "Log truncation");
 - the leader of the partition changes;
 - `metadata_max_age` has passed since the leader last named the replica (every answer from the leader that names it
   renews it).
 
 Without `client_rack` (the default) every Fetch goes to the leader and sends an empty `rack_id`.
+
+### Log truncation (KIP-320)
+
+After a leader change the new leader's log can be shorter than what the consumer already read: records that were not
+replicated in time are lost. The consumer notices this the way the Java client does and moves its position instead of
+silently skipping or re-reading the wrong offsets.
+
+- It remembers the leader epoch of the last record batch it read for every partition and sends it as
+  `last_fetched_epoch` in every Fetch (v12+, together with the current leader epoch from the metadata). A broker whose log
+  no longer continues that epoch at the fetch offset answers with a `diverging_epoch`: the offset where that epoch ends.
+- When the leader epoch of an assigned partition goes up in the metadata, the consumer asks the leader where the log of
+  its position's epoch ends (`OffsetsForLeaderEpoch`, API 23) before it fetches again. The same check runs when a
+  preferred read replica (follower fetching) answered `OFFSET_OUT_OF_RANGE`. The position is only checked when its epoch is
+  known: it is not after a `seek`, and a position resolved by `auto_offset_reset` or `seek_to_*` takes the epoch
+  ListOffsets returned. An offset read from a committed offset has no epoch yet.
+
+When the log ends below the position, the position moves back to that end offset, a warning says how many records
+that delivered may no longer exist (and will be read again from the new leader), and fetching goes on. Whatever was
+buffered ahead is dropped. With `auto_offset_reset: :none` the consumer cannot move itself: `poll` raises
+`LogTruncationError` (a subclass of `OffsetOutOfRangeError` with `divergent_offset`) and the partition waits for a
+`seek`. If the leader does not know the position's epoch at all, `auto_offset_reset` applies as for an offset out of
+range (`:earliest` or `:latest`, or `LogTruncationError` for `:none`).
+
+Brokers without Fetch v12 or without `OffsetsForLeaderEpoch` v3 (Kafka before 2.1) cannot report truncation: the
+consumer behaves as before there.
 
 ### Backpressure
 
@@ -239,6 +264,8 @@ stable offset. Control records are never returned in either mode.
 - **Offset out of range.** `auto_offset_reset` is applied once what was already buffered has been delivered. With
   `:none`, `poll` raises `OffsetOutOfRangeError` and the partition waits for a seek. A partition without a position
   raises `NoOffsetError`.
+- **Log truncation.** See "Log truncation" above: the position moves back to the truncation point, or with
+  `auto_offset_reset: :none` `poll` raises `LogTruncationError`.
 - **Leader changes.** `NOT_LEADER_OR_FOLLOWER`, fenced or unknown epochs and broker connection errors unroute the
   partition. The consumer refreshes the metadata once for all affected partitions and retries with jittered backoff,
   never in a hot loop.

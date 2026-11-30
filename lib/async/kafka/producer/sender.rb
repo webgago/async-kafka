@@ -215,7 +215,7 @@ module Async
           batches.each do |batch|
             result = by_partition[[batch.topic, batch.partition]]
             if result
-              handle_partition(batch, result)
+              handle_partition(batch, result, response)
             else
               error = Errors.exception_for(UNKNOWN_SERVER_ERROR, "#{batch}: the broker's Produce response omitted the partition")
               # The broker may have stored the batch without reporting it: an unknown outcome, so an idempotent
@@ -229,7 +229,7 @@ module Async
           @throttled_until = [@throttled_until, clock + throttle / 1000.0].max if throttle.positive?
         end
 
-        def handle_partition(batch, result)
+        def handle_partition(batch, result, response = nil)
           code = result.error_code
           return delivered(batch, result.base_offset, result.log_append_time_ms) if code.zero?
           return delivered(batch, result.base_offset, -1) if code == DUPLICATE_SEQUENCE_NUMBER && idempotent?
@@ -251,13 +251,29 @@ module Async
           elsif AMBIGUOUS_CODES.include?(code) && !idempotent? && !@config.retry_ambiguous
             fail_batch(batch, error, applied: :unknown) # at most once: do not resend what may be stored
           elsif Errors.for_code(code).retriable?
-            retry_or_fail(batch, error, refresh: STALE_METADATA_CODES.include?(code))
+            retry_or_fail(batch, error, refresh: STALE_METADATA_CODES.include?(code) && !leader_hinted?(batch, code, result, response))
           else
             fail_batch(batch, error, applied: false)
           end
         end
 
         def idempotent? = @idempotence.enabled?
+
+        # KIP-951 (Produce v10+): NOT_LEADER_OR_FOLLOWER may carry the new leader and its epoch, and the endpoints of
+        # brokers we may not know. When that is newer than the cached leader the cache is updated at once and the
+        # batches of the partition are routed to the new leader, so no metadata round is needed. Returns whether it did.
+        def leader_hinted?(batch, code, result, response)
+          return false unless code == Code::NOT_LEADER_OR_FOLLOWER && response
+          hint = result.current_leader or return false
+          return false if hint.leader_id.negative? || hint.leader_epoch.negative?
+          endpoints = (response.node_endpoints || []).map do |node|
+            Broker.new(node_id: node.node_id, host: node.host, port: node.port, rack: node.rack)
+          end
+          return false unless @context.cluster.apply_leader_hint(batch.topic, batch.partition,
+            leader_id: hint.leader_id, leader_epoch: hint.leader_epoch, endpoints: endpoints)
+          @accumulator.assign_leaders # route the partition now, before the retry backoff ends
+          true
+        end
 
         def broker_error(batch, result)
           detail = "#{batch} (#{batch.size} records)"
@@ -312,7 +328,13 @@ module Async
           end
           batch.retry_at = clock + @config.backoff.delay(batch.attempts)
           @accumulator.requeue(batch)
-          @context.on_refresh.call([batch.topic], sent_at: batch.sent_at) if refresh
+          if refresh
+            # Hold the batch until the metadata round it asked for has completed: sent sooner, it would reach the old
+            # leader again and spend another retry. The dispatcher releases it (after routing it to the leader of the
+            # new metadata), or the delivery_timeout ends it.
+            epoch = @context.on_refresh.call([batch.topic], sent_at: batch.sent_at)
+            @accumulator.hold(batch, epoch) if epoch.is_a?(Integer)
+          end
           @context.wake.call
         end
 

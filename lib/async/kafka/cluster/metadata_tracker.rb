@@ -85,6 +85,10 @@ module Async
         def closed? = @closed
         def refreshing? = !@in_flight.nil?
 
+        # True while a round that covers `topic` is in flight: whatever it fetches is newer than anything read before
+        # now, so a caller that only has stale data to report need not ask for another round.
+        def refreshing_topic?(topic) = !@in_flight.nil? && @in_flight.include?(topic)
+
         # Seconds since `topic` was last fetched by a round (or per `seed`), nil when never.
         def age(topic)
           fetched = @fetched_at[topic] || seeded(topic)
