@@ -144,10 +144,11 @@ Test hooks (`@api private`): `logger`, `clock`, `random`.
 |---|---|---|---|---|
 | `client_id` | "async-kafka-admin" | string | client.id | sent to the brokers in every request |
 | `request_timeout` | 30 | seconds | request.timeout.ms | how long the broker may take to carry out one request |
-| `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay before the coordinator of a group is looked up again (jittered, exponential up to retry_backoff_max) |
+| `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay between the attempts of an admin call (jittered, exponential up to retry_backoff_max) |
 | `retry_backoff_max` | 1.0 | seconds | retry.backoff.max.ms | largest delay between retries |
 | `metadata_wait` | 30 | seconds |  | how long `create_topic`, `delete_topic` and `create_partitions` wait for the change to show in the metadata; the call then fails with the topic's own error |
 | `instrumentation` | nil | callable |  | receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); nil (the default) costs nothing; see docs/metrics.md |
+| `api_timeout` | 60 | seconds | default.api.timeout.ms | how long one admin call keeps retrying retriable errors (retries included; each call can override it with `timeout:`); the call then raises Deadline::Exceeded with the last error as its cause |
 
 Test hooks (`@api private`): `clock`, `random`, `logger`.
 
