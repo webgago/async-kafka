@@ -23,6 +23,33 @@ describe "Async::Kafka re-authentication (KIP-368)" do
     (children ? children.each.to_a : []).select {|c| c.annotation.to_s.start_with?("kafka reauth") && !c.finished?}
   end
 
+  # B-52: a deterministic stand-in for a stalled reactor. The clock is injected, so the request is "processed" a chosen
+  # time after the session started, as when the broker's fiber runs late on a loaded runner.
+  class SteppedSasl < FakeSasl
+    attr_writer :clock
+
+    private def now = @clock
+  end
+
+  def expiry_verdict(grace_ms:, late_ms:)
+    sasl = SteppedSasl.new(users: sec_users, session_lifetime_ms: 300, enforce_expiry: true, expiry_grace_ms: grace_ms)
+    sasl.clock = 100.0
+    connection = Object.new
+    disconnect = Class.new
+    state = FakeSasl::State.new(authenticated: true, expires_at: 100.3)
+    sasl.instance_variable_get(:@states)[connection] = state
+    sasl.clock = 100.0 + (300 + late_ms) / 1000.0
+    request = Struct.new(:connection, :api_key).new(connection, 3)
+    sasl.intercept(request, disconnect: disconnect)
+    sasl.events
+  end
+
+  it "tolerates a stalled reactor within the expiry grace and still cuts off a client that is really late" do
+    expect(expiry_verdict(grace_ms: 0, late_ms: 40)).to be == [[:expired, 3]]
+    expect(expiry_verdict(grace_ms: 200, late_ms: 40)).to be == []
+    expect(expiry_verdict(grace_ms: 200, late_ms: 400)).to be == [[:expired, 3]]
+  end
+
   it "stores the session lifetime and starts one timer fiber" do
     reauth_broker do |broker|
       conn = reauth_connection(broker).connect
