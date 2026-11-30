@@ -8,8 +8,12 @@ module Async
     # What this client speaks: the generated classes' VALID_VERSIONS capped by the preferred maxima below.
     # This table is the one place to change when a newer version of an API becomes worth using.
     module ClientVersions
+      #
+      # Fetch 13 is the first version that names topics by id (KIP-516). Produce is not changed here: in the 4.0.0
+      # schemas it ends at v12 (v12 is for transaction protocol v2) and still names topics (topic ids in Produce arrive
+      # with v13, Kafka 4.1).
       PREFERRED_MAX = {
-        "Metadata" => 12, "Produce" => 12, "Fetch" => 12, "ListOffsets" => 7, "OffsetForLeaderEpoch" => 4, "OffsetCommit" => 9,
+        "Metadata" => 12, "Produce" => 12, "Fetch" => 13, "ListOffsets" => 7, "OffsetForLeaderEpoch" => 4, "OffsetCommit" => 9,
         "OffsetFetch" => 9, "FindCoordinator" => 4, "JoinGroup" => 7, "SyncGroup" => 5, "Heartbeat" => 4,
         "LeaveGroup" => 5, "InitProducerId" => 4, "SaslHandshake" => 1, "SaslAuthenticate" => 2,
         "CreateTopics" => 5, "DeleteTopics" => 6, "DescribeConfigs" => 4, "ApiVersions" => 3,

@@ -33,7 +33,8 @@ class FakeBroker
   FetchFault = Struct.new(:codes, :cut, keyword_init: true)
   # What the broker received in one Fetch / ListOffsets request.
   FetchCall = Struct.new(:request, :broker, :partitions, :at, keyword_init: true)
-  FetchPart = Struct.new(:topic, :partition, :offset, :max_bytes, :epoch, :last_epoch)
+  # `topic_id` is the id a v13+ request named (the broker maps it to `topic`; nil `topic`: the id is not hosted here).
+  FetchPart = Struct.new(:topic, :partition, :offset, :max_bytes, :epoch, :last_epoch, :topic_id)
   # What the broker received in one Produce request, with the batches decoded by the project's own codec.
   ProduceCall = Struct.new(:request, :broker, :partitions, keyword_init: true)
   PartitionCall = Struct.new(:topic, :partition, :bytes, :batches, keyword_init: true)
@@ -70,6 +71,8 @@ class FakeBroker
       @strict_first_sequence = strict_first_sequence
       @bump_epochs = bump_epochs
       @topics = topics.transform_values {|v| v.is_a?(Integer) ? v : v.dup}
+      @topic_ids = {}
+      @id_generation = 0
       @brokers = []
       @replicas = {}
       @preferred_replicas = {}
@@ -149,6 +152,23 @@ class FakeBroker
     end
 
     def coordinator_of(group_id) = @groups[group_id]&.coordinator || @brokers.first.node_id
+
+    # The topic id Metadata reports (KIP-516): stable per topic until `recreate_topic`.
+    def topic_id(name) = @topic_ids[name] ||= Digest::MD5.digest(name)
+
+    # The topic that has this id now (nil: no such topic, as after a delete or re-create).
+    def topic_name(id) = @topics.keys.find {|name| topic_id(name) == id}
+
+    # Deletes the topic and creates it again with the same leaders: a new topic id, empty logs, leader epochs from 0.
+    def recreate_topic(name)
+      @id_generation += 1
+      @topic_ids[name] = Digest::MD5.digest("#{name}##{@id_generation}")
+      @topics.fetch(name).each_index do |i|
+        @fetch_logs.delete([name, i])
+        @logs.delete([name, i])
+        @batches.delete([name, i])
+      end
+    end
 
     # The log Fetch and ListOffsets serve for a partition (see FakeLog).
     def log(topic, partition) = @fetch_logs[[topic, partition]]
@@ -478,7 +498,7 @@ class FakeBroker
           Messages::MetadataResponse::MetadataResponsePartition.new(partition_index: i, leader_id: leader,
             error_code: leader.negative? ? 5 : 0, leader_epoch: @directory.log(name, i).leader_epoch, replica_nodes: [leader], isr_nodes: [leader])
         end
-        Messages::MetadataResponse::MetadataResponseTopic.new(name: name, topic_id: Digest::MD5.digest(name),
+        Messages::MetadataResponse::MetadataResponseTopic.new(name: name, topic_id: @directory.topic_id(name),
           is_internal: @directory.internal_topics.include?(name), partitions: partitions)
       end
     end
@@ -1038,9 +1058,11 @@ class FakeBroker
   def fetch(request, hook:)
     message = request.message
     parts = message.topics.flat_map do |topic|
+      by_id = request.version >= 13
+      name = by_id ? @directory.topic_name(topic.topic_id) : topic.topic
       topic.partitions.map do |p|
-        FetchPart.new(topic.topic, p.partition, p.fetch_offset, p.partition_max_bytes, p.current_leader_epoch,
-          p.last_fetched_epoch)
+        FetchPart.new(name, p.partition, p.fetch_offset, p.partition_max_bytes, p.current_leader_epoch,
+          p.last_fetched_epoch, by_id ? topic.topic_id : nil)
       end
     end
     call = FetchCall.new(request: request, broker: self, partitions: parts, at: Process.clock_gettime(Process::CLOCK_MONOTONIC))
@@ -1050,7 +1072,7 @@ class FakeBroker
 
     deadline = call.at + message.max_wait_ms / 1000.0
     loop do
-      response, bytes, errors = build_fetch_response(message, parts, action.is_a?(FetchFault) ? action : nil)
+      response, bytes, errors = build_fetch_response(message, parts, action.is_a?(FetchFault) ? action : nil, request.version)
       done = errors || bytes >= [message.min_bytes, 1].max || message.max_wait_ms.zero? ||
         Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
       return response if done
@@ -1059,17 +1081,18 @@ class FakeBroker
   end
 
   # [response, bytes of records, whether any partition carries an error]
-  def build_fetch_response(message, parts, fault)
+  def build_fetch_response(message, parts, fault, version = 12)
     read_committed = message.isolation_level == 1
     total = 0
     errors = false
-    topics = parts.group_by(&:topic).map do |name, group|
+    topics = parts.group_by {|part| [part.topic, part.topic_id]}.map do |(name, id), group|
       partitions = group.map do |part|
         tp = [part.topic, part.partition]
-        leader = @directory.leader(*tp)
-        log = @directory.log(*tp)
+        leader = part.topic && @directory.leader(*tp)
+        log = part.topic ? @directory.log(*tp) : FakeLog.new # an unknown id has no log (it answers UNKNOWN_TOPIC_ID)
         code = fault&.codes&.[](tp)
-        code ||= if leader.nil? then 3
+        code ||= if part.topic.nil? then 100 # UNKNOWN_TOPIC_ID
+        elsif leader.nil? then 3
         elsif leader != @node_id && !@directory.replica?(part.topic, part.partition, @node_id) then 6
         elsif leader != @node_id then nil
         elsif part.epoch >= 0 && part.epoch < log.leader_epoch then 74
@@ -1106,7 +1129,11 @@ class FakeBroker
           log_start_offset: log.start_offset, diverging_epoch: diverging, records: bytes, preferred_read_replica: preferred || -1,
           aborted_transactions: aborted.map {|a| Messages::FetchResponse::AbortedTransaction.new(producer_id: a.producer_id, first_offset: a.first_offset)})
       end
-      Messages::FetchResponse::FetchableTopicResponse.new(topic: name, partitions: partitions)
+      if version >= 13
+        Messages::FetchResponse::FetchableTopicResponse.new(topic_id: id, partitions: partitions)
+      else
+        Messages::FetchResponse::FetchableTopicResponse.new(topic: name, partitions: partitions)
+      end
     end
     [Messages::FetchResponse.new(responses: topics), total, errors]
   end

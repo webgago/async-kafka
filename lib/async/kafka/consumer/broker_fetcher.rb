@@ -18,8 +18,9 @@ module Async
       # partitions of a running lane are left out of the next request.
       class BrokerFetcher
         FETCH = Protocol::Messages::FetchRequest
+        TOPIC_IDS_FROM = 13
         # What one partition looked like when it was put into a request; answers for a changed `token` are dropped.
-        Entry = Struct.new(:state, :token, :offset, :size, :epoch)
+        Entry = Struct.new(:state, :token, :offset, :size, :epoch, :topic_id)
 
         # Fetch connections per broker: lane 0 is the Fetcher's own, lane 1 belongs to `side_owner`.
         LANES = 2
@@ -95,6 +96,7 @@ module Async
           begin
             connection = @fetcher.cluster.connection(@node_id, purpose: :fetch, owner: lane.zero? ? @fetcher : @side_owner)
             version = connection.version_for(FETCH)
+            version = connection.version_for(FETCH, cap: TOPIC_IDS_FROM - 1) if version >= TOPIC_IDS_FROM && !topic_ids?(entries)
             response = connection.request(build_request(entries, version), version: version)
           rescue UnsupportedVersionError => e
             @fetcher.fetch_halted(entries, e)
@@ -106,6 +108,21 @@ module Async
           throttle = response.throttle_time_ms
           @throttled_until = @fetcher.clock + throttle / 1000.0 if throttle.positive?
           @fetcher.fetch_completed(@node_id, entries, response, sent_at)
+        end
+
+        # Fetch v13+ (KIP-516) names topics by id. The id comes from the cached Metadata. When any topic of the request
+        # has no id there (the metadata came from a broker below Metadata v10, as during a rolling upgrade, and a refresh
+        # may keep choosing that broker), the request goes out as Fetch v12 and names its topics. A topic that was deleted
+        # and created again has a new id; the broker answers UNKNOWN_TOPIC_ID (or INCONSISTENT_TOPIC_ID) to the old one,
+        # the answer refreshes the metadata, and the next request carries the new id.
+        def topic_ids?(entries)
+          metadata = @fetcher.cluster.cached_metadata
+          entries.all? do |entry|
+            id = metadata&.topics&.[](entry.state.topic)&.topic_id
+            next false if id.nil? || id == Protocol::Message::ZERO_UUID
+            entry.topic_id = id
+            true
+          end
         end
 
         # The broker asked this client to back off: no further Fetch to it until the throttle time has passed
@@ -126,13 +143,14 @@ module Async
         # `last_fetched_epoch` (v12+, KIP-320) is the leader epoch of the batch before the fetch offset, -1 when not known.
         def build_request(entries, version)
           settings = @fetcher.settings
+          by_id = version >= TOPIC_IDS_FROM
           topics = entries.group_by {|entry| entry.state.topic}.map do |name, group|
             partitions = group.map do |entry|
               FETCH::FetchPartition.new(partition: entry.state.partition,
                 current_leader_epoch: entry.state.leader_epoch || -1, fetch_offset: entry.offset,
                 last_fetched_epoch: version >= 12 ? entry.epoch || -1 : -1, log_start_offset: -1, partition_max_bytes: entry.size)
             end
-            FETCH::FetchTopic.new(topic: name, partitions: partitions)
+            by_id ? FETCH::FetchTopic.new(topic_id: group.first.topic_id, partitions: partitions) : FETCH::FetchTopic.new(topic: name, partitions: partitions)
           end
           FETCH.new(max_wait_ms: (settings.fetch_max_wait * 1000).round, min_bytes: settings.fetch_min_bytes,
             max_bytes: settings.fetch_max_bytes, isolation_level: settings.isolation_level, session_id: 0,
