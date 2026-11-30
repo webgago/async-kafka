@@ -77,4 +77,21 @@ describe "Async::Kafka::Consumer Fetch by topic id (KIP-516)" do
       end
     end
   end
+
+  it "names topics (Fetch v12) while the metadata has no topic ids, although the broker has Fetch v13" do
+    ranges = CK::Protocol::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+    ranges[3] = (0..9) # Metadata before v10 carries no topic ids
+    FakeBroker.run(topics: {"t" => 1}, ranges: ranges) do |broker|
+      consumer = CK::Consumer.new(bootstrap_servers: broker.address, **ct_options)
+      begin
+        tids_append(ct_log(broker), %w[a b c])
+        consumer.assign([TIDS_TP["t", 0]])
+        expect(ct_values(ct_collect(consumer, 3))).to be == %w[a b c]
+        expect(tids_requested(broker).map(&:first).uniq).to be == [12]
+        expect(tids_requested(broker).map {|r| r[1]}.uniq).to be == ["t"]
+      ensure
+        consumer.close
+      end
+    end
+  end
 end

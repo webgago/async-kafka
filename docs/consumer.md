@@ -192,7 +192,8 @@ to `fetch_max_wait` for the poll to end, so a broker has at most two Fetches (an
 
 The consumer uses Fetch v13, negotiated down: v4-v12 brokers work too. From v13 a Fetch names each topic by its id
 (KIP-516, taken from the cached metadata); a topic that was deleted and created again gets a new id, which the consumer
-picks up from refreshed metadata. Older versions name topics. It does not use fetch sessions yet
+picks up from refreshed metadata. Older versions name topics, and so does a request whose topics have no id in the
+metadata (a rolling upgrade can leave metadata from a broker below Metadata v10). It does not use fetch sessions yet
 (`session_id` 0), so every request lists its partitions in full.
 
 ### Follower fetching

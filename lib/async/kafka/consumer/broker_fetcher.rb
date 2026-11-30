@@ -96,8 +96,7 @@ module Async
           begin
             connection = @fetcher.cluster.connection(@node_id, purpose: :fetch, owner: lane.zero? ? @fetcher : @side_owner)
             version = connection.version_for(FETCH)
-            entries = with_topic_ids(entries, sent_at) if version >= TOPIC_IDS_FROM
-            return if entries.empty?
+            version = connection.version_for(FETCH, cap: TOPIC_IDS_FROM - 1) if version >= TOPIC_IDS_FROM && !topic_ids?(entries)
             response = connection.request(build_request(entries, version), version: version)
           rescue UnsupportedVersionError => e
             @fetcher.fetch_halted(entries, e)
@@ -111,26 +110,19 @@ module Async
           @fetcher.fetch_completed(@node_id, entries, response, sent_at)
         end
 
-        # Fetch v13+ (KIP-516) names topics by id. The id comes from the cached Metadata (a Metadata answer from a
-        # broker that supports Fetch v13 always carries ids). A partition whose topic has no id there is not sent:
-        # it fails like UNKNOWN_TOPIC_ID, which asks for fresh metadata. A topic that was deleted and created again
-        # has a new id; the broker answers UNKNOWN_TOPIC_ID (or INCONSISTENT_TOPIC_ID) to the old one, the answer
-        # refreshes the metadata, and the next request carries the new id.
-        def with_topic_ids(entries, sent_at)
+        # Fetch v13+ (KIP-516) names topics by id. The id comes from the cached Metadata. When any topic of the request
+        # has no id there (the metadata came from a broker below Metadata v10, as during a rolling upgrade, and a refresh
+        # may keep choosing that broker), the request goes out as Fetch v12 and names its topics. A topic that was deleted
+        # and created again has a new id; the broker answers UNKNOWN_TOPIC_ID (or INCONSISTENT_TOPIC_ID) to the old one,
+        # the answer refreshes the metadata, and the next request carries the new id.
+        def topic_ids?(entries)
           metadata = @fetcher.cluster.cached_metadata
-          missing = []
-          entries.each do |entry|
+          entries.all? do |entry|
             id = metadata&.topics&.[](entry.state.topic)&.topic_id
-            if id.nil? || id == Protocol::Message::ZERO_UUID
-              missing << entry
-            else
-              entry.topic_id = id
-            end
+            next false if id.nil? || id == Protocol::Message::ZERO_UUID
+            entry.topic_id = id
+            true
           end
-          return entries if missing.empty?
-          error = Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_ID, "no topic id is known for #{missing.map {|e| e.state.topic}.uniq.join(", ")}")
-          @fetcher.fetch_failed(missing, error, sent_at, node_id: @node_id)
-          entries - missing
         end
 
         # The broker asked this client to back off: no further Fetch to it until the throttle time has passed
