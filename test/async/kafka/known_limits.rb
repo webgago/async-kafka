@@ -107,8 +107,18 @@ describe "known limit: gzip data followed by trailing bytes" do
     expect(Async::Kafka::Compression.default.decompress(:gzip, Zlib.gzip(data) + "\x00".b * 3)).to be == data
   end
 
-  it "stops after the first gzip member: a second concatenated member is silently dropped" do
-    expect(gzip.decompress(Zlib.gzip("first") + Zlib.gzip("second"))).to be == "first"
+  it "decodes every concatenated gzip member, in order (a second member used to be silently dropped)" do
+    expect(gzip.decompress(Zlib.gzip("first") + Zlib.gzip("second") + Zlib.gzip("third"))).to be == "firstsecondthird"
+    big = Random.new(3).bytes(150_000) # members that span several 64 KiB chunks
+    expect(gzip.decompress(Zlib.gzip(big) + Zlib.gzip("tail") + "trailing")).to be == big + "tail"
+    expect(gzip.decompress(Zlib.gzip("a") + Zlib.gzip("b")).encoding).to be == Encoding::BINARY
+  end
+
+  it "applies the size limit to all members together and refuses a truncated later member" do
+    two = Zlib.gzip("x" * 600) + Zlib.gzip("y" * 600)
+    expect {gzip.decompress(two, 1000)}.to raise_exception(Async::Kafka::Protocol::DecompressionSizeError)
+    expect(gzip.decompress(two, 1200).bytesize).to be == 1200
+    expect {gzip.decompress(Zlib.gzip("first") + Zlib.gzip("second").byteslice(0, 14))}.to raise_exception(Async::Kafka::Protocol::DecodeError)
   end
 
   it "still refuses a truncated stream" do
