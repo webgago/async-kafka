@@ -163,7 +163,10 @@ describe "Async::Kafka clients sharing one Cluster" do
       producer.close
       consumer.close
       expect(cluster.connections.size).to be < before
-      expect(ct_until {broker.open_connections.zero?}).to be == true
+      # What stays is at most the cluster's own shared metadata connection ([node, :normal], no owner): a metadata
+      # refresh that ran after the first one (any client's, timing dependent) keeps it open, as the cluster is.
+      expect(cluster.connections.size).to be <= 1
+      expect(ct_until {broker.open_connections == cluster.connections.size}).to be == true
       expect(cluster).not.to be(:closed?)
     end
   end
