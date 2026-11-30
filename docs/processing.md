@@ -158,6 +158,12 @@ repeated.
 With `ordering: :key`, the queued messages of other lanes are dropped as well. A message that already finished beyond a
 dropped queued offset is delivered again to the next owner: at-least-once.
 
+With cooperative rebalancing (`partition_assignors: [:cooperative_sticky]`, see
+[consumer-groups.md](consumer-groups.md)) `on_revoked` and `on_assigned` get only the partitions that leave or arrive.
+Everything above applies to those partitions alone: the processor drains and commits just the revoked partitions'
+handlers, and the handlers and queues of the partitions the member keeps are not touched. They go on processing
+through the whole rebalance, without a pause. Your own `on_revoked:` / `on_assigned:` callbacks get the same smaller lists.
+
 When the membership is lost, nothing is committed and the handlers are cancelled. Their results are discarded.
 
 Your `on_assigned:`, `on_revoked:` and `on_lost:` callbacks run after the processor's own work.

@@ -176,8 +176,8 @@ describe "Async::Kafka::Consumer::Assignors" do
     end
 
     it "rejects unknown names and objects without the interface" do
-      expect {GAssignors.resolve(:"cooperative-sticky")}.to raise_exception(Async::Kafka::ConfigError,
-        message: be(:include?, "cooperative-sticky"))
+      expect {GAssignors.resolve(:"cooperative-range")}.to raise_exception(Async::Kafka::ConfigError,
+        message: be(:include?, "cooperative-range"))
       expect {GAssignors.resolve(Object.new)}.to raise_exception(Async::Kafka::ConfigError)
     end
   end

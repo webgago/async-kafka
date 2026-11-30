@@ -187,7 +187,7 @@ module Async
         # one whose rack holds a replica, a partition moved to even out counts is one the receiver's rack holds, and
         # finally partitions that were not kept (none of the retained claims) are swapped between members when that
         # lets both land on a replica rack.
-        # The cooperative variant (cooperative-sticky, KIP-429) is not built.
+        # The cooperative variant is CooperativeSticky (KIP-429).
         class Sticky
           SUBSCRIPTION_VERSION = 2
 
@@ -372,13 +372,67 @@ module Async
           end
         end
 
-        BUILTIN = {range: Range, roundrobin: RoundRobin, sticky: Sticky}.freeze
+        # KIP-429 cooperative (incremental) rebalancing: the same balanced, sticky assignment as Sticky, but a partition
+        # never changes owner in the rebalance that takes it away from the old one. Where the sticky result would give
+        # a partition to a member that did not own it while another member still owns it (per the owned partitions of
+        # the subscriptions), that partition is left unassigned this time; its old owner revokes it (it is no longer in
+        # its assignment), rejoins at once, and the follow-up rebalance assigns it. A partition whose owner is gone
+        # (left the group, or sends no owned partitions: an eager member gives everything up before it joins) goes to
+        # the new owner directly. This is Java's CooperativeStickyAssignor (same name, "cooperative-sticky"), so both
+        # can share a group.
+        #
+        # Only members that keep their partitions across a rebalance (see Group::Member) may use it: Member runs the
+        # cooperative protocol when every configured assignor answers `cooperative?` with true. Mixing it with an
+        # eager assignor in `partition_assignors` therefore keeps the member eager, as in Java.
+        class CooperativeSticky < Sticky
+          def name = "cooperative-sticky"
+          def cooperative? = true
 
-        # `:range` / `:roundrobin` / `:sticky` (or their names as Strings) become instances; objects must answer #name and #assign.
+          # Java sends only the generation as user data (the owned partitions travel in the subscription itself).
+          def subscription_metadata(topics, owned:, generation:, rack_id: nil)
+            owned = owned.map {|tp| TopicPartition.wrap(tp)}
+            Protocol::ConsumerProtocol.encode_subscription(topics, user_data: self.class.encode_user_data([], generation),
+              version: SUBSCRIPTION_VERSION, owned_partitions: owned, generation_id: generation, rack_id: rack_id)
+          end
+
+          def assign(members, partitions, partition_racks: nil)
+            result = super
+            transferring = partitions_transferring_ownership(members, result)
+            return result if transferring.empty?
+            result.each do |id, tps|
+              result[id] = tps.reject {|tp| transferring[tp] == id}
+            end
+            result
+          end
+
+          private
+
+          # {TopicPartition => receiving member id}: partitions that the assignment adds to one member and takes
+          # away from another (both judged by the owned partitions each member claims, as in Java).
+          def partitions_transferring_ownership(members, result)
+            added = {}
+            revoked = Set.new
+            members.each do |m|
+              owned = m.owned_partitions.map {|tp| TopicPartition.wrap(tp)}
+              assigned = result.fetch(m.member_id) {[]}
+              (assigned - owned).each {|tp| added[tp] = m.member_id}
+              revoked.merge(owned - assigned)
+            end
+            added.select {|tp, _| revoked.include?(tp)}
+          end
+        end
+
+        # Whether `assignor` runs the cooperative protocol: it answers #cooperative? with true.
+        def self.cooperative?(assignor) = assignor.respond_to?(:cooperative?) && assignor.cooperative? == true
+
+        BUILTIN = {range: Range, roundrobin: RoundRobin, sticky: Sticky, cooperative_sticky: CooperativeSticky}.freeze
+
+        # `:range` / `:roundrobin` / `:sticky` / `:cooperative_sticky` (or their names as Strings, "cooperative-sticky"
+        # too) become instances; objects must answer #name and #assign.
         def self.resolve(spec)
           case spec
           when Symbol, String
-            klass = BUILTIN[spec.to_sym] or
+            klass = BUILTIN[spec.to_s.tr("-", "_").to_sym] or
               raise ConfigError, "unknown partition assignor #{spec.inspect} (built in: #{BUILTIN.keys.join(", ")}; " \
                 "or pass an object with #name and #assign)"
             klass.new
