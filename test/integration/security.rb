@@ -454,5 +454,51 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
       end
       warn lines.join("\n")
     end
+
+    # The broker of this suite has the StandardAuthorizer (the plain integration broker has none, where every ACL call
+    # answers SECURITY_DISABLED, which test/integration/admin.rb checks). The anonymous PLAINTEXT user is a super user.
+    it "creates, describes and deletes ACLs with the Admin, and kafka-acls.sh agrees" do
+      topic = is_unique("m8-acl")
+      principal = "User:#{is_unique("acl-user")}"
+      Sync do
+        IT::Admin.open(bootstrap_servers: is_bootstrap(:plaintext)) do |admin|
+          read = IT::Admin::AclBinding.new(resource_type: :topic, resource_name: topic, principal: principal, operation: :read, permission: :allow)
+          deny = IT::Admin::AclBinding.new(resource_type: :topic, resource_name: topic, principal: principal, operation: :write,
+            permission: :deny, host: "10.1.2.3")
+          prefixed = IT::Admin::AclBinding.new(resource_type: :group, resource_name: "#{topic}-", pattern_type: :prefixed,
+            principal: principal, operation: :describe, permission: :allow)
+          bad = IT::Admin::AclBinding.new(resource_type: :topic, resource_name: topic, principal: "bob", operation: :read, permission: :allow)
+          begin
+            results = admin.create_acls([read, deny, prefixed, bad])
+            # the principal must be of the form Type:name: the broker refuses the fourth, and the others stand
+            expect(results.map(&:ok?)).to be == [true, true, true, false]
+            expect(results.last.error).to be_a(IT::Errors::InvalidRequest)
+            expect(admin.create_acls([read]).map(&:ok?)).to be == [true] # creating it again is no error
+
+            mine = admin.describe_acls(principal: principal)
+            expect(mine.sort_by(&:to_s)).to be == [read, deny, prefixed].sort_by(&:to_s)
+            expect(admin.describe_acls(resource_type: :topic, resource_name: topic, principal: principal)).to be == [read, deny]
+            expect(admin.describe_acls(resource_type: :group, resource_name: "#{topic}-abc", pattern_type: :match, principal: principal)).to be == [prefixed]
+            expect(admin.describe_acls(principal: principal, permission: :deny)).to be == [deny]
+            shown = is_cli("kafka-acls.sh", "--bootstrap-server", "localhost:9092", "--list", "--topic", topic)
+            expect(shown).to be(:include?, "(principal=#{principal}, host=*, operation=READ, permissionType=ALLOW)")
+            expect(shown).to be(:include?, "(principal=#{principal}, host=10.1.2.3, operation=WRITE, permissionType=DENY)")
+
+            # a tool-made ACL shows up too
+            is_cli("kafka-acls.sh", "--bootstrap-server", "localhost:9092", "--add", "--allow-principal", principal, "--operation", "Describe", "--topic", topic)
+            expect(admin.describe_acls(principal: principal, resource_type: :topic, operation: :describe).map(&:resource_name)).to be == [topic]
+
+            gone = admin.delete_acls([read.to_filter, {principal: principal, resource_type: :group}, {principal: "User:nobody-#{topic}"}])
+            expect(gone.map(&:ok?)).to be == [true, true, true]
+            expect(gone.map(&:deleted)).to be == [[read], [prefixed], []]
+            expect(admin.describe_acls(principal: principal).map(&:operation).sort).to be == %i[describe write]
+          ensure
+            admin.delete_acls([{principal: principal}])
+          end
+          expect(admin.describe_acls(principal: principal)).to be == []
+          expect(admin.describe_cluster(include_authorized_operations: true).authorized_operations).to be(:include?, :alter)
+        end
+      end
+    end
   end
 end

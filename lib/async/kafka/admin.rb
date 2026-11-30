@@ -12,6 +12,7 @@ require_relative "runtime"
 require_relative "consumer/group/coordinator"
 require_relative "consumer/offsets"
 require_relative "protocol/consumer_protocol"
+require_relative "admin/acl"
 require_relative "admin/delegation_tokens"
 
 module Async
@@ -36,8 +37,10 @@ module Async
     # own `timeout:`. When the budget is spent the call raises Deadline::Exceeded, whose `cause` is the last error. Any
     # other error, and the answer for a resource (TOPIC_ALREADY_EXISTS, UNKNOWN_TOPIC_OR_PARTITION, ...), is raised at
     # once. A request that may already have been applied (sent, then the connection failed) is repeated only for calls
-    # that are safe to repeat: the reads, `alter_configs`, `alter_group_offsets`, `delete_group_offsets` and
-    # `reset_group_offsets`; `create_topic`, `delete_topic`, `create_partitions` and `delete_group` raise instead.
+    # that are safe to repeat: the reads, `alter_configs` (unless it appends), `alter_group_offsets`,
+    # `delete_group_offsets`, `reset_group_offsets`, `create_acls`, `delete_acls` and `delete_records` (unless an
+    # offset is -1); `create_topic`, `delete_topic`, `create_partitions`, `delete_group`, `remove_group_members` and
+    # an appending `alter_configs` raise instead.
     class Admin
       include ClientLifecycle
       include DelegationTokens
@@ -82,13 +85,34 @@ module Async
                         5 => :default, 6 => :dynamic_broker_logger, 7 => :client_metrics, 8 => :group_config}.freeze
       CONFIG_RESOURCE_TYPES = {topic: 2, broker: 4}.freeze
       # IncrementalAlterConfigs operations: SET writes a value, DELETE reverts the config to its default.
+      # APPEND adds values to a list config and SUBTRACT removes them. APPEND is not repeatable: the broker appends
+      # again (cleanup.policy "compact,compact").
       CONFIG_SET = 0
       CONFIG_DELETE = 1
+      CONFIG_APPEND = 2
+      CONFIG_SUBTRACT = 3
 
       # One committed offset of `list_group_offsets`: `offset` is the next offset the group will read, `leader_epoch`
       # the epoch of the leader when it was committed (nil when none was recorded), `metadata` the string committed
       # with it ("" when none).
       CommittedOffset = Data.define(:offset, :leader_epoch, :metadata)
+
+      # `describe_cluster` result: `controller_id` is nil when the cluster does not name one; `brokers` are Broker
+      # entries (node_id, host, port, rack) sorted by node id; `authorized_operations` are the AclOperation names
+      # (:describe, :alter, ...) the principal may do on the cluster, nil unless asked for.
+      ClusterDescription = Data.define(:cluster_id, :controller_id, :brokers, :authorized_operations)
+
+      # The answer for one partition of `delete_records`: `low_watermark` is the new first offset of the partition,
+      # nil when `error` (the exception the broker's answer maps to) is set.
+      DeletedRecords = Data.define(:low_watermark, :error) do
+        def ok? = error.nil?
+      end
+
+      # The answer for one member of `remove_group_members`: `error` is nil when the member was removed. Either
+      # `member_id` or `group_instance_id` is the identifier that was given (the other is nil).
+      MemberRemoval = Data.define(:member_id, :group_instance_id, :error) do
+        def ok? = error.nil?
+      end
 
       # What Consumer::Group::Coordinator reads from its settings.
       CoordinatorSettings = Struct.new(:logger, :retry_backoff, :retry_backoff_max, :clock, :random)
@@ -309,27 +333,40 @@ module Async
 
       # Changes configs of a topic (`:topic`, name) or a broker (`:broker`, node id) and returns nil. `set:` is a Hash
       # of config => value (values are sent as strings), `delete:` an Array of configs to revert to their defaults;
-      # configs that are not named keep their value. Raises the resource's error (Errors::InvalidConfig for a
-      # config or value the broker refuses, Errors::UnknownTopicOrPartition for a missing topic); the broker applies
-      # all of the resource's changes or none. A broker's configs are changed on that broker.
-      def alter_configs(resource_type, resource_name, set: {}, delete: [], timeout: nil)
+      # for a list config (cleanup.policy, ...) `append:` is a Hash of config => value to add to the list and
+      # `subtract:` one of values to take out of it (a value may be an Array of values; `append: {"cleanup.policy" =>
+      # "compact"}` turns "delete" into "delete,compact"). The broker refuses APPEND and SUBTRACT for a config that is
+      # not a list (Errors::InvalidConfig). Configs that are not named keep their value, and a config can be named in
+      # only one of the four. Raises the resource's error (Errors::InvalidConfig for a config or value the broker
+      # refuses, Errors::UnknownTopicOrPartition for a missing topic); the broker applies all of the resource's
+      # changes or none. A broker's configs are changed on that broker. A call with `append:` is not repeated after a
+      # connection failure that may have delivered it (the broker would append twice); the others are.
+      def alter_configs(resource_type, resource_name, set: {}, delete: [], append: {}, subtract: {}, timeout: nil)
         check_open!
         type = CONFIG_RESOURCE_TYPES.fetch(resource_type) do
           raise ConfigError, "resource_type must be :topic or :broker (got #{resource_type.inspect})"
         end
-        raise ConfigError, "set must be a Hash of config => value" unless set.is_a?(Hash)
+        {set: set, append: append, subtract: subtract}.each do |name, hash|
+          raise ConfigError, "#{name} must be a Hash of config => value" unless hash.is_a?(Hash)
+        end
         raise ConfigError, "delete must be an Array of config names" unless delete.is_a?(Array)
         set = set.to_h {|key, value| [config_name!(key), value.to_s]}
+        append = append.to_h {|key, value| [config_name!(key), config_list_value(value)]}
+        subtract = subtract.to_h {|key, value| [config_name!(key), config_list_value(value)]}
         delete = delete.map {|key| config_name!(key)}.uniq
-        raise ConfigError, "nothing to change: give set: or delete:" if set.empty? && delete.empty?
-        both = set.keys & delete
-        raise ConfigError, "config named in both set: and delete: (#{both.join(", ")})" unless both.empty?
+        raise ConfigError, "nothing to change: give set:, delete:, append: or subtract:" if
+          set.empty? && delete.empty? && append.empty? && subtract.empty?
+        named = [set.keys, delete, append.keys, subtract.keys]
+        twice = named.flatten.tally.select {|_, count| count > 1}.keys
+        raise ConfigError, "config named more than once in set:, delete:, append: and subtract: (#{twice.join(", ")})" unless twice.empty?
 
         alterable = Protocol::Messages::IncrementalAlterConfigsRequest::AlterableConfig
         configs = set.map {|key, value| alterable.new(name: key, config_operation: CONFIG_SET, value: value)} +
-          delete.map {|key| alterable.new(name: key, config_operation: CONFIG_DELETE, value: nil)}
+          delete.map {|key| alterable.new(name: key, config_operation: CONFIG_DELETE, value: nil)} +
+          append.map {|key, value| alterable.new(name: key, config_operation: CONFIG_APPEND, value: value)} +
+          subtract.map {|key, value| alterable.new(name: key, config_operation: CONFIG_SUBTRACT, value: value)}
         context = "IncrementalAlterConfigs #{resource_type} #{resource_name.inspect}"
-        retrying(context, budget_for(timeout)) do |_attempt, left|
+        retrying(context, budget_for(timeout), idempotent: append.empty?) do |_attempt, left|
           node, name = config_target(resource_type, resource_name)
           resource = Protocol::Messages::IncrementalAlterConfigsRequest::AlterConfigsResource.new(resource_type: type,
             resource_name: name, configs: configs)
@@ -473,6 +510,213 @@ module Async
         target
       end
 
+      # The cluster as a broker sees it: id, controller and the live brokers (DescribeCluster, Kafka 2.8 and later; an
+      # older broker raises UnsupportedVersionError). `include_authorized_operations: true` also asks which operations
+      # the principal may do on the cluster (ClusterDescription#authorized_operations; nil when not asked, and nil
+      # from a broker that has no authorizer to ask).
+      def describe_cluster(include_authorized_operations: false, timeout: nil)
+        check_open!
+        raise ConfigError, "include_authorized_operations must be true or false (got #{include_authorized_operations.inspect})" unless
+          [true, false].include?(include_authorized_operations)
+        context = "DescribeCluster"
+        response = with_controller(context, budget_for(timeout)) do |node, left|
+          request = Protocol::Messages::DescribeClusterRequest.new(include_cluster_authorized_operations: include_authorized_operations)
+          check_result(@cluster.request(node, request, timeout: left), context)
+        end
+        ClusterDescription.new(cluster_id: response.cluster_id, controller_id: response.controller_id.negative? ? nil : response.controller_id,
+          brokers: response.brokers.sort_by(&:broker_id).map {|b| Broker.new(node_id: b.broker_id, host: b.host, port: b.port, rack: b.rack)},
+          authorized_operations: authorized_operations(response.cluster_authorized_operations))
+      end
+
+      # The ACLs `filter` (an AclFilter, or its fields as keywords: `describe_acls(resource_type: :topic)`; no filter
+      # lists every ACL) selects, as AclBinding entries sorted by resource, principal and operation. Raises Errors::SecurityDisabled when the broker has no
+      # authorizer and Errors::ClusterAuthorizationFailed when the principal may not describe the cluster.
+      def describe_acls(filter = nil, timeout: nil, **fields)
+        check_open!
+        raise ConfigError, "give an AclFilter or its fields as keywords, not both" if filter && !fields.empty?
+        filter = acl_filter!(filter || AclFilter.new(**fields))
+        context = "DescribeAcls"
+        response = with_controller(context, budget_for(timeout)) do |node, left|
+          request = Protocol::Messages::DescribeAclsRequest.new(**acl_filter_fields(filter))
+          check_result(@cluster.request(node, request, timeout: left), context)
+        end
+        response.resources.flat_map do |resource|
+          resource.acls.map do |acl|
+            AclBinding.new(resource_type: acl_name(ACL_RESOURCE_TYPES, resource.resource_type), resource_name: resource.resource_name,
+              pattern_type: acl_name(ACL_PATTERN_TYPES, resource.pattern_type), principal: acl.principal, host: acl.host,
+              operation: acl_name(ACL_OPERATIONS, acl.operation), permission: acl_name(ACL_PERMISSIONS, acl.permission_type))
+          end
+        end.sort_by {|b| acl_sort_key(b)}
+      end
+
+      # Creates the ACLs `bindings` (AclBinding entries, or Hashes of their fields) and returns an AclResult per binding,
+      # in the order given: the broker answers each binding on its own, so one that fails (`error` set: an invalid
+      # binding, Errors::SecurityDisabled, Errors::ClusterAuthorizationFailed, ...) does not stop the others, and the
+      # call raises only when it could not get an answer at all. Creating an ACL that exists is not an error, which is
+      # why a lost answer is retried.
+      def create_acls(bindings, timeout: nil)
+        check_open!
+        raise ConfigError, "bindings must be a non-empty Array of AclBinding (got #{bindings.inspect})" unless bindings.is_a?(Array) && !bindings.empty?
+        bindings = bindings.map {|b| acl_binding!(b)}
+        creation = Protocol::Messages::CreateAclsRequest::AclCreation
+        creations = bindings.map do |b|
+          creation.new(resource_type: ACL_RESOURCE_TYPES.fetch(b.resource_type), resource_name: b.resource_name,
+            resource_pattern_type: ACL_PATTERN_TYPES.fetch(b.pattern_type), principal: b.principal, host: b.host,
+            operation: ACL_OPERATIONS.fetch(b.operation), permission_type: ACL_PERMISSIONS.fetch(b.permission))
+        end
+        context = "CreateAcls"
+        results = with_controller(context, budget_for(timeout)) do |node, left|
+          answers = @cluster.request(node, Protocol::Messages::CreateAclsRequest.new(creations: creations), timeout: left).results
+          raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "#{context}: #{answers.size} answers for #{bindings.size} bindings") unless
+            answers.size == bindings.size
+          raise_retriable_result(answers.zip(bindings), context)
+          answers
+        end
+        bindings.zip(results).map {|b, r| AclResult.new(binding: b, error: acl_error(r, "#{context} #{b}"))}
+      end
+
+      # Deletes every ACL the `filters` (AclFilter entries, or Hashes of their fields) match and returns an AclDeletion
+      # per filter, in the order given, with the ACLs it removed. Like #create_acls it reports errors per filter. A
+      # filter that matches nothing is not an error. A lost answer is retried, in which case a filter may report fewer
+      # ACLs than it removed (the first attempt removed them).
+      def delete_acls(filters, timeout: nil)
+        check_open!
+        raise ConfigError, "filters must be a non-empty Array of AclFilter (got #{filters.inspect})" unless filters.is_a?(Array) && !filters.empty?
+        filters = filters.map {|f| acl_filter!(f)}
+        entries = filters.map do |f|
+          Protocol::Messages::DeleteAclsRequest::DeleteAclsFilter.new(**acl_filter_fields(f))
+        end
+        context = "DeleteAcls"
+        results = with_controller(context, budget_for(timeout)) do |node, left|
+          answers = @cluster.request(node, Protocol::Messages::DeleteAclsRequest.new(filters: entries), timeout: left).filter_results
+          raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "#{context}: #{answers.size} answers for #{filters.size} filters") unless
+            answers.size == filters.size
+          raise_retriable_result(answers.zip(filters), context)
+          answers.each {|a| raise_retriable_result(a.matching_acls.map {|m| [m, a]}, context)}
+          answers
+        end
+        filters.zip(results).map do |filter, answer|
+          failed = answer.matching_acls.find {|m| !m.error_code.zero?}
+          deleted = answer.matching_acls.select {|m| m.error_code.zero?}.map do |m|
+            AclBinding.new(resource_type: acl_name(ACL_RESOURCE_TYPES, m.resource_type), resource_name: m.resource_name,
+              pattern_type: acl_name(ACL_PATTERN_TYPES, m.pattern_type), principal: m.principal, host: m.host,
+              operation: acl_name(ACL_OPERATIONS, m.operation), permission: acl_name(ACL_PERMISSIONS, m.permission_type))
+          end
+          error = acl_error(answer, "#{context} #{filter}") || (failed && acl_error(failed, "#{context} #{filter}: a matching ACL was not deleted"))
+          AclDeletion.new(filter: filter, deleted: deleted.sort_by {|b| acl_sort_key(b)}, error: error)
+        end
+      end
+
+      # Deletes the records of partitions before an offset (DeleteRecords): `offsets` is {TopicPartition => offset}
+      # (keys may also be ["topic", n] Arrays); the records below `offset` go, and the partition's first offset
+      # (low watermark) becomes `offset`. An offset of -1 means "up to the high watermark" (every record there is now).
+      # The request goes to each partition's leader. Returns {TopicPartition => DeletedRecords}, sorted by partition,
+      # without raising for a partition: `error` of an entry is Errors::OffsetOutOfRange for an offset beyond the end
+      # of the partition (or below its start), Errors::UnknownTopicOrPartition, Errors::PolicyViolation (the topic
+      # forbids it) and so on. Partitions whose error is retriable (a leader that moved) are sent again until the
+      # budget ends, which then raises Deadline::Exceeded when no partition was answered at all, else reports the rest
+      # with the last error. Not repeated after a connection failure when an offset is -1 (the high watermark may
+      # have moved).
+      def delete_records(offsets, timeout: nil)
+        check_open!
+        budget = budget_for(timeout)
+        pending = record_offsets!(offsets)
+        asked = pending.dup
+        results = {}
+        begin
+          retrying("DeleteRecords", budget, idempotent: asked.values.none?(&:negative?)) do |attempt, left|
+            snapshot = @cluster.refresh_metadata!(topics: pending.keys.map(&:topic).uniq, force: attempt > 1)
+            by_leader = Hash.new {|h, k| h[k] = []}
+            again = nil
+            settle = lambda do |tp, code|
+              error = Errors.exception_for(code, "DeleteRecords for #{tp}")
+              if retriable_code?(code)
+                again ||= error
+              else
+                results[tp] = DeletedRecords.new(low_watermark: nil, error: error)
+                pending.delete(tp)
+              end
+            end
+            pending.each_key do |tp|
+              topic = snapshot.topics[tp.topic]
+              partition = topic&.partition(tp.partition)
+              if topic.nil? || topic.error_code == Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
+                settle.call(tp, Errors::Code::UNKNOWN_TOPIC_OR_PARTITION)
+              elsif !topic.error_code.zero? then settle.call(tp, topic.error_code)
+              elsif partition.nil? then settle.call(tp, Errors::Code::UNKNOWN_TOPIC_OR_PARTITION)
+              elsif !partition.leader? then settle.call(tp, partition.error_code.zero? ? Errors::Code::LEADER_NOT_AVAILABLE : partition.error_code)
+              else by_leader[partition.leader] << tp
+              end
+            end
+            by_leader.each do |node, tps|
+              topics = tps.group_by(&:topic).map do |name, list|
+                Protocol::Messages::DeleteRecordsRequest::DeleteRecordsTopic.new(name: name, partitions: list.map do |tp|
+                  Protocol::Messages::DeleteRecordsRequest::DeleteRecordsPartition.new(partition_index: tp.partition, offset: pending.fetch(tp))
+                end)
+              end
+              request = Protocol::Messages::DeleteRecordsRequest.new(topics: topics, timeout_ms: milliseconds(left))
+              answered = {}
+              @cluster.request(node, request, timeout: left).topics.each do |t|
+                t.partitions.each {|p| answered[TopicPartition.new(t.name, p.partition_index)] = p}
+              end
+              tps.each do |tp|
+                answer = answered[tp]
+                if answer.nil? then settle.call(tp, Errors::Code::UNKNOWN_SERVER_ERROR)
+                elsif answer.error_code.zero?
+                  results[tp] = DeletedRecords.new(low_watermark: answer.low_watermark, error: nil)
+                  pending.delete(tp)
+                else settle.call(tp, answer.error_code)
+                end
+              end
+            end
+            raise again if again
+          end
+        rescue Deadline::Exceeded => e
+          raise if results.empty?
+          pending.each_key {|tp| results[tp] = DeletedRecords.new(low_watermark: nil, error: e.cause || e)}
+        end
+        asked.keys.sort.to_h {|tp| [tp, results.fetch(tp)]}
+      end
+
+      # Removes members from a consumer group (LeaveGroup v3 and later, what Java's removeMembersFromConsumerGroup
+      # sends; Kafka 2.4 and later), so a member that is stuck or gone for good stops holding its partitions and the
+      # group rebalances. Name them by `group_instance_ids:` (static members, whose group.instance.id is in
+      # `describe_group`) and/or by `member_ids:` (the member_id `describe_group` shows). Returns a MemberRemoval per
+      # identifier (member ids first, in the order given): a member the group does not have is
+      # `error` Errors::UnknownMemberId, a static member whose id is held by another member Errors::FencedInstanceId.
+      # An unknown group is answered like that too (UnknownMemberId for every member): the broker does not say
+      # GroupIdNotFound here. A group that cannot be reached is retried, a request that may have been applied is not
+      # (a second try would answer UnknownMemberId for members that were removed).
+      def remove_group_members(group_id, member_ids: [], group_instance_ids: [], timeout: nil)
+        check_open!
+        budget = budget_for(timeout)
+        validate_group!(group_id)
+        member_ids = identifiers!(member_ids, :member_ids)
+        group_instance_ids = identifiers!(group_instance_ids, :group_instance_ids)
+        raise ConfigError, "nothing to remove: give member_ids: or group_instance_ids:" if member_ids.empty? && group_instance_ids.empty?
+        identity = Protocol::Messages::LeaveGroupRequest::MemberIdentity
+        reason = "member removed by an admin"
+        members = member_ids.map {|id| identity.new(member_id: id, group_instance_id: nil, reason: reason)} +
+          group_instance_ids.map {|id| identity.new(member_id: "", group_instance_id: id, reason: reason)}
+        context = "LeaveGroup #{group_id.inspect}"
+        response = with_group_coordinator(group_id, context, budget, idempotent: false) do |coordinator, left|
+          version = coordinator.version_for(Protocol::Messages::LeaveGroupRequest)
+          raise UnsupportedVersionError, "the broker cannot remove members of a group (needs LeaveGroup v3, has v#{version})" if version < 3
+          answer = coordinator.request(Protocol::Messages::LeaveGroupRequest.new(group_id: group_id, members: members), version: version, timeout: left)
+          check_group(answer, context)
+        end
+        answers = response.members.to_h {|m| [m.group_instance_id.to_s.empty? ? [:member, m.member_id] : [:instance, m.group_instance_id], m]}
+        members.map do |m|
+          key = m.group_instance_id ? [:instance, m.group_instance_id] : [:member, m.member_id]
+          answer = answers[key]
+          error = if answer.nil? then Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "#{context}: no answer for #{key.last.inspect}")
+          elsif answer.error_code.zero? then nil
+          else Errors.exception_for(answer.error_code, "#{context}: #{key.first == :instance ? "group instance" : "member"} #{key.last.inspect}")
+          end
+          MemberRemoval.new(member_id: m.group_instance_id ? nil : m.member_id, group_instance_id: m.group_instance_id, error: error)
+        end
+      end
+
       def close
         return self if @closed
         @closed = true
@@ -516,6 +760,99 @@ module Async
           node = Integer(resource_name.to_s, exception: false) or
             raise ConfigError, "a broker is named by its node id (got #{resource_name.inspect})"
           [node, node.to_s]
+        end
+      end
+
+      # A list config's value: a String as it is, an Array joined with commas.
+      def config_list_value(value)
+        value = value.map(&:to_s).join(",") if value.is_a?(Array)
+        string = value.to_s
+        raise ConfigError, "a value to append or subtract must not be empty (got #{value.inspect})" if string.empty?
+        string
+      end
+
+      def identifiers!(list, name)
+        raise ConfigError, "#{name} must be an Array of non-empty Strings (got #{list.inspect})" unless
+          list.is_a?(Array) && list.all? {|id| id.is_a?(String) && !id.empty?}
+        list.uniq
+      end
+
+      # {TopicPartition => offset} of delete_records, checked: keys are partitions, offsets Integers >= -1 (-1: the high watermark).
+      def record_offsets!(offsets)
+        raise ConfigError, "offsets must be a non-empty Hash of TopicPartition => offset (got #{offsets.inspect})" unless offsets.is_a?(Hash) && !offsets.empty?
+        offsets.to_h do |tp, offset|
+          raise ConfigError, "the offset of #{tp.inspect} must be an Integer of at least -1 (got #{offset.inspect})" unless offset.is_a?(Integer) && offset >= -1
+          [group_partitions!([tp], :offsets).first, offset]
+        end.sort.to_h
+      end
+
+      # The AclOperation names of the bits of a DescribeCluster answer (-2^31: not given).
+      def authorized_operations(bits)
+        return nil if bits == -2**31
+        ACL_OPERATIONS.select {|_, code| bits[code] == 1}.keys
+      end
+
+      def acl_name(table, code) = table.key(code) || :unknown
+
+      def acl_sort_key(binding)
+        [ACL_RESOURCE_TYPES.fetch(binding.resource_type, 0), binding.resource_name, ACL_PATTERN_TYPES.fetch(binding.pattern_type, 0),
+          binding.principal, binding.host, ACL_OPERATIONS.fetch(binding.operation, 0), ACL_PERMISSIONS.fetch(binding.permission, 0)]
+      end
+
+      def acl_symbol!(table, value, field, allowed = table.keys)
+        return value if value.is_a?(Symbol) && allowed.include?(value)
+        raise ConfigError, "#{field} must be one of #{allowed.map(&:inspect).join(", ")} (got #{value.inspect})"
+      end
+
+      def acl_string!(value, field, nullable:)
+        return value if value.is_a?(String) && !value.empty? || nullable && value.nil?
+        raise ConfigError, "#{field} must be #{nullable ? "nil or " : ""}a non-empty String (got #{value.inspect})"
+      end
+
+      def acl_filter!(filter)
+        filter = AclFilter.new(**filter) if filter.is_a?(Hash)
+        raise ConfigError, "a filter must be an AclFilter or a Hash of its fields (got #{filter.inspect})" unless filter.is_a?(AclFilter)
+        acl_symbol!(ACL_RESOURCE_TYPES, filter.resource_type, :resource_type)
+        acl_symbol!(ACL_PATTERN_TYPES, filter.pattern_type, :pattern_type)
+        acl_symbol!(ACL_OPERATIONS, filter.operation, :operation)
+        acl_symbol!(ACL_PERMISSIONS, filter.permission, :permission)
+        [[:resource_name, filter.resource_name], [:principal, filter.principal], [:host, filter.host]].each do |field, value|
+          acl_string!(value, field, nullable: true)
+        end
+        filter
+      end
+
+      def acl_binding!(binding)
+        binding = AclBinding.new(**binding) if binding.is_a?(Hash)
+        raise ConfigError, "a binding must be an AclBinding or a Hash of its fields (got #{binding.inspect})" unless binding.is_a?(AclBinding)
+        acl_symbol!(ACL_RESOURCE_TYPES, binding.resource_type, :resource_type, ACL_RESOURCE_TYPES.keys - [:any])
+        acl_symbol!(ACL_PATTERN_TYPES, binding.pattern_type, :pattern_type, %i[literal prefixed])
+        acl_symbol!(ACL_OPERATIONS, binding.operation, :operation, ACL_OPERATIONS.keys - [:any])
+        acl_symbol!(ACL_PERMISSIONS, binding.permission, :permission, %i[allow deny])
+        {resource_name: binding.resource_name, principal: binding.principal, host: binding.host}.each do |field, value|
+          acl_string!(value, field, nullable: false)
+        end
+        binding
+      end
+
+      # The request fields of a filter (DescribeAcls and the DeleteAcls filter name them alike).
+      def acl_filter_fields(filter)
+        {resource_type_filter: ACL_RESOURCE_TYPES.fetch(filter.resource_type), resource_name_filter: filter.resource_name,
+         pattern_type_filter: ACL_PATTERN_TYPES.fetch(filter.pattern_type), principal_filter: filter.principal,
+         host_filter: filter.host, operation: ACL_OPERATIONS.fetch(filter.operation),
+         permission_type: ACL_PERMISSIONS.fetch(filter.permission)}
+      end
+
+      # The exception of an answer with an error_code and error_message (nil when it succeeded).
+      def acl_error(answer, context)
+        return nil if answer.error_code.zero?
+        Errors.exception_for(answer.error_code, answer.error_message ? "#{context}: #{answer.error_message}" : context)
+      end
+
+      # Raises the first retriable error among [answer, item] pairs, so the whole (repeatable) request is sent again.
+      def raise_retriable_result(pairs, context)
+        pairs.each do |answer, _|
+          raise acl_error(answer, context) if !answer.error_code.zero? && retriable_code?(answer.error_code)
         end
       end
 

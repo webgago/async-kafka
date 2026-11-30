@@ -1,6 +1,7 @@
 # Admin
 
-`Async::Kafka::Admin` creates, lists and deletes topics, inspects and deletes consumer groups, adds partitions, and reads and changes topic and broker
+`Async::Kafka::Admin` creates, lists and deletes topics, inspects and deletes consumer groups (and removes their members),
+adds partitions, deletes records, manages ACLs, describes the cluster, and reads and changes topic and broker
 configs, so you do not need the Kafka command-line tools for those. Use it in setup scripts and tests, because the client
 libraries never create topics for you.
 
@@ -99,6 +100,32 @@ group.members.map {|m| [m.member_id, m.member_epoch, m.assignment.size, m.target
 that broker answers NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE or COORDINATOR_LOAD_IN_PROGRESS the admin looks the
 coordinator up again and retries (see [Retries](#retries-and-timeouts)), so a group that moves does not fail the call.
 
+### Removing members
+
+```ruby
+admin.remove_group_members("billing", group_instance_ids: ["billing-worker-3"])   # a static member
+admin.remove_group_members("billing", member_ids: ["worker-1-6f1c..."])           # a dynamic member
+# => [#<data Async::Kafka::Admin::MemberRemoval member_id="worker-1-6f1c...", group_instance_id=nil, error=nil>]
+```
+
+`remove_group_members(group_id, member_ids: [], group_instance_ids: [])` kicks members out of a group (a stuck or
+vanished consumer that holds partitions until its session times out, or a static member that will not come back), as
+Java's `removeMembersFromConsumerGroup` does. It sends LeaveGroup v3 or newer (Kafka 2.4 and later; an older broker
+raises `UnsupportedVersionError`), and the group rebalances. A static member is named by its `group.instance.id`, any
+member by the `member_id` that `describe_group` shows; you may give both lists.
+
+It returns one `MemberRemoval` per identifier (the `member_ids` first, then the `group_instance_ids`, each in the order
+given). The broker answers per member, so a member that is not in the group does not stop the others: its `error` is
+`Errors::UnknownMemberId` (`ok?` is false), which is also what every member of a group that does not exist gets (the broker
+does not say `GroupIdNotFound` here). The call raises only when it gets no answer from the group's coordinator. A removed consumer finds out at its next heartbeat and rejoins the group as a new member,
+unless you stop it first; to keep a consumer out, stop the process.
+
+What the broker accepts was checked against Kafka 4.0.0: for a group of the classic protocol both a dynamic member id and a
+static `group.instance.id` work (a static member that is named by its instance id is removed whatever its member id), and
+for a group of the new consumer protocol (KIP-848, `group_protocol: :consumer`) a member id works too (the id is the
+consumer's `member_id`). An unknown identifier is `UnknownMemberId` for both. Removing a static member of a KIP-848 group
+by its instance id was not tried.
+
 ## Group offsets
 
 ```ruby
@@ -162,6 +189,20 @@ topic `Errors::UnknownTopicOrPartition`. A topic is changed through the controll
 that broker. Bad arguments (an unknown `resource_type`, nothing to change, a malformed name) raise `ConfigError`
 before anything is sent.
 
+Append and subtract work on list configs (`cleanup.policy`, `listeners`, ...), like `kafka-configs.sh --add-config` and
+`--delete-config` on a list value:
+
+```ruby
+admin.alter_configs(:topic, "orders", append: {"cleanup.policy" => "compact"})            # "delete" -> "delete,compact"
+admin.alter_configs(:topic, "orders", subtract: {"cleanup.policy" => ["delete"]})         # "delete,compact" -> "compact"
+```
+
+`append:` and `subtract:` are Hashes of config => value, where a value is a String or an Array of values (joined with
+commas). The broker refuses them for a config that is not a list (`Errors::InvalidConfig`, "its type is not LIST"). A config
+can be named in only one of `set:`, `delete:`, `append:` and `subtract:`. Kafka 4.0.0 leaves a value alone that is already in
+the list and subtracts one that is not there without an error; `append:` is still treated as unsafe to repeat (see
+[Retries](#retries-and-timeouts)), because the client does not know that every broker does the same.
+
 ## Adding partitions
 
 ```ruby
@@ -174,6 +215,74 @@ grow, never shrink) and returns `nil` once the metadata shows the new count (`me
 `count` that is not above the current number raises `Errors::InvalidPartitions`, a missing topic
 `Errors::UnknownTopicOrPartition`. Adding partitions changes which partition a key hashes to, so keyed producers see
 their keys move. The new partitions get replicas chosen by the broker.
+
+## Describing the cluster
+
+```ruby
+cluster = admin.describe_cluster
+cluster.cluster_id      # => "5L6g3nShT-eMCtK--X86sw"
+cluster.controller_id   # => 1 (nil when the cluster names none)
+cluster.brokers         # => [#<data Async::Kafka::Broker node_id=1, host="localhost", port=9092, rack=nil>, ...]
+admin.describe_cluster(include_authorized_operations: true).authorized_operations   # => [:create, :alter, :describe, ...]
+```
+
+`describe_cluster` returns a `ClusterDescription` (DescribeCluster, Kafka 2.8 and later; an older broker raises
+`UnsupportedVersionError`): the cluster id, the controller's node id and the brokers sorted by node id (the same `Broker`
+entries `Cluster#brokers` has). With `include_authorized_operations: true` it also lists the operations (ACL operation
+names) your principal may do on the cluster (`authorized_operations` is `nil` when you did not ask). A broker without an
+authorizer reports the operations that make sense for the cluster resource (Kafka 4.0.0 lists `:create`, `:alter`,
+`:describe`, `:cluster_action`, `:describe_configs`, `:alter_configs` and `:idempotent_write`).
+
+## Deleting records
+
+```ruby
+result = admin.delete_records({["orders", 0] => 5_000, ["orders", 1] => -1})
+result[Async::Kafka::TopicPartition.new("orders", 0)].low_watermark   # => 5000
+result.each {|tp, r| warn "#{tp}: #{r.error.message}" unless r.ok?}
+```
+
+`delete_records(offsets)` takes `{TopicPartition (or ["topic", n]) => offset}` and deletes the records below each offset;
+the partition's first offset (its low watermark) becomes that offset. An offset of `-1` means the high watermark, which
+empties the partition. The requests go to each partition's leader. An offset below the partition's start is not an error
+(nothing is deleted and the current start is returned); an offset above the end is `Errors::OffsetOutOfRange`.
+
+It returns `{TopicPartition => DeletedRecords}` sorted by partition. Each entry has `low_watermark` (nil on failure),
+`error` (nil, or the exception, for example `Errors::OffsetOutOfRange`, `Errors::UnknownTopicOrPartition` or
+`Errors::PolicyViolation` for a compacted topic, which the broker does not allow) and `ok?`. The call does not raise for
+a partition, so check `ok?`. A partition whose leader moved is sent again (see [Retries](#retries-and-timeouts)); when the
+budget ends after some partitions were answered, the others are reported with the last error instead of raising.
+Offsets must be Integers of at least -1 (`ConfigError` otherwise).
+
+## ACLs
+
+```ruby
+alice_reads = Async::Kafka::Admin::AclBinding.new(resource_type: :topic, resource_name: "orders",
+  principal: "User:alice", operation: :read, permission: :allow)   # pattern_type: :literal, host: "*" by default
+admin.create_acls([alice_reads]).each {|r| warn r.error.message unless r.ok?}
+admin.describe_acls(resource_type: :topic, resource_name: "orders")   # => [#<data AclBinding ...>]
+admin.describe_acls                                                    # every ACL
+admin.delete_acls([alice_reads.to_filter, {principal: "User:bob"}])    # => [#<data AclDeletion filter=..., deleted=[...], error=nil>, ...]
+```
+
+The brokers need an authorizer (`authorizer.class.name`); without one every call answers `Errors::SecurityDisabled`.
+`AclBinding` has `resource_type` (`:topic`, `:group`, `:cluster`, `:transactional_id`, `:delegation_token` or `:user`),
+`resource_name` (a cluster is named `"kafka-cluster"`), `pattern_type` (`:literal`, or `:prefixed` for every resource whose
+name starts with `resource_name`), `principal` (`"User:alice"`), `host` (`"*"` for any), `operation` (`:read`,
+`:write`, `:create`, `:delete`, `:alter`, `:describe`, `:all`, ...) and `permission` (`:allow` or `:deny`).
+`AclFilter` has the same fields, where `nil` or `:any` matches everything and `pattern_type: :match` matches the literal
+and prefixed ACLs that apply to a resource name; hashes of the fields work wherever a binding or filter is expected, and
+`describe_acls` takes the fields as keywords. Bindings are checked before anything is sent (`ConfigError`).
+
+- `describe_acls(filter = nil)` returns the matching `AclBinding`s sorted by resource, principal and operation; an error for
+  the whole request (`SecurityDisabled`, `ClusterAuthorizationFailed`) is raised.
+- `create_acls(bindings)` returns an `AclResult` (`binding`, `error`, `ok?`) per binding, in order. Creating an ACL that
+  exists is not an error.
+- `delete_acls(filters)` returns an `AclDeletion` (`filter`, `deleted`, `error`, `ok?`) per filter, in order: `deleted`
+  lists the ACLs the filter removed, and `error` is the filter's own error, or the first ACL it matched but could not
+  remove. A filter that matches nothing is not an error.
+
+The broker answers each binding and filter on its own, so these two calls report errors in the result and raise only when
+no answer came at all. The same holds for `remove_group_members` and `delete_records`.
 
 ## Delegation tokens
 
@@ -223,7 +332,8 @@ A misspelled option raises `ConfigError` with a "did you mean" hint. See [Securi
 
 `Admin` closes the `Cluster` it created itself with `bootstrap_servers:`, but not one you gave it with `cluster:`.
 
-Requests go to the controller of the cluster (topic calls) or to the coordinator of the group (group calls).
+Requests go to the controller of the cluster (topic, config, ACL and cluster calls), to the coordinator of the group (group
+calls) or, for `delete_records`, to the leader of each partition.
 
 ## Retries and timeouts
 
@@ -244,9 +354,13 @@ Retried, with `retry_backoff` growing to `retry_backoff_max` between the attempt
 Between attempts the admin refreshes the metadata (so a moved controller is found) or looks the group's coordinator up
 again. A request that may already have been applied (it was sent and then the connection failed) is repeated only by
 calls that are safe to repeat: the reads (`topics`, `list_groups`, `describe_group`, `describe_configs`,
-`list_group_offsets`, `describe_delegation_tokens`) and `renew_delegation_token`, `alter_configs`, `alter_group_offsets`, `delete_group_offsets`, `reset_group_offsets`. For
-`create_topic`, `delete_topic`, `create_partitions`, `delete_group`, `create_delegation_token` and `expire_delegation_token` such a failure raises `ConnectionError` (its
-`maybe_delivered?` is true) instead, because a second attempt could fail with a misleading TOPIC_ALREADY_EXISTS or similar.
+`list_group_offsets`, `describe_cluster`, `describe_acls`, `describe_delegation_tokens`) and `renew_delegation_token`, `alter_configs` (with `set:`, `delete:` and `subtract:`),
+`alter_group_offsets`, `delete_group_offsets`, `reset_group_offsets`, `create_acls`, `delete_acls` and `delete_records`
+(with offsets of 0 or more). For `create_topic`, `delete_topic`, `create_partitions`, `delete_group`, `remove_group_members`,
+`create_delegation_token`, `expire_delegation_token`, `alter_configs` with `append:` and `delete_records` with an offset of -1
+such a failure raises `ConnectionError` (its `maybe_delivered?` is true) instead, because a second attempt could fail with a
+misleading TOPIC_ALREADY_EXISTS or UNKNOWN_MEMBER_ID, append a value twice, or delete the records that arrived since (-1 is the
+high watermark at the time). `delete_acls` repeated after a lost answer may report fewer deleted ACLs than the first attempt removed.
 
 Any other error is raised at once: a non-retriable broker answer for the resource (TOPIC_ALREADY_EXISTS,
 INVALID_CONFIG, GROUP_ID_NOT_FOUND, authorization errors, ...), `UnsupportedVersionError`, `ConfigError`.
@@ -254,6 +368,11 @@ INVALID_CONFIG, GROUP_ID_NOT_FOUND, authorization errors, ...), `UnsupportedVers
 The budget is a hard limit: an attempt that is still waiting for a broker when it ends is cut off, so a call never
 runs much longer than `timeout:`. When the budget runs out the call raises `Deadline::Exceeded` (a `ConnectionError` and `TimeoutError`) whose message
 names the call and whose `cause` is the last error, so `error.cause` tells you why it kept failing.
+
+`delete_records` sends only the partitions that are still open: a partition that answers a retriable error (a leader that
+moved, NOT_LEADER_OR_FOLLOWER, LEADER_NOT_AVAILABLE) is looked up again and sent to its new leader until the budget
+ends, and the partitions that were answered are not sent again. `create_acls` and `delete_acls` send the whole request
+again when any binding or filter gets a retriable error; their other errors are reported in the result.
 
 The requests that cover several partitions (`alter_group_offsets`, `delete_group_offsets`) are answered per partition.
 If any failed partition's error is not retriable, the call raises that error at once (the other partitions were

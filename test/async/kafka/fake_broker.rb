@@ -58,7 +58,7 @@ class FakeBroker
   # broker-like idempotence check) and producer ids.
   class Directory
     attr_reader :brokers, :topics, :logs, :batches, :init_requests, :fetch_logs, :internal_topics, :topic_configs,
-      :groups, :broker_configs, :transactions, :outcomes, :txn_requests
+      :groups, :broker_configs, :transactions, :outcomes, :txn_requests, :acls, :left_members
     # The node id of the transaction coordinator (nil: the first broker).
     attr_accessor :txn_coordinator
 
@@ -86,6 +86,8 @@ class FakeBroker
       @broker_configs = Hash.new {|h, k| h[k] = {}}
       @transactions = {}
       @outcomes = {} # [transactional id, transaction number] => :commit or :abort
+      @acls = [] # AclCreation-like entries (see FakeBroker#create_acls), in creation order
+      @left_members = [] # [group id, member id, group instance id] of every member LeaveGroup removed
       @txn_requests = [] # [api_key, message] of AddPartitionsToTxn, AddOffsetsToTxn, TxnOffsetCommit and EndTxn, in order
     end
 
@@ -404,6 +406,12 @@ class FakeBroker
     when 32 then describe_configs(request)
     when 37 then create_partitions(request)
     when 44 then incremental_alter_configs(request)
+    when 60 then describe_cluster(request)
+    when 29 then describe_acls(request)
+    when 30 then create_acls(request)
+    when 31 then delete_acls(request)
+    when 21 then delete_records(request)
+    when 13 then leave_group(request)
     when 17, 36 then raise "SASL request without a FakeSasl on the broker"
     else raise "FakeBroker has no handler for api_key #{request.api_key}"
     end
@@ -699,7 +707,7 @@ class FakeBroker
     Messages::CreatePartitionsResponse.new(results: results)
   end
 
-  # Applies SET (0) and DELETE (1) to directory.topic_configs (topics) or directory.broker_configs (this broker only,
+  # Applies SET (0), DELETE (1), APPEND (2) and SUBTRACT (3) to directory.topic_configs (topics) or directory.broker_configs (this broker only,
   # INVALID_REQUEST otherwise). A config named "bad.*" is INVALID_CONFIG (40) and nothing of the resource is applied.
   # The requests are kept in directory.config_changes. `validate_only` checks without applying.
   def incremental_alter_configs(request)
@@ -717,12 +725,144 @@ class FakeBroker
       else 0
       end
       if code.zero? && !message.validate_only
-        resource.configs.each {|c| c.config_operation.zero? ? table[c.name] = c.value : table.delete(c.name)}
+        resource.configs.each do |c|
+          case c.config_operation
+          when 0 then table[c.name] = c.value
+          when 1 then table.delete(c.name)
+          when 2 then table[c.name] = [table[c.name], c.value].compact.join(",")
+          when 3 then table[c.name] = table[c.name].to_s.split(",").reject {|v| c.value.split(",").include?(v)}.join(",")
+          end
+        end
       end
       reply.new(error_code: code, error_message: (code.zero? ? nil : "fake broker says no"),
         resource_type: resource.resource_type, resource_name: name)
     end
     Messages::IncrementalAlterConfigsResponse.new(responses: responses)
+  end
+
+  # DescribeCluster: the brokers of the directory, this broker as the controller. The authorized operations are
+  # DESCRIBE (8) and ALTER (7) when asked for.
+  def describe_cluster(request)
+    brokers = @directory.brokers.map do |b|
+      Messages::DescribeClusterResponse::DescribeClusterBroker.new(broker_id: b.node_id, host: "127.0.0.1", port: b.port,
+        rack: (b.node_id == 1 ? "r1" : nil))
+    end
+    Messages::DescribeClusterResponse.new(cluster_id: "fake", controller_id: @node_id, brokers: brokers,
+      cluster_authorized_operations: request.message.include_cluster_authorized_operations ? (1 << 7) | (1 << 8) : -2**31)
+  end
+
+  FakeAcl = Struct.new(:resource_type, :resource_name, :pattern_type, :principal, :host, :operation, :permission_type)
+
+  # Does the ACL match the filter fields (-ish: 1 is "any" for the type fields, a nil string matches everything; pattern
+  # type 2 "match" matches the literal and prefixed ACLs that apply to the name)?
+  def acl_matches?(acl, f)
+    return false unless f.resource_type_filter == 1 || f.resource_type_filter == acl.resource_type
+    return false unless f.operation == 1 || f.operation == acl.operation
+    return false unless f.permission_type == 1 || f.permission_type == acl.permission_type
+    return false unless f.principal_filter.nil? || f.principal_filter == acl.principal
+    return false unless f.host_filter.nil? || f.host_filter == acl.host
+    name = f.resource_name_filter
+    case f.pattern_type_filter
+    when 1 then name.nil? || name == acl.resource_name
+    when 2 then name.nil? || (acl.pattern_type == 3 ? name == acl.resource_name : name.start_with?(acl.resource_name))
+    else acl.pattern_type == f.pattern_type_filter && (name.nil? || name == acl.resource_name)
+    end
+  end
+
+  # The fake authorizer: ACLs live in directory.acls. A principal named "User:bad" or a resource named "bad" in a
+  # creation is INVALID_REQUEST (42), a resource named "forbidden" is CLUSTER_AUTHORIZATION_FAILED (31); a resource name
+  # "deny-all" in a describe filter answers SECURITY_DISABLED (54) for the whole request.
+  def create_acls(request)
+    results = request.message.creations.map do |c|
+      result = Messages::CreateAclsResponse::AclCreationResult
+      if c.principal == "User:bad" || c.resource_name == "bad" then result.new(error_code: 42, error_message: "fake broker says no")
+      elsif c.resource_name == "forbidden" then result.new(error_code: 31, error_message: nil)
+      else
+        acl = FakeAcl.new(c.resource_type, c.resource_name, c.resource_pattern_type, c.principal, c.host, c.operation, c.permission_type)
+        @directory.acls << acl unless @directory.acls.include?(acl)
+        result.new(error_code: 0)
+      end
+    end
+    Messages::CreateAclsResponse.new(results: results)
+  end
+
+  def describe_acls(request)
+    f = request.message
+    return Messages::DescribeAclsResponse.new(error_code: 54, error_message: "no authorizer") if f.resource_name_filter == "deny-all"
+    matching = @directory.acls.select {|a| acl_matches?(a, f)}
+    resources = matching.group_by {|a| [a.resource_type, a.resource_name, a.pattern_type]}.map do |(type, name, pattern), list|
+      acls = list.map {|a| Messages::DescribeAclsResponse::AclDescription.new(principal: a.principal, host: a.host, operation: a.operation, permission_type: a.permission_type)}
+      Messages::DescribeAclsResponse::DescribeAclsResource.new(resource_type: type, resource_name: name, pattern_type: pattern, acls: acls)
+    end
+    Messages::DescribeAclsResponse.new(resources: resources)
+  end
+
+  # A filter on the resource name "forbidden" answers CLUSTER_AUTHORIZATION_FAILED for that filter only.
+  def delete_acls(request)
+    results = request.message.filters.map do |f|
+      result = Messages::DeleteAclsResponse::DeleteAclsFilterResult
+      next result.new(error_code: 31, error_message: "not allowed") if f.resource_name_filter == "forbidden"
+      matching = @directory.acls.select {|a| acl_matches?(a, f)}
+      @directory.acls.reject! {|a| matching.include?(a)}
+      result.new(matching_acls: matching.map do |a|
+        Messages::DeleteAclsResponse::DeleteAclsMatchingAcl.new(resource_type: a.resource_type, resource_name: a.resource_name,
+          pattern_type: a.pattern_type, principal: a.principal, host: a.host, operation: a.operation, permission_type: a.permission_type)
+      end)
+    end
+    Messages::DeleteAclsResponse.new(filter_results: results)
+  end
+
+  # DeleteRecords moves the start offset of the partitions this broker leads (-1: the high watermark): UNKNOWN_TOPIC_OR_PARTITION
+  # (3) for a missing one, NOT_LEADER_OR_FOLLOWER (6) for one another broker leads, OFFSET_OUT_OF_RANGE (1) for an offset
+  # above the end of the log. An offset below the start is no error (a real broker keeps the start, as it does for
+  # an offset equal to it).
+  def delete_records(request)
+    topics = request.message.topics.map do |t|
+      partitions = t.partitions.map do |p|
+        log = @directory.log(t.name, p.partition_index)
+        leader = @directory.leader(t.name, p.partition_index)
+        offset = p.offset == -1 ? log.high_watermark : p.offset
+        code = if leader.nil? then 3
+        elsif leader != @node_id then 6
+        elsif offset > log.high_watermark then 1
+        else 0
+        end
+        log.delete_before(offset) if code.zero? && offset > log.start_offset
+        Messages::DeleteRecordsResponse::DeleteRecordsPartitionResult.new(partition_index: p.partition_index,
+          low_watermark: code.zero? ? log.start_offset : -1, error_code: code)
+      end
+      Messages::DeleteRecordsResponse::DeleteRecordsTopicResult.new(name: t.name, partitions: partitions)
+    end
+    Messages::DeleteRecordsResponse.new(topics: topics)
+  end
+
+  # LeaveGroup v3+ (members): removes a member by member id, or a static one by group instance id (UNKNOWN_MEMBER_ID (25)
+  # when the group has no such member, FENCED_INSTANCE_ID (82) when an instance id is held by another member id than the
+  # one given). A group this broker does not coordinate answers NOT_COORDINATOR (16); for an unknown group every member
+  # is UNKNOWN_MEMBER_ID, as a real broker answers.
+  def leave_group(request)
+    m = request.message
+    group = @directory.groups[m.group_id]
+    top = coordinates?(m.group_id) ? 0 : 16
+    members = top.nonzero? ? [] : m.members.map do |identity|
+      found = if group.nil? then nil
+      elsif identity.group_instance_id
+        group.members.find {|g| g.group_instance_id == identity.group_instance_id}
+      else
+        group.members.find {|g| g.member_id == identity.member_id}
+      end
+      code = if found.nil? then 25
+      elsif identity.group_instance_id && !identity.member_id.empty? && identity.member_id != found.member_id then 82
+      else 0
+      end
+      if code.zero?
+        group.members.delete(found)
+        group.state = "Empty" if group.members.empty?
+        @directory.left_members << [m.group_id, found.member_id, found.group_instance_id]
+      end
+      Messages::LeaveGroupResponse::MemberResponse.new(member_id: identity.member_id, group_instance_id: identity.group_instance_id, error_code: code)
+    end
+    Messages::LeaveGroupResponse.new(error_code: top, members: members)
   end
 
   def init_producer_id(request)
