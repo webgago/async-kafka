@@ -276,17 +276,19 @@ module Async
               ids.each do |a|
                 ids.each do |b|
                   next unless a < b
-                  load[a].each do |p|
-                    next unless added.include?(p) && subscribed[b].include?(p.topic)
-                    q = load[b].find do |x|
-                      added.include?(x) && subscribed[a].include?(x.topic) &&
-                        rack_miss(a, x) + rack_miss(b, p) < rack_miss(a, p) + rack_miss(b, x)
-                    end
-                    next unless q
+                  # A swap can only help when p is off its rack at a or q is off its rack at b, so partitions
+                  # that already sit on a replica rack are never scanned against each other.
+                  mine = load[a].select {|x| added.include?(x) && subscribed[b].include?(x.topic)}
+                  theirs = load[b].select {|x| added.include?(x) && subscribed[a].include?(x.topic)}
+                  bad_mine = mine.select {|x| rack_miss(a, x) > 0}
+                  bad_theirs = theirs.select {|x| rack_miss(b, x) > 0}
+                  next if bad_mine.empty? && bad_theirs.empty?
+                  pairs = bad_mine.product(theirs).lazy + mine.product(bad_theirs).lazy
+                  p, q = pairs.find {|x, y| rack_miss(a, y) + rack_miss(b, x) < rack_miss(a, x) + rack_miss(b, y)}
+                  if q
                     load[a] = (load[a] - [p] + [q]).sort_by {|x| [x.topic, x.partition]}
                     load[b] = (load[b] - [q] + [p]).sort_by {|x| [x.topic, x.partition]}
                     improved = true
-                    break
                   end
                 end
               end
