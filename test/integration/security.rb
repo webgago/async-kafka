@@ -182,6 +182,39 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
       end
     end
 
+    it "SCRAM with non-ASCII passwords: saslprep false sends the raw UTF-8 bytes (like Kafka's tools), true prepares them (RFC 4013)" do
+      # [user, password, works with saslprep: false, works with saslprep: true]
+      cases = [
+        ["uni-nfc", "p\u00e4ssw\u00f6rd-m8", true, true],           # NFKC-stable: both
+        ["uni-nfc", "pa\u0308ssw\u00f6rd-m8", false, true],         # decomposed a + U+0308: only SASLprep composes it
+        ["uni-wide", "\uff50\uff57-m8", true, false],               # the stored raw bytes: SASLprep would send "pw-m8"
+        ["uni-ascii", "\uff21\u00ada-m8-pw", false, true],          # fullwidth A + soft hyphen become "Aa-m8-pw"
+        ["uni-ascii", "Aa-m8-pw", true, true]
+      ]
+      [[:sasl_plaintext, {}], [:sasl_ssl, {ssl: IS_SSL}]].each do |listener, extra|
+        {"SCRAM-SHA-256" => :scram_sha_256, "SCRAM-SHA-512" => :scram_sha_512}.each do |name, mechanism|
+          cases.each do |user, password, raw_ok, prepared_ok|
+            {false => raw_ok, true => prepared_ok}.each do |saslprep, expected|
+              Sync do
+                cluster = IT::Cluster.new(bootstrap_servers: is_bootstrap(listener), security_protocol: listener, connect_timeout: 5,
+                  sasl: {mechanism: mechanism, username: user, password: password, saslprep: saslprep}, **extra)
+                error = is_outcome {cluster.metadata; nil}
+                where = "#{name} on #{listener}, user #{user}, password #{password.unpack("U*").map {|c| format("U+%04X", c)}.join(" ")}, saslprep: #{saslprep}"
+                if expected
+                  expect(error).to be == nil
+                else
+                  expect(error).to be_a(IT::AuthenticationError)
+                  expect(error.message).not.to be(:include?, password)
+                end
+                warn "#{where}: #{error.inspect}" if expected != error.nil?
+                cluster.close
+              end
+            end
+          end
+        end
+      end
+    end
+
     it "rejects an unknown OAUTHBEARER token and an expired one" do
       [-> {"not.a.jwt"}, -> {IS_JWT.call("alice", exp: Time.now.to_i - 3600)}].each do |token|
         Sync do
