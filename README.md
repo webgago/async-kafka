@@ -12,7 +12,7 @@ protocol itself and runs all I/O on fibers, so there is no librdkafka and no nat
 - A consumer with manual assignment or consumer groups, rebalance callbacks and static membership.
 - A processor that runs your block for every message, with ordering, a concurrency limit and offset commits.
 - TLS and SASL (PLAIN, SCRAM, OAUTHBEARER).
-- A small admin client to create, list and delete topics.
+- A small admin client: topics, consumer groups and configs.
 
 ## Requirements
 
@@ -67,7 +67,7 @@ Using it:
 - [Consumer](docs/consumer.md): poll records yourself and manage partitions and offsets by hand.
 - [Consumer groups](docs/consumer-groups.md): share a topic between several consumers and commit offsets.
 - [Processing](docs/processing.md): handle messages with a block, with ordering, concurrency and error handling.
-- [Admin](docs/admin.md): create, list and delete topics from Ruby.
+- [Admin](docs/admin.md): create, list and delete topics, inspect and delete consumer groups, read configs from Ruby.
 
 Operating it:
 

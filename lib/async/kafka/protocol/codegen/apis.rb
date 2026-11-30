@@ -18,13 +18,16 @@ module Async
           "Heartbeat" => 12,
           "LeaveGroup" => 13,
           "SyncGroup" => 14,
+          "DescribeGroups" => 15,
+          "ListGroups" => 16,
           "SaslHandshake" => 17,
           "ApiVersions" => 18,
           "CreateTopics" => 19,
           "DeleteTopics" => 20,
           "InitProducerId" => 22,
           "DescribeConfigs" => 32,
-          "SaslAuthenticate" => 36
+          "SaslAuthenticate" => 36,
+          "DeleteGroups" => 42
         }.freeze
 
         # Messages that are not requests: serialized inside other messages (the consumer group protocol's

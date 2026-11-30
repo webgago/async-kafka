@@ -50,9 +50,9 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-33 | OAUTHBEARER: token acquisition (OIDC) and `authzid` | NOT BUILT | Security |
 | B-34 | TLS context reload, session resumption tuning, per-broker overrides, delegation tokens | NOT BUILT | Security |
 | B-35 | The re-authentication late-timer fix was tested with a CPU spin only | UNVERIFIED | Security |
-| B-36 | Admin: `describe_group` and `delete_group` | NOT BUILT | Admin |
-| B-37 | Admin: everything beyond create/list/delete topic | NOT BUILT | Admin |
-| B-38 | Admin is outside `ClientLifecycle`, `Options` and `KAFKA_BOOTSTRAP_SERVERS` | PARTIAL | Admin |
+| B-36 | Admin: `describe_group` and `delete_group` | DONE | Admin |
+| B-37 | Admin: everything beyond create/list/delete topic | PARTIAL | Admin |
+| B-38 | Admin is outside `ClientLifecycle`, `Options` and `KAFKA_BOOTSTRAP_SERVERS` | DONE | Admin |
 | B-39 | Java option-name accuracy notes in the option schemas | PARTIAL | Docs |
 | B-40 | Examples, security suite and restart suite are not run by CI | PARTIAL | Tooling/Environment |
 | B-41 | async-runner 0.2.0 is GitHub-only; no `--commit` CLI flag | KNOWN LIMIT | Tooling/Environment |
@@ -491,40 +491,51 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-36. Admin: `describe_group` and `delete_group`
 
-- **Status:** NOT BUILT
-- **What:** The RECOMMENDATIONS proposal listed both calls. The `DescribeGroups` and `DeleteGroups` messages are not
-  generated because they are not in the codegen API list.
-- **Evidence:** `protocol/codegen/apis.rb:9-28` (18 APIs, no group administration), `admin.rb:62,85,94` (the only
-  public calls), `lib/async/kafka/protocol/messages/` (no matching file).
+- **Status:** DONE
+- **What:** `Admin#describe_group(group_id)` (a `GroupDescription` with `GroupMember`s and their decoded assignments),
+  `Admin#delete_group(group_id)` and `Admin#list_groups(states:)` (a `GroupInfo` per group, merged over every broker)
+  exist. The `DescribeGroups` (key 15), `ListGroups` (16) and `DeleteGroups` (42) messages are generated from the Kafka
+  4.0.0 definitions; preferred versions are DescribeGroups 5, ListGroups 4, DeleteGroups 2 (`versions.rb`).
+- **Evidence:** `admin.rb:152,172,190`, `protocol/codegen/apis.rb:9-30`, `versions.rb:11-20`,
+  `test/async/kafka/admin.rb` (against the in-process fake broker only).
 - **Origin:** RECOMMENDATIONS A-H2; PLAN milestone 10b.
-- **Known / not known:** Adding them means adding the names to `APIS`, fetching and generating the schemas
-  (`rake kafka:schemas:fetch kafka:schemas:generate`), and the preferred versions in `versions.rb`.
+- **Known / not known:** Group requests go to the coordinator found with `Consumer::Group::Coordinator` (FindCoordinator,
+  looked up again on NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE or COORDINATOR_LOAD_IN_PROGRESS, 3 attempts). A group
+  the coordinator reports as `Dead` raises `Errors::GroupIdNotFound`; `delete_group` of a group with members raises
+  `Errors::NonEmptyGroup`. `list_groups` fails with the first broker's error instead of returning a partial list.
+  `DescribeGroups` v6 (group-level error message), v5 `include_authorized_operations` and ListGroups v5 (`types_filter`,
+  the KIP-848 group types) are not used. Nothing was run against a real broker (UNVERIFIED): the unit tests use the
+  fake broker, which answers the way the Kafka 4.0 documentation says.
 - **Repro:** n/a.
 
 ### B-37. Admin: everything beyond create/list/delete topic
 
-- **Status:** NOT BUILT
-- **What:** No describe/alter configs (the `DescribeConfigs` message is generated and unused), partition changes, ACLs,
-  offsets or consumer-group listing.
-- **Evidence:** `admin.rb` public methods; `protocol/codegen/apis.rb:26` (`DescribeConfigs` listed).
+- **Status:** PARTIAL
+- **What:** `describe_configs(:topic | :broker, name, keys:)` exists (read-only, `ConfigEntry` per config, topics from
+  any broker, a broker's configs from that broker) and so do the group calls of B-36. Still not built: alter and
+  incremental-alter configs, partition changes (`CreatePartitions`), ACLs, group offsets (`OffsetFetch` /
+  `OffsetDelete` for a group), describing a cluster or log dirs, consumer-group member removal.
+- **Evidence:** `admin.rb:206` (`describe_configs`); `protocol/codegen/apis.rb:9-30` lists no message for the
+  missing ones.
 - **Origin:** PLAN milestone 10b.
-- **Known / not known:** n/a.
+- **Known / not known:** `describe_configs` does not request synonyms or documentation, and `:broker_logger`
+  resources are not offered. Not run against a real broker (UNVERIFIED).
 - **Repro:** n/a.
 
 ### B-38. Admin is outside `ClientLifecycle`, `Options` and `KAFKA_BOOTSTRAP_SERVERS`
 
-- **Status:** PARTIAL
-- **What:** `Producer` and `Consumer` use `ClientLifecycle#setup_cluster!` (reactor check, `bootstrap_servers:`/`cluster:`
-  rules, option schemas with "did you mean", `ENV["KAFKA_BOOTSTRAP_SERVERS"]` default). `Admin` hand-writes its
-  constructor checks, passes `**cluster_options` straight to `Cluster.new` and requires an explicit
-  `bootstrap_servers:` or `cluster:` (the environment variable is not read). Its options are not in the generated
-  `docs/OPTIONS.md` (`docs/admin.md` lists them).
-- **Evidence:** `admin.rb:44-57`, `client_lifecycle.rb:78-95`, `docs/OPTIONS.md:17`.
+- **Status:** DONE
+- **What:** `Admin` now includes `ClientLifecycle` and builds itself with `setup_cluster!`: reactor check, the
+  `bootstrap_servers:`/`cluster:` rules, `ENV["KAFKA_BOOTSTRAP_SERVERS"]` as the default servers, an option schema
+  (`Admin::OPTIONS`) with checked values and a "did you mean" hint, and Cluster options passed on. Its options are in
+  the generated `docs/OPTIONS.md`. `Admin.open` is the shared `ClientLifecycle` one (same semantics). `Admin` has no
+  owner watch (it keeps no background fibers) and no `close_once`.
+- **Evidence:** `admin.rb:31,65-75,91-103`, `options_reference.rb:12-16`, `docs/OPTIONS.md` (section "Admin").
 - **Origin:** RECOMMENDATIONS audit (observed, undocumented).
-- **Known / not known:** n/a.
+- **Known / not known:** The `ConfigError` texts for an invalid `request_timeout:` or `metadata_wait:` changed from the
+  hand-written ones to the shared `Validate` messages. `metadata_wait` keeps the Admin default of 30 s (the shared
+  default is 60).
 - **Repro:** n/a.
-
-## Docs
 
 ### B-39. Java option-name accuracy notes in the option schemas
 

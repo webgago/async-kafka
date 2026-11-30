@@ -40,10 +40,17 @@ class FakeBroker
   Stored = Struct.new(:offset, :key, :value, :headers, :timestamp, :producer_id, :producer_epoch, :base_sequence,
     keyword_init: true)
 
+  # A consumer group the fake brokers know (Admin tests): `coordinator` is the node id that coordinates it (nil: the first
+  # broker), `members` are FakeMember entries (metadata and assignment are the raw consumer-protocol bytes).
+  FakeGroup = Struct.new(:id, :coordinator, :state, :protocol_type, :protocol, :members, keyword_init: true)
+  FakeMember = Struct.new(:member_id, :group_instance_id, :client_id, :client_host, :metadata, :assignment,
+    keyword_init: true)
+
   # State shared by the brokers of one fake cluster: who leads which partition, the partition logs (with a
   # broker-like idempotence check) and producer ids.
   class Directory
-    attr_reader :brokers, :topics, :logs, :batches, :init_requests, :fetch_logs, :internal_topics, :topic_configs
+    attr_reader :brokers, :topics, :logs, :batches, :init_requests, :fetch_logs, :internal_topics, :topic_configs,
+      :groups, :broker_configs
 
     # topics: {"name" => partition_count | [leader_node_id, ...]} (-1 = no leader). Counts are led by the
     # first broker that joins.
@@ -59,7 +66,17 @@ class FakeBroker
       @fetch_logs = Hash.new {|h, k| h[k] = FakeLog.new}
       @internal_topics = []
       @topic_configs = {}
+      @groups = {}
+      @broker_configs = Hash.new {|h, k| h[k] = {}}
     end
+
+    # Registers a consumer group for the Admin group calls.
+    def add_group(id, coordinator: nil, state: "Stable", protocol_type: "consumer", protocol: "range", members: [])
+      @groups[id] = FakeGroup.new(id: id, coordinator: coordinator, state: state, protocol_type: protocol_type,
+        protocol: protocol, members: members)
+    end
+
+    def coordinator_of(group_id) = @groups[group_id]&.coordinator || @brokers.first.node_id
 
     # The log Fetch and ListOffsets serve for a partition (see FakeLog).
     def log(topic, partition) = @fetch_logs[[topic, partition]]
@@ -275,6 +292,11 @@ class FakeBroker
     when 22 then init_producer_id(request)
     when 19 then create_topics(request)
     when 20 then delete_topics(request)
+    when 10 then find_coordinator(request)
+    when 15 then describe_groups(request)
+    when 16 then list_groups(request)
+    when 42 then delete_groups(request)
+    when 32 then describe_configs(request)
     when 17, 36 then raise "SASL request without a FakeSasl on the broker"
     else raise "FakeBroker has no handler for api_key #{request.api_key}"
     end
@@ -376,6 +398,89 @@ class FakeBroker
       Messages::DeleteTopicsResponse::DeletableTopicResult.new(name: name, error_code: code)
     end
     Messages::DeleteTopicsResponse.new(responses: results)
+  end
+
+  # The coordinator of a group: the broker named by the group (or the first broker).
+  # `naming:` (a node id) answers with that broker instead, to simulate a stale or moved coordinator.
+  def find_coordinator(request, naming: nil)
+    m = request.message
+    key = request.version >= 4 ? m.coordinator_keys.first : m.key
+    coordinator = @directory.broker(naming || @directory.coordinator_of(key))
+    return Messages::FindCoordinatorResponse.new(error_code: 0, node_id: coordinator.node_id, host: "127.0.0.1", port: coordinator.port) if request.version < 4
+    entry = Messages::FindCoordinatorResponse::Coordinator.new(key: key, node_id: coordinator.node_id, host: "127.0.0.1",
+      port: coordinator.port, error_code: 0)
+    Messages::FindCoordinatorResponse.new(coordinators: [entry])
+  end
+
+  def coordinates?(group_id) = @directory.coordinator_of(group_id) == @node_id
+
+  # A group this broker does not coordinate answers NOT_COORDINATOR; an unknown one is reported Dead (as classic brokers do).
+  def describe_groups(request)
+    groups = request.message.groups.map do |id|
+      described = Messages::DescribeGroupsResponse::DescribedGroup
+      group = @directory.groups[id]
+      if !coordinates?(id) then described.new(error_code: 16, group_id: id)
+      elsif group.nil? then described.new(group_id: id, group_state: "Dead")
+      else
+        members = group.members.map do |m|
+          Messages::DescribeGroupsResponse::DescribedGroupMember.new(member_id: m.member_id,
+            group_instance_id: m.group_instance_id, client_id: m.client_id, client_host: m.client_host,
+            member_metadata: m.metadata || "".b, member_assignment: m.assignment || "".b)
+        end
+        described.new(group_id: id, group_state: group.state, protocol_type: group.protocol_type,
+          protocol_data: group.protocol, members: members)
+      end
+    end
+    Messages::DescribeGroupsResponse.new(groups: groups)
+  end
+
+  def list_groups(request)
+    states = request.version >= 4 ? request.message.states_filter : []
+    listed = @directory.groups.values.select {|g| g.coordinator.nil? ? @node_id == @directory.brokers.first.node_id : g.coordinator == @node_id}
+    listed = listed.select {|g| states.include?(g.state)} unless states.empty?
+    groups = listed.map do |g|
+      Messages::ListGroupsResponse::ListedGroup.new(group_id: g.id, protocol_type: g.protocol_type, group_state: g.state)
+    end
+    Messages::ListGroupsResponse.new(groups: groups)
+  end
+
+  def delete_groups(request)
+    results = request.message.groups_names.map do |id|
+      group = @directory.groups[id]
+      code = if !coordinates?(id) then 16
+      elsif group.nil? then 69
+      elsif group.members.any? then 68
+      else @directory.groups.delete(id) && 0
+      end
+      Messages::DeleteGroupsResponse::DeletableGroupResult.new(group_id: id, error_code: code)
+    end
+    Messages::DeleteGroupsResponse.new(results: results)
+  end
+
+  # Resource type 2 is a topic, 4 a broker. A topic answers its configs (source 1) over a default (source 5); a
+  # broker only answers about itself (INVALID_REQUEST otherwise), from directory.broker_configs (source 4).
+  def describe_configs(request)
+    results = request.message.resources.map do |resource|
+      result = Messages::DescribeConfigsResponse::DescribeConfigsResult
+      entry = Messages::DescribeConfigsResponse::DescribeConfigsResourceResult
+      name = resource.resource_name
+      keys = resource.configuration_keys
+      configs = case resource.resource_type
+      when 2
+        next result.new(error_code: 3, error_message: "unknown topic", resource_type: 2, resource_name: name) unless @directory.topics.key?(name)
+        {"cleanup.policy" => ["delete", 5]}.merge((@directory.topic_configs[name] || {}).transform_values {|v| [v, 1]})
+      when 4
+        next result.new(error_code: 42, error_message: "unexpected broker id", resource_type: 4, resource_name: name) unless name == @node_id.to_s
+        @directory.broker_configs[@node_id].transform_values {|v| [v, 4]}
+      else
+        next result.new(error_code: 42, error_message: "unsupported resource type", resource_type: resource.resource_type, resource_name: name)
+      end
+      configs = configs.slice(*keys) unless keys.nil?
+      result.new(resource_type: resource.resource_type, resource_name: name, configs: configs.map do |key, (value, source)|
+        entry.new(name: key, value: key.include?("password") ? nil : value, config_source: source, is_sensitive: key.include?("password"))
+      end)
+    end
+    Messages::DescribeConfigsResponse.new(results: results)
   end
 
   def init_producer_id(request)

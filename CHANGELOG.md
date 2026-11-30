@@ -17,6 +17,18 @@ to earlier unpublished drafts, not to a released version.
 - Producer: a batch the broker rejects with `MESSAGE_TOO_LARGE` is split in half and resent (keeping idempotent
   sequence numbers); a single record that is too large still fails with the error.
 - Producer: the sender fiber of a broker that no longer leads any partition is stopped once its requests finish.
+- **Admin: `list_groups`, `describe_group`, `delete_group` and `describe_configs`.** Typed results
+  (`Admin::GroupInfo`, `GroupDescription`, `GroupMember`, `ConfigEntry`). Group requests go to the group's
+  coordinator (FindCoordinator, looked up again when it moves), `list_groups` asks every broker. The
+  `DescribeGroups`, `ListGroups` and `DeleteGroups` messages are now generated (Kafka 4.0.0).
+
+### Changed
+
+- **`Admin` is built like `Producer` and `Consumer`**: it reads `KAFKA_BOOTSTRAP_SERVERS` when neither
+  `bootstrap_servers:` nor `cluster:` is given, validates its options against a schema (`Admin::OPTIONS`, with a
+  "did you mean" hint for a misspelling) and is listed in `docs/OPTIONS.md`. New options: `retry_backoff:` and
+  `retry_backoff_max:` (used for the coordinator lookups of group calls). The messages of an invalid
+  `request_timeout:` or `metadata_wait:` changed.
 
 ## 0.2.0 (not yet released)
 

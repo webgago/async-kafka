@@ -1,7 +1,8 @@
 # Admin
 
-`Async::Kafka::Admin` creates, lists and deletes topics, so you do not need the Kafka command-line tools. Use it in
-setup scripts and tests, because the client libraries never create topics for you.
+`Async::Kafka::Admin` creates, lists and deletes topics, inspects and deletes consumer groups and reads topic and broker
+configs, so you do not need the Kafka command-line tools for those. Use it in setup scripts and tests, because the client
+libraries never create topics for you.
 
 ```ruby
 require "async/kafka"
@@ -40,17 +41,69 @@ produce.
 `delete_topic(name)` returns `nil` once the topic is gone from the metadata. It raises `Errors::UnknownTopicOrPartition`
 if the topic does not exist.
 
+## Consumer groups
+
+```ruby
+admin.list_groups                      # => [#<data Async::Kafka::Admin::GroupInfo group_id="billing", protocol_type="consumer", state="Stable">, ...]
+admin.list_groups(states: ["Empty"])   # only groups in those states
+
+group = admin.describe_group("billing")
+group.state      # => "Stable"
+group.protocol   # => "range"
+group.members.each do |member|
+  puts "#{member.member_id} (#{member.client_id}): #{member.assignment.map {|tp| "#{tp.topic}/#{tp.partition}"}.join(", ")}"
+end
+
+admin.delete_group("billing")          # => nil
+```
+
+`list_groups` asks every broker and merges the answers, so a group shows once; the result is sorted by group id. If one
+broker cannot answer (it is down, or still loading its groups) the call raises that broker's error instead of returning
+a list that silently misses groups. `states:` needs brokers that speak ListGroups v4 or newer (Kafka 2.6 and later),
+otherwise it raises `UnsupportedVersionError`.
+
+`describe_group` returns a `GroupDescription` (`group_id`, `state`, `protocol_type`, `protocol`, `members`). Each
+`GroupMember` has `member_id`, `group_instance_id` (nil for dynamic members), `client_id`, `client_host` and
+`assignment`: an Array of `TopicPartition` for a consumer group (empty while the member has none), `nil` for another
+protocol type. A group that does not exist raises `Errors::GroupIdNotFound` (the broker reports it as state `Dead`).
+
+`delete_group` raises `Errors::NonEmptyGroup` while the group still has members (stop the consumers first), and
+`Errors::GroupIdNotFound` when the group does not exist.
+
+`describe_group` and `delete_group` go to the coordinator of the group, which the admin finds with FindCoordinator. When
+that broker answers NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE or COORDINATOR_LOAD_IN_PROGRESS the admin looks the
+coordinator up again and retries (3 attempts, with `retry_backoff`), so a group that moves does not fail the call.
+
+## Reading configs
+
+```ruby
+admin.describe_configs(:topic, "orders").each {|c| puts "#{c.name}=#{c.value} (#{c.source})"}
+admin.describe_configs(:topic, "orders", keys: ["retention.ms"])
+admin.describe_configs(:broker, 1)     # the broker with node id 1, asked directly
+```
+
+`describe_configs(resource_type, name, keys: nil)` returns a `ConfigEntry` per config, sorted by name: `name`, `value`,
+`source` (`:dynamic_topic`, `:dynamic_broker`, `:dynamic_default_broker`, `:static_broker`, `:default`, ...),
+`read_only` and `sensitive`; `default?` is true when the source is `:default`. The `value` of a sensitive config is
+`nil`. `resource_type` is `:topic` or `:broker` (a broker is named by its node id); an unknown topic raises
+`Errors::UnknownTopicOrPartition`. Altering configs is not supported yet.
+
 ## Options
 
-Pass either `bootstrap_servers:` (`"host:port,host:port"` or an Array) or an existing `cluster:`.
-Passing neither, or both, raises `ConfigError`. `Admin` does not read `KAFKA_BOOTSTRAP_SERVERS`.
+Pass either `bootstrap_servers:` (`"host:port,host:port"` or an Array) or an existing `cluster:`. With neither, the
+servers come from the `KAFKA_BOOTSTRAP_SERVERS` environment variable (as for `Producer` and `Consumer`); if that is not
+set either, or both arguments are given, the call raises `ConfigError`.
+
+The options, with their defaults and units, are in the [options reference](OPTIONS.md#admin). The ones you may want:
 
 - `request_timeout:` is how many seconds the broker may take to carry out one request (default 30).
 - `metadata_wait:` is how many seconds `create_topic` and `delete_topic` wait for the change to show in the metadata
   (default 30). The call then fails with the topic's own error.
+- `retry_backoff:` and `retry_backoff_max:` pace the coordinator lookups of the group calls.
 - `client_id:` defaults to `"async-kafka-admin"`.
 
-Other options, such as `security_protocol:`, go to the `Cluster` the admin creates. See [Security](SECURITY.md).
+Other options, such as `security_protocol:`, go to the `Cluster` the admin creates (they are ignored with `cluster:`).
+A misspelled option raises `ConfigError` with a "did you mean" hint. See [Security](SECURITY.md).
 
 ## Things to know
 
