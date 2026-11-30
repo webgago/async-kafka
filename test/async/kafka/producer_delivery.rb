@@ -623,7 +623,12 @@ describe "Async::Kafka::Producer delivery" do
       directory = FakeBroker::Directory.new({"t" => [1, 1, 1]})
       FakeBroker.run(directory: directory, node_id: 1) do |one, task|
         two = FakeBroker.new(node_id: 2, directory: directory).start(task)
-        producer = PK::Producer.new(bootstrap_servers: one.address, **pt_options(max_batch_bytes: 250, linger: 0))
+        # A batch that is retried before the metadata round has finished goes to the old leader again; its failure
+        # was sent after the round began, so it rightly asks for another round (MetadataTracker#stale!, `sent_at`).
+        # The retry backoff is therefore far longer than a round against the in-process broker: with the default
+        # test backoff of 10 ms, a round slowed by a loaded machine let the retries overtake it (2 requests).
+        producer = PK::Producer.new(bootstrap_servers: one.address,
+          **pt_options(max_batch_bytes: 250, linger: 0, retry_backoff: 0.5, retry_backoff_max: 0.5))
         begin
           3.times {|p| producer.produce_sync("t", "warm-#{p}", partition: p, timeout: 3)}
           directory.topics["t"] = [2, 2, 2] # the producer does not know yet
