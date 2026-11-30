@@ -31,7 +31,9 @@ module Async
           "SaslAuthenticate" => 36,
           "DeleteGroups" => 42,
           "IncrementalAlterConfigs" => 44,
-          "OffsetDelete" => 47
+          "OffsetDelete" => 47,
+          "ConsumerGroupHeartbeat" => 68,
+          "ConsumerGroupDescribe" => 69
         }.freeze
 
         # Messages that are not requests: serialized inside other messages (the consumer group protocol's

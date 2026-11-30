@@ -47,7 +47,8 @@ module Async
     # fiber, including from inside `each_record`.
     #
     # Consumer groups (`group_id:` + `subscribe`): the classic protocol with eager rebalancing, range and roundrobin
-    # assignors, static membership, offset commit/fetch (see Consumer::Group). Membership runs in fibers of its own
+    # assignors, static membership, offset commit/fetch (see Consumer::Group). `group_protocol: :consumer` selects the
+    # next-generation protocol of KIP-848 instead (experimental: broker-side assignment, incremental rebalancing). Membership runs in fibers of its own
     # (a member fiber and a heartbeat fiber), never in `poll`:
     #
     #   consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", group_id: "billing")
@@ -108,6 +109,9 @@ module Async
       #
       # Groups:
       # group_id::                  enables `subscribe`, and `commit` / `committed` (also with `assign`)
+      # group_protocol::            :classic (default) or :consumer, the KIP-848 protocol (experimental, see
+      #                             docs/consumer-groups.md); group_remote_assignor:: the broker-side assignor of :consumer
+      #                             ("uniform", "range"; default: the broker's)
       # group_instance_id::         static membership: restarting with the same id within session_timeout keeps the
       #                             partitions without a rebalance (and the member does not send LeaveGroup on close
       #                             unless leave_on_close is true)
@@ -156,7 +160,7 @@ module Async
           @committer = Group::Committer.new(coordinator: @coordinator, settings: @settings,
             identity: -> {@member ? @member.commit_identity : Group::ANONYMOUS},
             on_membership_error: ->(code, identity) {@member&.membership_error(code, identity)},
-            closed: -> {@closed})
+            closed: -> {@closed}, consumer_protocol: @group.consumer_protocol?)
         end
       end
 
@@ -569,8 +573,10 @@ module Async
         raise ConfigError, "#{what} needs a group_id (Consumer.new(group_id: ...))" unless @group
       end
 
+      # The membership of the protocol the options chose (group_protocol): both answer the same interface.
       def group_member
-        @member ||= Group::Member.new(fetcher: @fetcher, cluster: @cluster, coordinator: @coordinator,
+        klass = @group.consumer_protocol? ? Group::ConsumerProtocolMember : Group::Member
+        @member ||= klass.new(fetcher: @fetcher, cluster: @cluster, coordinator: @coordinator,
           committer: @committer, settings: @settings, group: @group, parent: @parent, on_abandon: method(:abandon))
       end
 

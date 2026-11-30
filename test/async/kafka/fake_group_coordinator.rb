@@ -2,6 +2,7 @@
 
 require "securerandom"
 require_relative "fake_broker"
+require_relative "fake_consumer_protocol"
 
 # The group coordinator side of a FakeBroker cluster: FindCoordinator, JoinGroup (member id assignment, leader
 # election, protocol selection, a rebalance barrier that waits for every known member or the rebalance timeout),
@@ -11,11 +12,13 @@ require_relative "fake_broker"
 #
 # `log` (an Array) receives [event, client_id, ...] for the requests that matter for ordering tests.
 class FakeGroupCoordinator
+  include FakeConsumerProtocol
+
   Messages = Async::Kafka::Protocol::Messages
   Member = Struct.new(:member_id, :instance_id, :client_id, :protocols, :session_timeout, :rebalance_timeout, :last_seen,
     :join_waiter, :assignment, keyword_init: true)
   Group = Struct.new(:id, :state, :generation, :members, :pending, :leader, :protocol, :offsets, :sync_waiters,
-    :rebalance_started, :timer_token, keyword_init: true)
+    :rebalance_started, :timer_token, :cmembers, :cepoch, :csignature, keyword_init: true)
   Fault = Struct.new(:api_key, :kind, :value, :remaining, :only)
 
   attr_reader :groups, :log, :broker
@@ -31,7 +34,8 @@ class FakeGroupCoordinator
     @initial_delay = initial_delay
     @require_known_member_id = require_known_member_id
     @groups = Hash.new do |h, id|
-      h[id] = Group.new(id: id, state: :empty, generation: 0, members: {}, pending: {}, offsets: {}, sync_waiters: {})
+      h[id] = Group.new(id: id, state: :empty, generation: 0, members: {}, pending: {}, offsets: {}, sync_waiters: {},
+        cmembers: {}, cepoch: 0)
     end
     @faults = []
     @counts = Hash.new(0)
@@ -65,6 +69,7 @@ class FakeGroupCoordinator
 
   # Expires members whose session ran out, like the broker's heartbeat purgatory.
   def sweep
+    sweep_consumer_members
     @groups.each_value do |g|
       expired = g.members.values.select {|m| @clock.call - m.last_seen > m.session_timeout && !m.join_waiter}
       next if expired.empty?
@@ -94,7 +99,7 @@ class FakeGroupCoordinator
 
   def install(broker)
     {10 => :find_coordinator, 11 => :join, 12 => :heartbeat, 13 => :leave, 14 => :sync, 8 => :offset_commit,
-     9 => :offset_fetch}.each do |key, name|
+     9 => :offset_fetch, 68 => :consumer_heartbeat}.each do |key, name|
       broker.on(key) do |request|
         @counts[key] += 1
         fault = take_fault(key, request)
@@ -131,6 +136,7 @@ class FakeGroupCoordinator
     when 11 then Messages::JoinGroupResponse.new(error_code: code, generation_id: -1, member_id: "", leader: "", protocol_name: v >= 7 ? nil : "")
     when 12 then Messages::HeartbeatResponse.new(error_code: code)
     when 13 then Messages::LeaveGroupResponse.new(error_code: code)
+    when 68 then Messages::ConsumerGroupHeartbeatResponse.new(error_code: code, error_message: "scripted fault", member_id: m.member_id, member_epoch: m.member_epoch)
     when 14 then Messages::SyncGroupResponse.new(error_code: code)
     when 8
       topics = m.topics.map do |t|
@@ -393,6 +399,8 @@ class FakeGroupCoordinator
   end
 
   def commit_check(g, m)
+    consumed = consumer_commit_check(g, m)
+    return consumed unless consumed.nil?
     generation = m.generation_id_or_member_epoch
     if generation >= 0 || !m.member_id.empty? || m.group_instance_id
       return 82 if fenced?(g, m.group_instance_id, m.member_id)
@@ -412,6 +420,9 @@ class FakeGroupCoordinator
     if request.version >= 8
       groups = m.groups.map do |entry|
         g = @groups[entry.group_id]
+        @log << [:offset_fetch_member, entry.group_id, entry.member_id, entry.member_epoch] if request.version >= 9 && entry.member_id
+        check = consumer_fetch_check(g, entry.member_id, entry.member_epoch)
+        next Messages::OffsetFetchResponse::OffsetFetchResponseGroup.new(group_id: entry.group_id, topics: [], error_code: check) unless check.zero?
         topics = (entry.topics || []).map do |t|
           Messages::OffsetFetchResponse::OffsetFetchResponseTopics.new(name: t.name, partitions: t.partition_indexes.map do |p|
             Messages::OffsetFetchResponse::OffsetFetchResponsePartitions.new(partition_index: p,

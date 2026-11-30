@@ -28,6 +28,13 @@ module Async
           UNSTABLE_OFFSET_COMMIT = Errors::Code::UNSTABLE_OFFSET_COMMIT
           FENCED_INSTANCE_ID = Errors::Code::FENCED_INSTANCE_ID
           MEMBER_ID_REQUIRED = Errors::Code::MEMBER_ID_REQUIRED
+          UNSUPPORTED_VERSION = Errors::Code::UNSUPPORTED_VERSION
+          GROUP_ID_NOT_FOUND = Errors::Code::GROUP_ID_NOT_FOUND
+          UNKNOWN_TOPIC_ID = Errors::Code::UNKNOWN_TOPIC_ID
+          FENCED_MEMBER_EPOCH = Errors::Code::FENCED_MEMBER_EPOCH
+          UNRELEASED_INSTANCE_ID = Errors::Code::UNRELEASED_INSTANCE_ID
+          UNSUPPORTED_ASSIGNOR = Errors::Code::UNSUPPORTED_ASSIGNOR
+          STALE_MEMBER_EPOCH = Errors::Code::STALE_MEMBER_EPOCH
 
           def self.fence_message(group_id, instance_id)
             "group #{group_id.inspect}: the group instance id #{instance_id.inspect} is used by another consumer, " \
@@ -37,7 +44,8 @@ module Async
           # The coordinator moved or is not ready: look it up again, then retry.
           COORDINATOR_TROUBLE = [COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR, COORDINATOR_LOAD_IN_PROGRESS].freeze
           # The member's place in the group is gone (or the group is moving on without it).
-          MEMBERSHIP = [ILLEGAL_GENERATION, UNKNOWN_MEMBER_ID, REBALANCE_IN_PROGRESS, FENCED_INSTANCE_ID].freeze
+          MEMBERSHIP = [ILLEGAL_GENERATION, UNKNOWN_MEMBER_ID, REBALANCE_IN_PROGRESS, FENCED_INSTANCE_ID,
+            FENCED_MEMBER_EPOCH, STALE_MEMBER_EPOCH].freeze
         end
 
         # Finds and remembers the group coordinator (FindCoordinator) and talks to it over the `:group` connection

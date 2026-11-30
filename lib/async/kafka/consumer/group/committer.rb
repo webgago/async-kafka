@@ -39,8 +39,11 @@ module Async
           # `closed` answers whether the consumer is finished (not merely closing: the commit of the revoke step
           # still has to go through): a commit that was waiting out a backoff or a coordinator lookup then raises
           # ConsumerClosedError instead of writing offsets of a closed consumer.
-          def initialize(coordinator:, settings:, identity:, on_membership_error: nil, closed: -> {false})
+          # `consumer_protocol` (KIP-848): the identity's generation is a member epoch, and OffsetFetch v9+ carries
+          # the member id and epoch of the member that asks.
+          def initialize(coordinator:, settings:, identity:, on_membership_error: nil, closed: -> {false}, consumer_protocol: false)
             @closed = closed
+            @consumer_protocol = consumer_protocol
             @coordinator = coordinator
             @settings = settings
             @backoff = Retry::Backoff.from(settings)
@@ -207,6 +210,7 @@ module Async
             reason = case code
             when Codes::REBALANCE_IN_PROGRESS then "the group is rebalancing"
             when Codes::FENCED_INSTANCE_ID then "another consumer took over the group instance id #{identity.instance_id.inspect}"
+            when Codes::FENCED_MEMBER_EPOCH, Codes::STALE_MEMBER_EPOCH then "the member epoch is not current any more (the group moved on)"
             else "the member is not part of the current generation any more"
             end
             CommitFailedError.new(
@@ -233,7 +237,7 @@ module Async
             # the version lookup (connection checkout, ApiVersions) is part of the same budget as the request
             limit = Deadline.now + left
             version = @coordinator.version_for(FETCH, budget: left)
-            response = @coordinator.request(fetch_request(tps, version), timeout: @settings.request_timeout,
+            response = @coordinator.request(fetch_request(tps, version, fetch_identity), timeout: @settings.request_timeout,
               version: version, budget: [limit - Deadline.now, MIN_BUDGET].max)
             results = {}
             code = nil
@@ -264,12 +268,26 @@ module Async
             raise Errors.exception_for(code, what)
           end
 
-          def fetch_request(tps, version)
+          # The member that asks, for a group on the consumer protocol (nil: ask anonymously).
+          def fetch_identity
+            return nil unless @consumer_protocol
+            identity = @identity.call
+            identity.anonymous? ? nil : identity
+          rescue CommitFailedError
+            nil
+          end
+
+          def fetch_request(tps, version, identity = nil)
             if version >= 8
               topics = tps.group_by(&:topic).map do |name, list|
                 FETCH::OffsetFetchRequestTopics.new(name: name, partition_indexes: list.map(&:partition))
               end
-              group = FETCH::OffsetFetchRequestGroup.new(group_id: group_id, topics: topics)
+              group = if identity && version >= 9
+                FETCH::OffsetFetchRequestGroup.new(group_id: group_id, member_id: identity.member_id,
+                  member_epoch: identity.generation, topics: topics)
+              else
+                FETCH::OffsetFetchRequestGroup.new(group_id: group_id, topics: topics)
+              end
               FETCH.new(groups: [group], require_stable: true)
             else
               topics = tps.group_by(&:topic).map do |name, list|

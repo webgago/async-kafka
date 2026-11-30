@@ -47,6 +47,12 @@ answers `INVALID_SESSION_TIMEOUT` (code 26) to the 3-4 s session timeouts, so re
 on purpose (a handler much longer than the session timeout). With the examples file the container is
 `async-kafka-examples-kafka-1`, so pass `KAFKA_CONTAINER` explicitly.
 
+One of the group tests runs two of our `group_protocol: :consumer` members (KIP-848) together with the Java console
+consumer (`--consumer-property group.protocol=consumer`). Kafka 4.0 serves that protocol with no configuration, but its
+heartbeat interval defaults to 5 s (minimum 5 s), so `docker-compose.yml` sets
+`KAFKA_GROUP_CONSUMER_MIN_HEARTBEAT_INTERVAL_MS=500` and `KAFKA_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS=1000` (classic
+groups ignore them). The test skips itself on a broker that does not advertise ConsumerGroupHeartbeat (3.9).
+
 The consumer integration tests (`test/integration/consumer.rb`) compare what the consumer returns with the broker's
 `kafka-console-consumer.sh` and `kafka-get-offsets.sh`, generate transactions with `kafka-producer-perf-test.sh` (one
 run is killed in the middle of a transaction so the broker aborts it), and read a compacted topic. They need the
