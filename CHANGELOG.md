@@ -14,6 +14,9 @@ to earlier unpublished drafts, not to a released version.
   `Protocol::UnsupportedCompressionError` naming the gem (a `Producer` with that `compression:` raises `ConfigError` at
   start-up). No new runtime dependency. Snappy uses the Xerial `SnappyOutputStream` framing the Java client writes.
   `Compression::Registry.standard` is a new registry with these codecs. See BACKLOG B-07 and B-44 for what was verified.
+- Producer: a batch the broker rejects with `MESSAGE_TOO_LARGE` is split in half and resent (keeping idempotent
+  sequence numbers); a single record that is too large still fails with the error.
+- Producer: the sender fiber of a broker that no longer leads any partition is stopped once its requests finish.
 
 ## 0.2.0 (not yet released)
 

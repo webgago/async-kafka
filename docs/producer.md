@@ -92,7 +92,10 @@ end
 ## Batching and compression
 
 One sender fiber per broker puts the batches of all its partitions into one Produce request. A batch may wait up to
-`linger` seconds for more records, and `max_batch_bytes` caps its size.
+`linger` seconds for more records, and `max_batch_bytes` caps its size. If the broker still rejects a batch with
+`MESSAGE_TOO_LARGE` (for example its `max.message.bytes` is lower than the batch), the producer splits the batch in half
+and resends the halves, repeatedly if needed; the rejection does not use up `retries`. A single record that is too large
+fails with the broker's error. A sender is stopped once its broker leads no partition and has no request in flight.
 
 ### Compression
 
