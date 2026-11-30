@@ -151,7 +151,7 @@ samples go to `SOAK_CSV` (`soak-samples.csv`).
 Pass/fail looks only at the samples after the warm-up (`SOAK_WARMUP`, 20 % of the run, at most 3 minutes). For each
 series it compares the median of the first quarter of those samples with the median of the last quarter (medians,
 because members joining and leaving put a sawtooth on every count) and fails the run when the last exceeds the first by
-more than the series' slack: memory-like series (`heap_live_slots`, `old_objects`: 10 %, `rss_kb`: 15 %) by a
+more than the series' slack: memory-like series (`heap_live_slots`, `old_objects`: 10 %, `rss_kb`: 20 % plus 16 MB, because a broker outage leaves a malloc high-water mark of buffered batches behind, a step per restart and flat in between) by a
 percentage, counts that must return to a baseline (`fds`, `connections`, `tasks`, `fibers`, `threads`, `ios`, `batches`,
 `buffers`, `producers`, `consumers`) by a few units (the `LIMITS` table in `soak/run.rb`; `SOAK_SLACK_<COLUMN>` overrides
 one). The report also prints the least-squares slope per minute and the fitted growth of every series, and the 15
