@@ -11,6 +11,17 @@ if ENV["KAFKA_BOOTSTRAP"]
 
   def ia_unique(prefix) = "#{prefix}-#{Process.pid}-#{rand(1_000_000)}"
 
+  # A config change is acknowledged by the controller before every broker serves it, so a describe right after an
+  # alter can still return the old value (seen once on Kafka 4.1.2). Read again until `expected` or `timeout` passes.
+  def ia_eventually(expected, timeout: 10)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+    loop do
+      value = yield
+      return value if value == expected || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      sleep 0.2
+    end
+  end
+
   # The broker's own tools run inside its container; without KAFKA_CONTAINER those cross-checks are skipped.
   IA_CONTAINER = ENV["KAFKA_CONTAINER"].to_s.empty? ? nil : ENV.fetch("KAFKA_CONTAINER")
 
@@ -213,9 +224,9 @@ if ENV["KAFKA_BOOTSTRAP"]
           admin.create_topic(name, config: {"cleanup.policy" => "delete"})
           policy = -> {admin.describe_configs(:topic, name, keys: ["cleanup.policy"]).first.value.split(",").sort}
           expect(admin.alter_configs(:topic, name, append: {"cleanup.policy" => "compact"})).to be == nil
-          expect(policy.call).to be == %w[compact delete]
+          expect(ia_eventually(%w[compact delete]) {policy.call}).to be == %w[compact delete]
           admin.alter_configs(:topic, name, subtract: {"cleanup.policy" => ["delete"]})
-          expect(policy.call).to be == %w[compact]
+          expect(ia_eventually(%w[compact]) {policy.call}).to be == %w[compact]
           expect {admin.alter_configs(:topic, name, append: {"retention.ms" => "5"})}.to raise_exception(IT::Errors::InvalidConfig)
           if IA_CONTAINER
             shown = ia_cli("kafka-configs.sh", "--bootstrap-server", "localhost:9092", "--describe", "--entity-type", "topics", "--entity-name", name)
