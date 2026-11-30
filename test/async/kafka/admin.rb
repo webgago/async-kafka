@@ -2,13 +2,20 @@
 
 require_relative "producer_support"
 
-def ad_options(**overrides) = {request_timeout_overhead: 1, metadata_min_age: 0}.merge(overrides)
+# api_timeout: a call that retries something that never goes away fails in seconds, not in the default minute.
+def ad_options(**overrides) = {request_timeout_overhead: 1, metadata_min_age: 0, api_timeout: 5}.merge(overrides)
 
 # A fake broker plus an Admin on it (which owns its cluster).
 def ad_run(**broker_options)
   FakeBroker.run(**broker_options) do |broker, task|
     PK::Admin.open(bootstrap_servers: broker.address, **ad_options) {|admin| yield admin, broker, task}
   end
+end
+
+def ad_offsets_directory(**groups)
+  directory = FakeBroker::Directory.new({"orders" => 3, "audit" => 1})
+  groups.each {|id, options| directory.add_group(id, state: "Empty", **options)}
+  directory
 end
 
 describe "Async::Kafka::Admin" do
@@ -37,7 +44,7 @@ describe "Async::Kafka::Admin" do
         end
         expect(owned.closed?).to be == true
 
-        cluster = PK::Cluster.new(bootstrap_servers: broker.address, **ad_options)
+        cluster = PK::Cluster.new(bootstrap_servers: broker.address, **ad_options.except(:api_timeout))
         admin = PK::Admin.new(cluster: cluster)
         admin.close
         expect(cluster.closed?).to be == false
@@ -119,6 +126,7 @@ describe "Async::Kafka::Admin" do
     it "is declared in the options reference with its own defaults" do
       expect(PK::Admin::OPTIONS.default(:request_timeout)).to be == 30
       expect(PK::Admin::OPTIONS.default(:metadata_wait)).to be == 30
+      expect(PK::Admin::OPTIONS.default(:api_timeout)).to be == 60
       expect(PK::Admin::OPTIONS.default(:client_id)).to be == "async-kafka-admin"
       expect(File.read(File.expand_path("../../../docs/OPTIONS.md", __dir__))).to be(:include?, "Async::Kafka::Admin.new(")
     end
@@ -127,16 +135,18 @@ describe "Async::Kafka::Admin" do
       FakeBroker.run(topics: {}) do |broker|
         directory = broker.directory
         directory.add_group("g", coordinator: 1)
-        PK::Admin.open(bootstrap_servers: broker.address, retry_backoff: 0.01, retry_backoff_max: 0.02, **ad_options) do |admin|
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options(retry_backoff: 0.01, retry_backoff_max: 0.02, api_timeout: 0.3)) do |admin|
           broker.on(15) do |request|
             PK::Protocol::Messages::DescribeGroupsResponse.new(groups: [
               PK::Protocol::Messages::DescribeGroupsResponse::DescribedGroup.new(error_code: 14, group_id: request.message.groups.first)
             ])
           end
           started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          expect(pt_outcome {admin.describe_group("g")}).to be_a(PK::Errors::CoordinatorLoadInProgress)
-          expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.5 # the default backoff would take seconds
-          expect(broker.requests_for(15).size).to be == PK::Admin::GROUP_ATTEMPTS
+          error = pt_outcome {admin.describe_group("g")}
+          expect(error).to be_a(PK::Deadline::Exceeded)
+          expect(error.cause).to be_a(PK::Errors::CoordinatorLoadInProgress)
+          expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1.0 # the budget, not the default minute
+          expect(broker.requests_for(15).size).to be > 3 # many short backoffs fit in 0.3 s
         end
       end
     end
@@ -410,12 +420,15 @@ describe "Async::Kafka::Admin" do
       end
     end
 
-    it "gives up after a few NOT_COORDINATOR answers" do
-      ad_two_brokers(retry_backoff: 0.01, retry_backoff_max: 0.02) do |admin, directory, one, two|
+    it "gives up when the budget is spent on NOT_COORDINATOR answers, with the last one as the cause" do
+      ad_two_brokers(retry_backoff: 0.01, retry_backoff_max: 0.02, api_timeout: 0.3) do |admin, directory, one, two|
         directory.add_group("g", coordinator: 1)
         one.on(10) {|request| one.send(:find_coordinator, request, naming: 2)} # always names node 2, which is not the coordinator
-        expect(pt_outcome {admin.describe_group("g")}).to be_a(PK::Errors::NotCoordinator)
-        expect(two.requests_for(15).size).to be == PK::Admin::GROUP_ATTEMPTS
+        error = pt_outcome {admin.describe_group("g")}
+        expect(error).to be_a(PK::Deadline::Exceeded)
+        expect(error.message).to be(:include?, "DescribeGroups")
+        expect(error.cause).to be_a(PK::Errors::NotCoordinator)
+        expect(two.requests_for(15).size).to be > 3
       end
     end
 
@@ -525,7 +538,9 @@ describe "Async::Kafka::Admin" do
       ad_two_brokers do |admin, directory, one, two|
         directory.add_group("a", coordinator: 1)
         two.on(16) {PK::Protocol::Messages::ListGroupsResponse.new(error_code: 14)}
-        expect(pt_outcome {admin.list_groups}).to be_a(PK::Errors::CoordinatorLoadInProgress)
+        error = pt_outcome {admin.list_groups(timeout: 0.3)}
+        expect(error).to be_a(PK::Deadline::Exceeded)
+        expect(error.cause).to be_a(PK::Errors::CoordinatorLoadInProgress)
       end
     end
 
@@ -713,12 +728,6 @@ describe "Async::Kafka::Admin" do
   def tp(topic, partition) = PK::TopicPartition.new(topic, partition)
 
   describe "group offsets" do
-    def ad_offsets_directory(**groups)
-      directory = FakeBroker::Directory.new({"orders" => 3, "audit" => 1})
-      groups.each {|id, options| directory.add_group(id, state: "Empty", **options)}
-      directory
-    end
-
     describe "#list_group_offsets" do
       it "lists every committed offset of a group, sorted, and nothing for an uncommitted partition" do
         directory = ad_offsets_directory("g" => {offsets: {["orders", 1] => 7, ["audit", 0] => 3, ["orders", 0] => 5}})
@@ -1053,6 +1062,195 @@ describe "Async::Kafka::Admin" do
           expect {admin.reset_group_offsets("", "orders", to: :latest)}.to raise_exception(PK::ConfigError)
           expect {admin.reset_group_offsets("g", "a b", to: :latest)}.to raise_exception(PK::ConfigError)
           expect(pt_outcome {admin.reset_group_offsets("g", "ghost", to: :latest)}).to be_a(PK::Errors::UnknownTopicOrPartition)
+        end
+      end
+    end
+  end
+
+  describe "the retry budget" do
+    AD_TIMED_OUT = 7
+    AD_FAST = {retry_backoff: 0.01, retry_backoff_max: 0.02}.freeze
+
+    # A CreateTopics answer with `code` for every topic, for `broker.on(19)`.
+    def ad_create_answer(request, code)
+      PK::Protocol::Messages::CreateTopicsResponse.new(topics: request.message.topics.map do |t|
+        PK::Protocol::Messages::CreateTopicsResponse::CreatableTopicResult.new(name: t.name, error_code: code)
+      end)
+    end
+
+    def ad_describe_answer(request, code)
+      PK::Protocol::Messages::DescribeGroupsResponse.new(groups: [
+        PK::Protocol::Messages::DescribeGroupsResponse::DescribedGroup.new(error_code: code, group_id: request.message.groups.first)
+      ])
+    end
+
+    it "retries a retriable answer for the resource of a controller call until it succeeds" do
+      ad_run(topics: {}) do |admin, broker|
+        calls = 0
+        broker.on(19) do |request|
+          calls += 1
+          calls <= 2 ? ad_create_answer(request, AD_TIMED_OUT) : broker.send(:default_response, request)
+        end
+        admin.create_topic("orders")
+        expect(calls).to be == 3
+        expect(broker.directory.topics.key?("orders")).to be == true
+      end
+    end
+
+    it "retries a retriable answer of a group call until it succeeds" do
+      FakeBroker.run(topics: {}) do |broker|
+        broker.directory.add_group("g", coordinator: 1)
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options(**AD_FAST)) do |admin|
+          calls = 0
+          broker.on(15) do |request|
+            calls += 1
+            calls <= 2 ? ad_describe_answer(request, AD_TIMED_OUT) : broker.send(:default_response, request)
+          end
+          expect(admin.describe_group("g").group_id).to be == "g"
+          expect(calls).to be == 3
+        end
+      end
+    end
+
+    it "raises Deadline::Exceeded with the last error as its cause when the budget is spent" do
+      ad_run(topics: {}) do |admin, broker|
+        broker.on(19) {|request| ad_create_answer(request, AD_TIMED_OUT)}
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        error = pt_outcome {admin.create_topic("orders", timeout: 0.3)}
+        expect(error).to be_a(PK::Deadline::Exceeded)
+        expect(error.message).to be(:include?, "CreateTopics")
+        expect(error.message).to be(:include?, "0.3s")
+        expect(error.cause).to be_a(PK::Errors::RequestTimedOut)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2.0
+        expect(broker.requests_for(19).size).to be > 1
+      end
+    end
+
+    it "takes the budget from api_timeout, and `timeout:` overrides it for one call" do
+      FakeBroker.run(topics: {}) do |broker|
+        broker.on(19) {|request| ad_create_answer(request, AD_TIMED_OUT)}
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options(api_timeout: 0.2, **AD_FAST)) do |admin|
+          error = pt_outcome {admin.create_topic("a")}
+          expect(error).to be_a(PK::Deadline::Exceeded)
+          expect(error.message).to be(:include?, "0.2s")
+          expect(pt_outcome {admin.create_topic("b", timeout: 0.4)}.message).to be(:include?, "0.4s")
+        end
+      end
+    end
+
+    it "rejects a timeout that is not a positive number before sending anything" do
+      ad_run(topics: {"orders" => 1}) do |admin, broker|
+        [0, -1, "5", :x].each do |timeout|
+          expect {admin.topics(timeout: timeout)}.to raise_exception(PK::ConfigError, message: be(:include?, "timeout"))
+          expect {admin.describe_group("g", timeout: timeout)}.to raise_exception(PK::ConfigError)
+        end
+        expect(broker.requests_for(3)).to be(:empty?)
+      end
+    end
+
+    it "raises a non-retriable error at once, without a second request" do
+      ad_run(topics: {"orders" => 1}) do |admin, broker|
+        expect(pt_outcome {admin.create_topic("orders")}).to be_a(PK::Errors::TopicAlreadyExists)
+        expect(broker.requests_for(19).size).to be == 1
+        # UNKNOWN_TOPIC_OR_PARTITION is retriable in the error table but an answer here
+        expect(pt_outcome {admin.delete_topic("missing")}).to be_a(PK::Errors::UnknownTopicOrPartition)
+        expect(broker.requests_for(20).size).to be == 1
+        expect(pt_outcome {admin.describe_configs(:topic, "missing")}).to be_a(PK::Errors::UnknownTopicOrPartition)
+        expect(broker.requests_for(32).size).to be == 1
+      end
+    end
+
+    it "raises a non-retriable group error at once" do
+      ad_run(topics: {}) do |admin, broker|
+        broker.on(15) {|request| ad_describe_answer(request, 30)}
+        expect(pt_outcome {admin.describe_group("g")}).to be_a(PK::Errors::GroupAuthorizationFailed)
+        expect(broker.requests_for(15).size).to be == 1
+      end
+    end
+
+    it "looks the coordinator up again when the coordinator it asked answers NOT_COORDINATOR" do
+      ad_two_brokers(**AD_FAST) do |admin, directory, one, two|
+        directory.add_group("g", coordinator: 1)
+        lookups = 0
+        one.on(10) do |request|
+          lookups += 1
+          one.send(:find_coordinator, request, naming: lookups == 1 ? 2 : 1)
+        end
+        # node 2 is asked first and says it is not the coordinator; node 1, named by the second lookup, answers
+        expect(admin.describe_group("g").group_id).to be == "g"
+        expect(lookups).to be == 2
+        expect(two.requests_for(15).size).to be == 1
+        expect(one.requests_for(15).size).to be == 1
+      end
+    end
+
+    it "repeats a read after a connection failure, but not a request that may have been applied" do
+      FakeBroker.run(topics: {}) do |broker|
+        broker.directory.add_group("g", coordinator: 1)
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options(**AD_FAST)) do |admin|
+          calls = 0
+          broker.on(15) do |request|
+            calls += 1
+            calls == 1 ? FakeBroker::Disconnect.new : broker.send(:default_response, request)
+          end
+          expect(admin.describe_group("g").group_id).to be == "g"
+          expect(calls).to be == 2
+
+          broker.on(42) {FakeBroker::Disconnect.new}
+          error = pt_outcome {admin.delete_group("g")}
+          expect(error).to be_a(PK::ConnectionError)
+          expect(error.maybe_delivered?).to be == true
+          expect(broker.requests_for(42).size).to be == 1
+        end
+      end
+    end
+
+    it "retries a controller that cannot be reached, and gives up with the connection failure as the cause" do
+      FakeBroker.run(topics: {}) do |broker, task|
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options(api_timeout: 0.5, connect_timeout: 0.2, **AD_FAST)) do |admin|
+          admin.topics # metadata known
+          broker.stop
+          error = pt_outcome {admin.create_topic("orders")}
+          expect(error).to be_a(PK::Deadline::Exceeded)
+          expect(error.cause).to be_a(PK::Error)
+        end
+      end
+    end
+
+    describe "a request for several partitions" do
+      it "retries the whole request when every failed partition is retriable" do
+        directory = ad_offsets_directory("g" => {})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options(**AD_FAST)) do |admin|
+            calls = 0
+            broker.on(8) do |request|
+              calls += 1
+              response = broker.send(:offset_commit, request)
+              response.topics.each {|t| t.partitions.each {|part| part.error_code = AD_TIMED_OUT}} if calls == 1
+              response
+            end
+            admin.alter_group_offsets("g", {tp("orders", 0) => 6, tp("orders", 1) => 7})
+            expect(calls).to be == 2
+            expect(directory.groups["g"].offsets).to be == {["orders", 0] => 6, ["orders", 1] => 7}
+          end
+        end
+      end
+
+      it "raises at once when any failed partition is not retriable" do
+        directory = ad_offsets_directory("g" => {})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options(**AD_FAST)) do |admin|
+            broker.on(8) do |request|
+              response = broker.send(:offset_commit, request)
+              codes = [AD_TIMED_OUT, 12] # OFFSET_METADATA_TOO_LARGE
+              response.topics.each {|t| t.partitions.each_with_index {|part, i| part.error_code = codes[i % 2]}}
+              response
+            end
+            error = pt_outcome {admin.alter_group_offsets("g", {tp("orders", 0) => 6, tp("orders", 1) => 7})}
+            expect(error).to be_a(PK::Errors::OffsetMetadataTooLarge)
+            expect(error.message).to be(:include?, "orders-0")
+            expect(broker.requests_for(8).size).to be == 1
+          end
         end
       end
     end
