@@ -55,6 +55,14 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
     name
   end
 
+  # A topic with exactly this name (ig_topic appends a unique suffix), for tests that match topic names.
+  def ig_named_topic(name, partitions)
+    ig_wait_ready
+    ig_cli("kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--create", "--topic", name,
+      "--partitions", partitions.to_s, "--replication-factor", "1")
+    name
+  end
+
   # Produces `count` records with our Producer: "<index>" values, keys spread over the partitions.
   def ig_produce(topic, count, from: 0)
     Sync do
@@ -407,7 +415,7 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
 
     it "picks up a topic that matches a subscribed pattern after it was created, and ignores the ones that do not" do
       prefix = ig_unique("pat")
-      first = ig_topic("#{prefix}-a", 1)
+      first = ig_named_topic("#{prefix}-a", 1)
       group = ig_unique("pat-g")
       Sync do |task|
         consumer = ig_consumer(group, "pat-c", metadata_max_age: 2)
@@ -417,9 +425,9 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
         expect(ig_until(30) {consumer.group_state == :stable && consumer.assignment == [IT::TopicPartition[first, 0]]}).to be == true
         generation = consumer.generation
 
-        later = ig_topic("#{prefix}-b", 2)
-        ignored = ig_topic("other-#{prefix}", 1) # the pattern must match the whole name
-        suffixed = ig_topic("#{prefix}-c1", 1)   # [a-z]+ does not match "c1"
+        later = ig_named_topic("#{prefix}-b", 2)
+        ignored = ig_named_topic("other-#{prefix}", 1) # the pattern must match the whole name
+        suffixed = ig_named_topic("#{prefix}-c1", 1) # [a-z]+ does not match "c1"
         ig_produce(ignored, 5)
         ig_produce(suffixed, 5)
         expect(ig_until(40) {consumer.assignment.size == 3 && consumer.assignment.map(&:topic).uniq.sort == [first, later].sort}).to be == true
