@@ -166,6 +166,7 @@ module Async
         @backoff = Retry::Backoff.from(@coordinator_settings)
         @closed = false
         @coordinators = {}
+        Teardown.watch(self, @parent)
       end
 
       # Creates a topic and returns nil once it shows in the metadata. Raises Errors::TopicAlreadyExists when it

@@ -120,6 +120,7 @@ module Async
         start_owner_watch(@config.owner_check_interval, "kafka producer owner") do
           close(flush: false, wait_callbacks: false) unless @lifecycle.shutting_down?
         end
+        Teardown.watch(self, @parent)
       end
 
       def idempotent? = @config.idempotent

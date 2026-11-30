@@ -281,8 +281,9 @@ end
 
   # A producer application with a signal handler (OPTS[:handler]): "flag" sets a flag the main loop checks (the plain
   # way), "interrupt" turns the signal into an Interrupt in the main thread (what examples/consume_standalone.rb does)
-  # inside Producer.open, whose ensure closes the producer; "none" installs nothing and uses Producer.open (default
-  # signal behaviour; ensure closes) or, with OPTS[:no_close], Producer.new without any close. It buffers 200 records
+  # inside Producer.open, whose ensure closes the producer; "none" installs nothing (Ruby's default signal handling,
+  # no trap) and uses Producer.open, or, with OPTS[:ensure_close], Producer.new with close in an ensure, or, with
+  # OPTS[:no_close], Producer.new without any close. It buffers 200 records
   # (linger 30 s, so none has been sent) and logs "READY"; "ACK n" per delivery, "SIGNAL" in the handler, "CLOSED
   # <seconds>" after close, "EXIT" at the end.
   PK_SIGNAL_PRODUCER_SCRIPT = <<~'RUBY' unless defined?(PK_SIGNAL_PRODUCER_SCRIPT)
@@ -314,6 +315,15 @@ end
           produce_all(producer)
           sleep 0.05 until stop
           timed_close(producer)
+        elsif OPTS[:ensure_close]
+          producer = Async::Kafka::Producer.new(**options)
+          begin
+            produce_all(producer)
+            sleep
+          ensure
+            note "ENSURE"
+            timed_close(producer)
+          end
         elsif OPTS[:no_close]
           producer = Async::Kafka::Producer.new(**options)
           produce_all(producer)
@@ -321,7 +331,13 @@ end
         else
           Async::Kafka::Producer.open(**options) do |producer|
             produce_all(producer)
-            sleep
+            begin
+              sleep
+            rescue Async::Cancel
+              raise unless OPTS[:stubborn]
+              note "STUBBORN" # an application task that does not stop when asked: only a second signal ends the process
+              sleep
+            end
           ensure
             note "ENSURE"
           end
@@ -362,7 +378,7 @@ end
   # Async::Kafka.consume (a Processor) with the SIGTERM handler of examples/consume_standalone.rb; `consume` returns nil
   # on the Interrupt after the graceful shutdown. Commits only on revoke and shutdown (commit_interval 60 s).
   PK_PROCESSOR_SCRIPT = <<~'RUBY' unless defined?(PK_PROCESSOR_SCRIPT)
-    trap("TERM") { Thread.main.raise(Interrupt) }
+    trap("TERM") { Thread.main.raise(Interrupt) } if OPTS[:trap]
     Async::Kafka.consume([TOPIC], bootstrap_servers: BOOT, group_id: ENV.fetch("PK_GROUP"), client_id: "member-a",
       auto_offset_reset: :earliest, commit: :batch, commit_interval: 60, session_timeout: OPTS[:session_timeout],
       heartbeat_interval: 1, rebalance_timeout: 30,
@@ -632,28 +648,44 @@ end
         end
       end
 
-      it "without a handler, SIGTERM ends the process at once: the 200 buffered records are lost" do
-        topic = pk_topic("pk-sig-none", PK_PARTITIONS)
-        pk_children do |spawn|
-          child = pk_signal_producer(spawn, topic, "TERM", handler: "none")
-          status = child.status(30)
-          expect(status.signaled? && status.termsig == Signal.list["TERM"]).to be == true
-          # Ruby raises SignalException in the main thread: ensure blocks may run (Producer.open does close), but the
-          # Async reactor is already going down and cannot flush; the process then ends with the signal status
-          expect(pk_delivered(topic)).to be == []
+      # Ruby's default handling (no trap): the signal raises SignalException (SIGINT: Interrupt) in the main thread, the
+      # reactor ends, and the library closes its clients in the ensure of Sync (see Async::Kafka::Teardown). The process
+      # still ends with the signal's own status.
+      %w[TERM INT].each do |signal|
+        {"Producer.open" => {}, "Producer.new with close in an ensure" => {ensure_close: true},
+         "a Producer that is never closed" => {no_close: true}}.each do |label, opts|
+          it "without a handler, SIG#{signal} with #{label}: all 200 accepted records are delivered, the process ends with the signal" do
+            topic = pk_topic("pk-sig-none", PK_PARTITIONS)
+            pk_children do |spawn|
+              child = pk_signal_producer(spawn, topic, signal, handler: "none", **opts)
+              status = child.status(30)
+              if signal == "TERM"
+                expect(status&.signaled? && status.termsig == Signal.list["TERM"]).to be == true
+              else
+                expect(child.count("INTERRUPT")).to be == 1 # the script rescues the Interrupt that SIGINT raises, and exits normally
+              end
+              expect(child.count("SIGNAL")).to be == 0
+              expect(child.count("ACK")).to be == 200
+              closed = child.with("CLOSED").first
+              expect(closed.last.to_f).to be < 10 if closed
+              expect(pk_delivered(topic)).to be == 200.times.map {|n| "v#{n}"}.sort
+            end
+          end
         end
       end
 
-      it "without a handler, SIGINT raises Interrupt in the main thread: with Producer.open the ensure flushes, with a bare Producer.new nothing does" do
-        topic_open = pk_topic("pk-sig-int-open", PK_PARTITIONS)
-        topic_bare = pk_topic("pk-sig-int-bare", PK_PARTITIONS)
+      it "without a handler, a second SIGTERM ends the process at once even when the application task ignores the first" do
+        topic = pk_topic("pk-sig-twice", PK_PARTITIONS)
         pk_children do |spawn|
-          with_open = pk_signal_producer(spawn, topic_open, "INT", handler: "none")
-          bare = pk_signal_producer(spawn, topic_bare, "INT", handler: "none", no_close: true)
-          [with_open, bare].each {|child| expect(child.status(30)).not.to be_nil}
-          expect(with_open.count("ENSURE")).to be == 1
-          expect(pk_delivered(topic_open)).to be == 200.times.map {|n| "v#{n}"}.sort
-          expect(pk_delivered(topic_bare).size).to be == 0
+          child = pk_signal_producer(spawn, topic, "TERM", handler: "none", stubborn: true)
+          expect(pk_until(10) {child.count("STUBBORN") == 1}).to be_truthy
+          sleep 1
+          expect(child.status(0)).to be_nil # waiting for the application task, like for SIGINT
+          second = pk_clock
+          child.signal("TERM")
+          status = child.status(10)
+          expect(status&.signaled?).to be == true
+          expect(pk_clock - second).to be < 5
         end
       end
     end
@@ -661,11 +693,14 @@ end
     with "a consumer group member that receives SIGTERM" do
       # `script` runs in a child with a 30 s session timeout next to a second member in this process; SIGTERM goes to
       # the child in the middle of the run.
-      def pk_leave_test(script, trapped:, label:)
+      # `trapped`: the child traps SIGTERM (Ruby's default handling otherwise). `exact`: the child must have finished
+      # everything it started and committed exactly that (a plain Consumer that is cancelled in the middle of a batch
+      # has auto-commit's at-most-once position for the records it already received: it only has to leave at once).
+      def pk_leave_test(script, trapped:, label:, exact: true)
         topic = pk_topic("pk-leave", 4)
         group = pk_unique("pk-leave-g")
         total = 600
-        session = trapped ? 30 : 8
+        session = 30
         pk_children do |spawn|
           Sync do
             mine = []
@@ -691,7 +726,7 @@ end
 
               signalled = pk_clock
               child.signal(:TERM)
-              status = child.status(trapped ? 15 : 10)
+              status = child.status(15)
               exited = pk_clock - signalled
               expect(status).not.to be_nil
               # B owns every partition again
@@ -699,11 +734,17 @@ end
               takeover_after = pk_clock - signalled
               expect(takeover).to be_truthy
               done = child.with("D").map {|_, p, o| [p.to_i, o.to_i]}
+              expect(exited).to be < 10
+              expect(takeover_after).to be < 10 # LeaveGroup was sent: not the 30 s session timeout
               if trapped
                 expect(status.success?).to be == true
                 expect(child.count("CLOSED")).to be == 1
-                expect(exited).to be < 10
-                expect(takeover_after).to be < 10 # LeaveGroup was sent: not the 30 s session timeout
+              else
+                # the process still ends with the signal's own status
+                expect(status.signaled? && status.termsig == Signal.list["TERM"]).to be == true
+              end
+              expect(pk_members(group).size).to be == 1 # only the other member is left
+              if exact
                 expect(child.with("S").size).to be == done.size # the child finished everything it started
                 # the offsets the child committed on its way out are exactly what it processed
                 mine_before_takeover = pk_committed(group)
@@ -720,10 +761,8 @@ end
                 puts "#{label}: exit #{exited.round(2)} s after SIGTERM, the other member owned all partitions after #{takeover_after.round(2)} s " \
                   "(session timeout 30 s), the child finished #{done.size} records, the other member #{mine.size}, none twice"
               else
-                # the default SIGTERM ends the process on the spot: no LeaveGroup, no commit; the group notices only when the session expires
-                expect(status.signaled?).to be == true
-                expect(takeover_after).to be > 4
-                puts "#{label}: the member that was killed without a handler stayed in the group for #{takeover_after.round(2)} s (session timeout #{session} s)"
+                expect(pk_committed(group).values.sum).to be > 0 # it committed on its way out
+                puts "#{label}: exit #{exited.round(2)} s after SIGTERM, the other member owned all partitions after #{takeover_after.round(2)} s (session timeout 30 s)"
               end
               poller.stop
             ensure
@@ -741,8 +780,12 @@ end
         pk_leave_test(PK_PROCESSOR_SCRIPT, trapped: true, label: "Processor with Interrupt handler")
       end
 
-      it "that has no handler dies without LeaveGroup: the group waits for the session timeout" do
-        pk_leave_test(PK_CONSUMER_SCRIPT, trapped: false, label: "Consumer without a handler")
+      it "without a handler (Ruby's default SIGTERM) commits and leaves the group at once, and the process ends with the signal" do
+        pk_leave_test(PK_CONSUMER_SCRIPT, trapped: false, exact: false, label: "Consumer without a handler")
+      end
+
+      it "that runs Async::Kafka.consume without a handler finishes its handlers, commits and leaves, and the process ends with the signal" do
+        pk_leave_test(PK_PROCESSOR_SCRIPT, trapped: false, label: "Processor without a handler")
       end
     end
   end

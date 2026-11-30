@@ -180,7 +180,7 @@ is not in it raises `RecordDecodeError`, see "Errors from poll".
 `close` wakes blocked `poll` callers with `ConsumerClosedError`, stops every fiber and closes the connections the
 consumer opened. The consumer's fibers are children of the task that created it.
 
-A process that gets SIGTERM must call `close` itself to leave its group at once: see
+A process that gets SIGTERM leaves its group at once, with no trap: see
 [Stopping on SIGTERM](consumer-groups.md#stopping-on-sigterm).
 
 ## Things to know
