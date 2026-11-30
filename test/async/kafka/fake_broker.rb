@@ -448,9 +448,20 @@ class FakeBroker
     end
   end
 
+  # Ends the connection from the worker fiber while the reader fiber of `serve` is blocked reading the same socket.
+  # Closing it here does not reliably reach the client on Ruby 4.0 (IO#close waits for, and interrupts, the other
+  # fiber's blocked read), so shut the socket down instead: the client sees EOF at once, the blocked read returns nil,
+  # and `serve` closes the socket in its ensure.
+  def hang_up(client)
+    io = client.respond_to?(:to_io) ? client.to_io : client
+    io.shutdown(Socket::SHUT_RDWR)
+  rescue IOError, SystemCallError
+    nil
+  end
+
   def deliver(client, request, reply)
     case reply
-    when Disconnect then client.close
+    when Disconnect then hang_up(client)
     when Hang then sleep
     when NoReply then nil
     when GarbageBody
@@ -464,7 +475,7 @@ class FakeBroker
     when Truncate
       frame = frame_for(request, reply.response)
       client.write(frame.byteslice(0, frame.bytesize / 2))
-      client.close
+      hang_up(client)
     when WrongCorrelation
       client.write(frame_for(request, reply.response, correlation_id: reply.correlation_id))
     else
