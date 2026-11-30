@@ -511,6 +511,7 @@ if ENV["KAFKA_BOOTSTRAP"]
         count = 30_000
         ic_produce(topic, count, partitions: ->(i) {i % 3}) {|i| "r#{i}"}
         restarter = nil
+        got_at_restart = nil
         got = []
         stall = 0.0
         Sync do
@@ -529,14 +530,18 @@ if ENV["KAFKA_BOOTSTRAP"]
             if got.size >= 3000 && restarter.nil?
               restarter = Thread.new {system("docker", "restart", "-t", "2", IC_CONTAINER, out: File::NULL, err: File::NULL)}
             end
+            got_at_restart ||= got.size if restarter && !restarter.alive?
             sleep 0.02 if restarter # slow enough that the restart happens in the middle of the data
           end
           consumer.close
         end
-        restarter&.join
+        restarted = restarter&.value
         ic_wait_ready
-        expect(stall).to be > 1.0 # the restart really interrupted the flow
-        restarter&.join
+        # The restart really happened in the middle of the data: `docker restart` succeeded and was over before the
+        # consumer had everything. (Not a minimum gap: a 4.4 broker restarts in under a second, see the printed gap.)
+        expect(restarted).to be == true
+        expect(got_at_restart).not.to be_nil
+        expect(got_at_restart).to be < count
         expect(got.size).to be == count
         3.times do |p|
           offsets = got.select {|r| r.partition == p}.map(&:offset)
