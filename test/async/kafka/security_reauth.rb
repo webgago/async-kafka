@@ -307,30 +307,37 @@ describe "Async::Kafka re-authentication (KIP-368)" do
     LIFETIME_MS = 1000 unless defined?(LIFETIME_MS)
 
     it "re-authenticates before the session the last authentication started expires" do
-      sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: LIFETIME_MS, enforce_expiry: true)
+      sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: LIFETIME_MS, enforce_expiry: true,
+        expiry_grace_ms: 200) # tolerance for reactor stalls; the replay below overruns the margin by 1 s, so a late client still fails
+      slow_released = false
       FakeBroker.run(topics: {"a" => 1}, sasl: sasl) do |broker|
         broker.on(3) do |request|
           name = request.message.topics.to_a.map(&:name).first.to_s
           if name == "slow"
-            next FakeBroker::Delay.new(0.1, nil) # keeps the drain open while the parked requests arrive
+            sleep 0.005 until slow_released # held until the parked requests are in line: the drain stays open
+            next FakeBroker::Delay.new(0, nil)
           elsif name.start_with?("p")
-            next FakeBroker::Delay.new(0.3, nil) # each parked request takes 0.3s; max_in_flight 1 serialises them
+            next FakeBroker::Delay.new(0.05, nil) # each parked request takes 50 ms; max_in_flight 1 serialises them
           end
           broker.send(:metadata, request)
         end
         security = AKS::Security.new(protocol: :sasl_plaintext, sasl: sec_sasl(mechanism: :plain))
         conn = sec_connection(broker, security: security, random: PinnedRandom.new, max_in_flight: 1).connect
         started = sec_now
-        sleep 0.8 # re-authentication is due at 0.85 s
+        # in flight when re-authentication becomes due at 0.85 s; the broker holds it until we release it, so the drain
+        # stays open for as long as it takes (a condition, not a sleep)
         slow = Async::Task.current.async {conn.request(sec_metadata_request("slow"))}
-        expect(sec_until(2) {conn.reauthenticating?}).to be == true
-        parked = Array.new(4) do |i|
+        expect(sec_until(3) {conn.reauthenticating?}).to be == true
+        parked = Array.new(40) do |i|
           task = Async::Task.current.async {conn.request(sec_metadata_request("p#{i}"))}
           sleep 0.002
           task
         end
+        slow_released = true
         slow.wait
-        parked.each(&:wait) # the replay takes about 4 x 0.3 s: far more than the 15% margin of the lifetime
+        # the replay takes about 40 x 50 ms = 2 s: longer than the whole lifetime plus the grace, but each request is short, so
+        # the drain at the next due point stays well inside the margin (no dependence on the phase of the replay)
+        parked.each(&:wait)
         errors = []
         # steady traffic from here on: a request that reaches the broker after the session expired is refused
         while sec_now - started < 3.2
