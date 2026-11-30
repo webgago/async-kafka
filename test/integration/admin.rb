@@ -41,6 +41,31 @@ if ENV["KAFKA_BOOTSTRAP"]
       end
     end
 
+    it "lists, alters, resets and deletes the committed offsets of an empty group" do
+      topic = ia_unique("admin-offsets")
+      group = ia_unique("admin-offsets-group")
+      Sync do
+        IT::Admin.open(bootstrap_servers: IT_BOOTSTRAP) do |admin|
+          admin.create_topic(topic, partitions: 2)
+          begin
+            tp0 = IT::TopicPartition.new(topic, 0)
+            tp1 = IT::TopicPartition.new(topic, 1)
+            expect(admin.list_group_offsets(group)).to be == {}
+            expect(admin.alter_group_offsets(group, {tp0 => 0, tp1 => 0})).to be == nil
+            expect(admin.list_group_offsets(group).transform_values(&:offset)).to be == {tp0 => 0, tp1 => 0}
+            expect(admin.reset_group_offsets(group, topic, to: :latest)).to be == {tp0 => 0, tp1 => 0}
+            expect(admin.delete_group_offsets(group, [tp1])).to be == nil
+            expect(admin.list_group_offsets(group).keys).to be == [tp0]
+            expect(admin.list_group_offsets(group, partitions: [tp1])).to be == {}
+          ensure
+            admin.delete_group_offsets(group, [tp0]) rescue nil
+            admin.delete_group(group) rescue nil
+            admin.delete_topic(topic)
+          end
+        end
+      end
+    end
+
     it "lists the broker's internal topics with the internal flag" do
       Sync do
         IT::Admin.open(bootstrap_servers: IT_BOOTSTRAP) do |admin|

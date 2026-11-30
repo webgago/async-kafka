@@ -14,7 +14,10 @@ module Async
       #   #assign(members, partitions)   -> {member_id => [TopicPartition, ...]}
       # (["topic", 0] pairs are accepted too) where `members` is an Array of Assignors::Member (every member of the
       # group, with its subscription) and `partitions` is {topic => partition count} for the subscribed topics that exist. The result must have an
-      # entry for every member; a partition may go to at most one member. The leader calls it only for the protocol
+      # entry for every member; a partition may go to at most one member. An assignor whose #assign also accepts the
+      # keyword `partition_racks:` ({TopicPartition => [rack, ...]}, the racks holding a replica) is given it, but only
+      # when some member has a rack and some replica rack is known; others are called with two arguments (see
+      # Assignors.call). The leader calls it only for the protocol
       # the broker chose, and only the leader needs it to behave: followers just receive what it decided.
       module Assignors
         # `user_data` is the subscription's opaque bytes (for custom assignors); `owned_partitions` (an Array of
@@ -39,12 +42,83 @@ module Async
           end
         end
 
+
+        # Whether `assignor.assign` takes the optional `partition_racks:` keyword (explicitly or via **opts).
+        def self.accepts_partition_racks?(assignor)
+          assignor.method(:assign).parameters.any? do |kind, name|
+            kind == :keyrest || (%i[key keyreq].include?(kind) && name == :partition_racks)
+          end
+        rescue NameError
+          false
+        end
+
+        # Calls #assign, passing `partition_racks` only to assignors that accept it and only when it is usable
+        # (some member has a rack and some partition has a known replica rack).
+        def self.call(assignor, members, partitions, partition_racks)
+          if rack_aware?(members, partition_racks) && accepts_partition_racks?(assignor)
+            assignor.assign(members, partitions, partition_racks: partition_racks)
+          else
+            assignor.assign(members, partitions)
+          end
+        end
+
+        def self.rack_aware?(members, partition_racks)
+          !partition_racks.nil? && partition_racks.each_value.any? {|racks| !racks.empty?} &&
+            members.any? {|m| m.rack_id && !m.rack_id.empty?}
+        end
+
+        # Spreads `partitions` (Array of TopicPartition, in the order to prefer) over members with fixed `quota`s so
+        # that as many as possible land on a member whose rack holds a replica (maximum bipartite matching, with
+        # augmenting paths), then fills the remaining quota in order. -> {member_id => [TopicPartition]}.
+        # `members` are in the order that breaks ties; `quota` is {member_id => Integer}.
+        def self.match_racks(members, partitions, quota, partition_racks)
+          placed = members.to_h {|m| [m.member_id, []]}
+          candidates = partitions.to_h do |tp|
+            racks = partition_racks[tp] || []
+            [tp, members.select {|m| m.rack_id && racks.include?(m.rack_id)}.map(&:member_id)]
+          end
+          owner = {}
+          try = lambda do |tp, seen|
+            candidates[tp].each do |id|
+              next if seen.include?(id)
+              seen << id
+              if placed[id].size < quota[id]
+                placed[id] << tp
+                owner[tp] = id
+                return true
+              end
+              placed[id].dup.each do |other|
+                next unless try.call(other, seen)
+                placed[id].delete(other)
+                placed[id] << tp
+                owner[tp] = id
+                return true
+              end
+            end
+            false
+          end
+          partitions.each {|tp| try.call(tp, Set.new) if candidates[tp].any?}
+          rest = partitions.reject {|tp| owner.key?(tp)}
+          members.each do |m|
+            while placed[m.member_id].size < quota[m.member_id] && !rest.empty?
+              placed[m.member_id] << rest.shift
+            end
+          end
+          placed.each_value {|tps| tps.sort_by!(&:partition)}
+          placed
+        end
+
         # Per topic, the sorted subscribers get consecutive ranges of partitions; the first `n % m` of them get one
         # extra.
+        #
+        # Rack aware (KIP-881, when `partition_racks:` is given): each member gets the same number of partitions of a
+        # topic as above, but which ones is chosen to put as many as possible on a member whose rack holds a replica.
+        # The ranges are then no longer consecutive. Topics without any known replica rack keep the plain ranges.
         class Range
           def name = "range"
 
-          def assign(members, partitions)
+          def assign(members, partitions, partition_racks: nil)
+            racks = Assignors.rack_aware?(members, partition_racks)
             result = members.to_h {|m| [m.member_id, []]}
             by_topic = Hash.new {|h, k| h[k] = []}
             members.each {|m| m.topics.uniq.each {|topic| by_topic[topic] << m}}
@@ -52,6 +126,12 @@ module Async
               count = partitions[topic] or next
               subscribers = Assignors.sort_members(by_topic[topic])
               per, extra = count.divmod(subscribers.size)
+              if racks && subscribers.any?(&:rack_id) && (0...count).any? {|i| !(partition_racks[TopicPartition.new(topic, i)] || []).empty?}
+                quota = subscribers.each_with_index.to_h {|m, i| [m.member_id, per + (i < extra ? 1 : 0)]}
+                tps = Array.new(count) {|i| TopicPartition.new(topic, i)}
+                Assignors.match_racks(subscribers, tps, quota, partition_racks).each {|id, list| result[id].concat(list)}
+                next
+              end
               subscribers.each_with_index do |member, i|
                 start = per * i + [i, extra].min
                 length = per + (i < extra ? 1 : 0)
@@ -101,6 +181,12 @@ module Async
         # one wherever the subscriptions allow it. The result is deterministic.
         #
         # Members using this assignor advertise their last assignment and generation (#subscription_metadata).
+        #
+        # Rack aware (KIP-881, when `partition_racks:` is given): balance and stickiness still come first. Only the
+        # choices that are free otherwise follow the racks: of the least loaded members an unowned partition goes to
+        # one whose rack holds a replica, a partition moved to even out counts is one the receiver's rack holds, and
+        # finally partitions that were not kept (none of the retained claims) are swapped between members when that
+        # lets both land on a replica rack.
         # The cooperative variant (cooperative-sticky, KIP-429) is not built.
         class Sticky
           SUBSCRIPTION_VERSION = 2
@@ -143,10 +229,12 @@ module Async
             [[], -1]
           end
 
-          def assign(members, partitions)
+          def assign(members, partitions, partition_racks: nil)
             result = members.to_h {|m| [m.member_id, []]}
             members = members.sort_by(&:member_id)
             return result if members.empty?
+            @racks = Assignors.rack_aware?(members, partition_racks) ? partition_racks : nil
+            @member_rack = members.to_h {|m| [m.member_id, m.rack_id]}
             subscribed = members.to_h {|m| [m.member_id, m.topics.to_set]}
             all = members.flat_map(&:topics).uniq.sort.flat_map do |topic|
               count = partitions[topic] or next []
@@ -155,19 +243,57 @@ module Async
             owned = retained_claims(members, all.to_set, subscribed)
             load = members.to_h {|m| [m.member_id, owned.fetch(m.member_id, [])]}
             taken = load.values.sum([]).to_set # (not flatten: a TopicPartition answers to_ary)
+            added = Set.new
             all.each do |tp|
               next if taken.include?(tp)
               eligible = members.select {|m| subscribed[m.member_id].include?(tp.topic)}
               next if eligible.empty?
-              target = eligible.min_by {|m| [load[m.member_id].size, m.member_id]}
+              target = eligible.min_by {|m| [load[m.member_id].size, rack_miss(m.member_id, tp), m.member_id]}
               load[target.member_id] += [tp]
+              added << tp
             end
-            rebalance(members.map(&:member_id), load, subscribed)
+            rebalance(members.map(&:member_id), load, subscribed, added)
+            swap_for_racks(members.map(&:member_id), load, subscribed, added) if @racks
             load.each {|id, tps| result[id] = tps.sort_by {|tp| [tp.topic, tp.partition]}}
             result
           end
 
           private
+
+          # 0 when the member's rack holds a replica of tp (or racks are not in play), 1 otherwise.
+          def rack_miss(id, tp)
+            return 0 unless @racks
+            rack = @member_rack[id]
+            rack && (@racks[tp] || []).include?(rack) ? 0 : 1
+          end
+
+          # Exchanges partitions that were not kept from the previous assignment between two members when that
+          # raises the number of rack matches; counts stay as they are.
+          def swap_for_racks(ids, load, subscribed, added)
+            improved = true
+            while improved
+              improved = false
+              ids.each do |a|
+                ids.each do |b|
+                  next unless a < b
+                  # A swap can only help when p is off its rack at a or q is off its rack at b, so partitions
+                  # that already sit on a replica rack are never scanned against each other.
+                  mine = load[a].select {|x| added.include?(x) && subscribed[b].include?(x.topic)}
+                  theirs = load[b].select {|x| added.include?(x) && subscribed[a].include?(x.topic)}
+                  bad_mine = mine.select {|x| rack_miss(a, x) > 0}
+                  bad_theirs = theirs.select {|x| rack_miss(b, x) > 0}
+                  next if bad_mine.empty? && bad_theirs.empty?
+                  pairs = bad_mine.product(theirs).lazy + mine.product(bad_theirs).lazy
+                  p, q = pairs.find {|x, y| rack_miss(a, y) + rack_miss(b, x) < rack_miss(a, x) + rack_miss(b, y)}
+                  if q
+                    load[a] = (load[a] - [p] + [q]).sort_by {|x| [x.topic, x.partition]}
+                    load[b] = (load[b] - [q] + [p]).sort_by {|x| [x.topic, x.partition]}
+                    improved = true
+                  end
+                end
+              end
+            end
+          end
 
           def previous_assignment(member)
             unless member.owned_partitions.empty?
@@ -199,7 +325,7 @@ module Async
           # a chain of members (only the ends change count). The fewest moves win, across all donors, so a direct
           # transfer beats another donor's chain. The sum of squared counts shrinks, so it ends. A group whose counts
           # differ by at most one has no donor and costs nothing.
-          def rebalance(ids, load, subscribed)
+          def rebalance(ids, load, subscribed, added)
             loop do
               lightest = ids.map {|id| load[id].size}.min
               donors = ids.select {|id| load[id].size >= lightest + 2}.sort_by {|id| [-load[id].size, id]}
@@ -213,6 +339,7 @@ module Async
               best.each do |from, to, tp|
                 load[from] = load[from] - [tp]
                 load[to] = (load[to] + [tp]).sort_by {|x| [x.topic, x.partition]}
+                added << tp
               end
             end
           end
@@ -226,7 +353,8 @@ module Async
               from = queue.shift
               ids.each do |to|
                 next if came_from.key?(to)
-                tp = load[from].reverse_each.find {|candidate| subscribed[to].include?(candidate.topic)} or next
+                movable = load[from].reverse_each.select {|candidate| subscribed[to].include?(candidate.topic)}
+                tp = (@racks ? movable.min_by.with_index {|c, i| [rack_miss(to, c), i]} : movable.first) or next
                 came_from[to] = [from, tp]
                 if load[to].size <= load[donor].size - 2
                   path = []

@@ -32,7 +32,7 @@ class FakeBroker
   FetchFault = Struct.new(:codes, :cut, keyword_init: true)
   # What the broker received in one Fetch / ListOffsets request.
   FetchCall = Struct.new(:request, :broker, :partitions, :at, keyword_init: true)
-  FetchPart = Struct.new(:topic, :partition, :offset, :max_bytes, :epoch)
+  FetchPart = Struct.new(:topic, :partition, :offset, :max_bytes, :epoch, :last_epoch)
   # What the broker received in one Produce request, with the batches decoded by the project's own codec.
   ProduceCall = Struct.new(:request, :broker, :partitions, keyword_init: true)
   PartitionCall = Struct.new(:topic, :partition, :bytes, :batches, keyword_init: true)
@@ -42,7 +42,8 @@ class FakeBroker
 
   # A consumer group the fake brokers know (Admin tests): `coordinator` is the node id that coordinates it (nil: the first
   # broker), `members` are FakeMember entries (metadata and assignment are the raw consumer-protocol bytes).
-  FakeGroup = Struct.new(:id, :coordinator, :state, :protocol_type, :protocol, :members, keyword_init: true)
+  # `offsets` is {[topic, partition] => offset} committed for the group (OffsetCommit / OffsetFetch / OffsetDelete).
+  FakeGroup = Struct.new(:id, :coordinator, :state, :protocol_type, :protocol, :members, :offsets, keyword_init: true)
   FakeMember = Struct.new(:member_id, :group_instance_id, :client_id, :client_host, :metadata, :assignment,
     keyword_init: true)
 
@@ -73,9 +74,9 @@ class FakeBroker
     end
 
     # Registers a consumer group for the Admin group calls.
-    def add_group(id, coordinator: nil, state: "Stable", protocol_type: "consumer", protocol: "range", members: [])
+    def add_group(id, coordinator: nil, state: "Stable", protocol_type: "consumer", protocol: "range", members: [], offsets: {})
       @groups[id] = FakeGroup.new(id: id, coordinator: coordinator, state: state, protocol_type: protocol_type,
-        protocol: protocol, members: members)
+        protocol: protocol, members: members, offsets: offsets.dup)
     end
 
     def coordinator_of(group_id) = @groups[group_id]&.coordinator || @brokers.first.node_id
@@ -143,9 +144,11 @@ class FakeBroker
   Protocol = Async::Kafka::Protocol
 
   attr_reader :port, :requests, :max_pending, :connections_accepted, :node_id, :directory, :produce_calls,
-    :fetch_calls, :list_offsets_calls, :sasl, :tls_failures, :tls_handshakes
+    :fetch_calls, :list_offsets_calls, :epoch_calls, :sasl, :tls_failures, :tls_handshakes
   attr_accessor :tls
-  attr_accessor :produce_hook, :fetch_hook, :throttle_ms
+  # leader_hints: answer NOT_LEADER_OR_FOLLOWER to Produce with the new leader and its epoch (KIP-951);
+  # hint_endpoints: the node ids whose endpoints go into the answer's node_endpoints (default: none).
+  attr_accessor :produce_hook, :fetch_hook, :throttle_ms, :leader_hints, :hint_endpoints
 
   # topics: {"name" => partition_count}; api_versions_max: highest ApiVersions version it understands.
   # tls: a server-side OpenSSL::SSL::SSLContext (the listener speaks TLS); sasl: a FakeSasl (the listener demands
@@ -159,6 +162,7 @@ class FakeBroker
     @produce_calls = []
     @fetch_calls = []
     @list_offsets_calls = []
+    @epoch_calls = []
     @api_versions_max = api_versions_max
     @ranges = ranges || Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
     @handlers = {}
@@ -307,6 +311,7 @@ class FakeBroker
     when 0 then produce(request, hook: hook)
     when 1 then fetch(request, hook: hook)
     when 2 then list_offsets(request)
+    when 23 then offset_for_leader_epoch(request)
     when 22 then init_producer_id(request)
     when 19 then create_topics(request)
     when 20 then delete_topics(request)
@@ -314,6 +319,9 @@ class FakeBroker
     when 15 then describe_groups(request)
     when 16 then list_groups(request)
     when 42 then delete_groups(request)
+    when 8 then offset_commit(request)
+    when 9 then offset_fetch(request)
+    when 47 then offset_delete(request)
     when 32 then describe_configs(request)
     when 37 then create_partitions(request)
     when 44 then incremental_alter_configs(request)
@@ -477,6 +485,84 @@ class FakeBroker
     Messages::DeleteGroupsResponse.new(results: results)
   end
 
+  # A group's offsets (Admin tests). A commit with generation -1 and no member id is the "simple" commit: an unknown
+  # group is created Empty, a group with members refuses it (UNKNOWN_MEMBER_ID).
+  def offset_commit(request)
+    m = request.message
+    group = @directory.groups[m.group_id]
+    topics = m.topics.map do |t|
+      partitions = t.partitions.map do |p|
+        code = if !coordinates?(m.group_id) then 16
+        elsif group && group.members.any? then 25
+        elsif @directory.topics[t.name].nil? then 3
+        else
+          group ||= @directory.add_group(m.group_id, state: "Empty")
+          group.offsets[[t.name, p.partition_index]] = p.committed_offset
+          0
+        end
+        Messages::OffsetCommitResponse::OffsetCommitResponsePartition.new(partition_index: p.partition_index, error_code: code)
+      end
+      Messages::OffsetCommitResponse::OffsetCommitResponseTopic.new(name: t.name, partitions: partitions)
+    end
+    Messages::OffsetCommitResponse.new(topics: topics)
+  end
+
+  def offset_fetch(request)
+    m = request.message
+    id = request.version >= 8 ? m.groups.first.group_id : m.group_id
+    asked = request.version >= 8 ? m.groups.first.topics : m.topics
+    group = @directory.groups[id]
+    code = coordinates?(id) ? 0 : 16
+    stored = (group && code.zero?) ? group.offsets : {}
+    entries = if asked.nil? then stored.keys.group_by(&:first).map {|name, keys| [name, keys.map(&:last)]}
+    else asked.map {|t| [t.name, t.partition_indexes]}
+    end
+    partition_class = request.version >= 8 ? Messages::OffsetFetchResponse::OffsetFetchResponsePartitions : Messages::OffsetFetchResponse::OffsetFetchResponsePartition
+    topic_class = request.version >= 8 ? Messages::OffsetFetchResponse::OffsetFetchResponseTopics : Messages::OffsetFetchResponse::OffsetFetchResponseTopic
+    topics = entries.map do |name, indexes|
+      partitions = indexes.map do |i|
+        partition_class.new(partition_index: i, committed_offset: stored.fetch([name, i], -1), committed_leader_epoch: -1,
+          metadata: stored.key?([name, i]) ? "" : nil, error_code: 0)
+      end
+      topic_class.new(name: name, partitions: partitions)
+    end
+    if request.version >= 8
+      Messages::OffsetFetchResponse.new(groups: [Messages::OffsetFetchResponse::OffsetFetchResponseGroup.new(group_id: id, topics: topics, error_code: code)])
+    else
+      Messages::OffsetFetchResponse.new(topics: topics, error_code: code)
+    end
+  end
+
+  # OffsetDelete: a topic in a member's assignment (of a group that is not Empty) refuses with
+  # GROUP_SUBSCRIBED_TO_TOPIC (86); an unknown group is GROUP_ID_NOT_FOUND.
+  def offset_delete(request)
+    m = request.message
+    group = @directory.groups[m.group_id]
+    group_code = if !coordinates?(m.group_id) then 16
+    elsif group.nil? then 69
+    else 0
+    end
+    topics = m.topics.map do |t|
+      partitions = t.partitions.map do |p|
+        code = if group_code.nonzero? then 0
+        elsif group.state != "Empty" && group_subscribed?(group, t.name) then 86
+        elsif !group.offsets.key?([t.name, p.partition_index]) then 3
+        else group.offsets.delete([t.name, p.partition_index]) && 0
+        end
+        Messages::OffsetDeleteResponse::OffsetDeleteResponsePartition.new(partition_index: p.partition_index, error_code: code)
+      end
+      Messages::OffsetDeleteResponse::OffsetDeleteResponseTopic.new(name: t.name, partitions: partitions)
+    end
+    Messages::OffsetDeleteResponse.new(error_code: group_code, topics: group_code.zero? ? topics : [])
+  end
+
+  # Does a member of the group have the topic in its assignment?
+  def group_subscribed?(group, topic)
+    group.members.any? do |member|
+      Protocol::ConsumerProtocol.decode_assignment(member.assignment).partitions.any? {|t, _| t == topic}
+    end
+  end
+
   # Resource type 2 is a topic, 4 a broker. A topic answers its configs (source 1) over a default (source 5); a
   # broker only answers about itself (INVALID_REQUEST otherwise), from directory.broker_configs (source 4).
   def describe_configs(request)
@@ -574,19 +660,28 @@ class FakeBroker
           code, base = @directory.append(pc.topic, pc.partition, pc.batches)
           base ||= -1
         end
-        Messages::ProduceResponse::PartitionProduceResponse.new(index: pc.partition, error_code: code, base_offset: base)
+        hint = code == 6 && @leader_hints ? @directory.leader(pc.topic, pc.partition) : nil
+        current = hint && hint >= 0 ? Messages::ProduceResponse::LeaderIdAndEpoch.new(leader_id: hint,
+          leader_epoch: @directory.log(pc.topic, pc.partition).leader_epoch) : Messages::ProduceResponse::LeaderIdAndEpoch.new
+        Messages::ProduceResponse::PartitionProduceResponse.new(index: pc.partition, error_code: code, base_offset: base,
+          current_leader: current)
       end
       Messages::ProduceResponse::TopicProduceResponse.new(name: name, partition_responses: responses)
     end
     return Disconnect.new if action.is_a?(ApplyThenDisconnect)
     return NoReply.new if message.acks.zero?
-    Messages::ProduceResponse.new(responses: results, throttle_time_ms: @throttle_ms || 0)
+    endpoints = (@hint_endpoints || []).filter_map do |id|
+      b = @directory.broker(id) or next
+      Messages::ProduceResponse::NodeEndpoint.new(node_id: b.node_id, host: "127.0.0.1", port: b.port)
+    end
+    Messages::ProduceResponse.new(responses: results, throttle_time_ms: @throttle_ms || 0, node_endpoints: endpoints)
   end
   def fetch(request, hook:)
     message = request.message
     parts = message.topics.flat_map do |topic|
       topic.partitions.map do |p|
-        FetchPart.new(topic.topic, p.partition, p.fetch_offset, p.partition_max_bytes, p.current_leader_epoch)
+        FetchPart.new(topic.topic, p.partition, p.fetch_offset, p.partition_max_bytes, p.current_leader_epoch,
+          p.last_fetched_epoch)
       end
     end
     call = FetchCall.new(request: request, broker: self, partitions: parts, at: Process.clock_gettime(Process::CLOCK_MONOTONIC))
@@ -623,18 +718,28 @@ class FakeBroker
         end
         bytes = "".b
         aborted = []
-        unless code
+        diverging = Messages::FetchResponse::EpochEndOffset.new
+        if code.nil? && part.last_epoch.to_i >= 0
+          # KIP-320: the log of the epoch the consumer last read must still reach its fetch offset.
+          epoch, end_offset = log.end_offset_for_epoch(part.last_epoch)
+          if epoch != part.last_epoch || end_offset < part.offset
+            diverging = Messages::FetchResponse::EpochEndOffset.new(epoch: epoch, end_offset: end_offset)
+            diverged = true
+          end
+        end
+        unless code || diverged
           code, bytes, aborted = log.read(part.offset, part.max_bytes, read_committed: read_committed)
           cut = fault&.cut&.[](tp)
           cut = cut.call(part, bytes.bytesize) if cut.respond_to?(:call)
           bytes = bytes.byteslice(0, bytes.bytesize - cut) if cut&.positive?
         end
+        code ||= 0 # a diverging answer carries no error
         errors ||= code != 0
         total += bytes.bytesize
         preferred = (message.rack_id.to_s.empty? || leader != @node_id) ? nil : @directory.preferred_replica(*tp)
         Messages::FetchResponse::PartitionData.new(partition_index: part.partition, error_code: code,
           high_watermark: log.high_watermark, last_stable_offset: log.last_stable_offset,
-          log_start_offset: log.start_offset, records: bytes, preferred_read_replica: preferred || -1,
+          log_start_offset: log.start_offset, diverging_epoch: diverging, records: bytes, preferred_read_replica: preferred || -1,
           aborted_transactions: aborted.map {|a| Messages::FetchResponse::AbortedTransaction.new(producer_id: a.producer_id, first_offset: a.first_offset)})
       end
       Messages::FetchResponse::FetchableTopicResponse.new(topic: name, partitions: partitions)
@@ -671,5 +776,29 @@ class FakeBroker
       Messages::ListOffsetsResponse::ListOffsetsTopicResponse.new(name: topic.name, partitions: partitions)
     end
     Messages::ListOffsetsResponse.new(topics: topics)
+  end
+
+  # OffsetsForLeaderEpoch (KIP-320): where the log of the asked epoch ends. The leader epoch of the request is checked
+  # like Fetch checks it (FENCED_LEADER_EPOCH 74, UNKNOWN_LEADER_EPOCH 75).
+  def offset_for_leader_epoch(request)
+    message = request.message
+    @epoch_calls << request
+    topics = message.topics.map do |topic|
+      partitions = topic.partitions.map do |p|
+        log = @directory.log(topic.topic, p.partition)
+        leader = @directory.leader(topic.topic, p.partition)
+        code = if leader.nil? then 3
+        elsif leader != @node_id && !@directory.replica?(topic.topic, p.partition, @node_id) then 6
+        elsif p.current_leader_epoch >= 0 && p.current_leader_epoch < log.leader_epoch then 74
+        elsif p.current_leader_epoch > log.leader_epoch then 75
+        else 0
+        end
+        epoch, end_offset = code.zero? ? log.end_offset_for_epoch(p.leader_epoch) : [-1, -1]
+        Messages::OffsetForLeaderEpochResponse::EpochEndOffset.new(error_code: code, partition: p.partition,
+          leader_epoch: epoch, end_offset: end_offset)
+      end
+      Messages::OffsetForLeaderEpochResponse::OffsetForLeaderTopicResult.new(topic: topic.topic, partitions: partitions)
+    end
+    Messages::OffsetForLeaderEpochResponse.new(topics: topics)
   end
 end

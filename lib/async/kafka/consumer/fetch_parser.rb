@@ -28,7 +28,8 @@ module Async
         RECORD_OVERHEAD = 128
         EMPTY = "".b.freeze
 
-        Parsed = Struct.new(:records, :next_offset, :bytes, :batches, :partial, :needed_bytes, :error)
+        # `epoch` is the partition_leader_epoch of the last complete batch (nil without one).
+        Parsed = Struct.new(:records, :next_offset, :bytes, :batches, :partial, :needed_bytes, :error, :epoch)
 
         module_function
 
@@ -36,7 +37,7 @@ module Async
         def parse(topic:, partition:, fetch_offset:, data:, read_committed: false, aborted: nil,
           registry: Compression.default)
           data ||= EMPTY
-          parsed = Parsed.new([], fetch_offset, 0, 0, false, nil, nil)
+          parsed = Parsed.new([], fetch_offset, 0, 0, false, nil, nil, nil)
           queue = read_committed && aborted ? aborted.sort_by(&:first_offset) : []
           queue_index = 0
           active = {}
@@ -73,6 +74,7 @@ module Async
             end
             pos += total
             parsed.batches += 1
+            parsed.epoch = batch.partition_leader_epoch
             skip = false
             if read_committed && batch.producer_id >= 0
               while queue_index < queue.size && queue[queue_index].first_offset <= batch.last_offset

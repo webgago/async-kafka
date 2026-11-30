@@ -13,6 +13,12 @@ module Async
       # records out), `fetch_offset` is the next offset to ask the broker for (it runs ahead of `position` by
       # whatever sits in the buffer). They are equal when the buffer is empty.
       #
+      # KIP-320: `position_epoch` is the leader epoch of the last record or batch the application consumed (nil: not
+      # known, e.g. after a seek) and `fetch_epoch` the same for `fetch_offset` (the last batch buffered); it is sent as
+      # `last_fetched_epoch` so the broker can tell when the log below the offset was truncated. `validate` is set while
+      # the position must be checked against the leader with OffsetsForLeaderEpoch before fetching goes on
+      # (`validating`: that request is in flight).
+      #
       # `token` identifies "this stretch of the partition's life": it changes whenever an answer to a request
       # that is still in flight would no longer be valid (seek, pause, resume, revoke, the leader moved, ...), so
       # a late response is recognised and dropped.
@@ -20,7 +26,8 @@ module Async
         attr_reader :topic, :partition, :buffer, :tp, :leader, :preferred_replica, :preferred_until
         attr_accessor :position, :fetch_offset, :reset_strategy, :token, :paused, :leader_epoch,
           :backoff_until, :error_count, :error, :halted, :deferred, :await_epoch, :fetch_size, :unavailable_since,
-          :reset_inflight, :revoked, :high_watermark, :held, :committable
+          :reset_inflight, :revoked, :high_watermark, :held, :committable, :fetch_epoch, :position_epoch, :validate,
+          :validating
 
         # `on_buffered` is called with (self, true/false) when the buffer starts or stops holding data,
         # `on_leader` with (self, old node, new node) when the node to fetch from changes (see `fetch_node`).
@@ -86,9 +93,11 @@ module Async
         def reset_fetch_size = (@fetch_size = @base_fetch_size)
 
         # Moves both offsets to `offset` and forgets everything buffered or in flight.
-        def seek(offset)
+        def seek(offset, epoch = nil)
           @buffer.clear
           @position = @fetch_offset = offset
+          @position_epoch = @fetch_epoch = epoch
+          @validate = false
           @reset_strategy = nil
           clear_stall
           invalidate!
@@ -98,6 +107,8 @@ module Async
         def reset_to(strategy)
           @buffer.clear
           @position = @fetch_offset = nil
+          @position_epoch = @fetch_epoch = nil
+          @validate = false
           @reset_strategy = strategy
           clear_stall
           invalidate!
@@ -107,8 +118,17 @@ module Async
         def discard_buffer
           @buffer.clear
           @fetch_offset = @position
+          @fetch_epoch = @position_epoch
           @deferred = nil
           invalidate!
+        end
+
+        # Drops what is buffered and holds fetching until the position has been checked against the leader (KIP-320).
+        # False (nothing done) when the position or its epoch is not known: there is nothing to check.
+        def await_validation
+          return false unless @position && @position_epoch && !@halted
+          discard_buffer
+          @validate = true
         end
 
         # Stops fetching until the application seeks again.
@@ -129,7 +149,7 @@ module Async
         # `held`: assigned but not fetched yet (a group member's on_assigned callback runs first).
         # `committable`: the position was set by the application (seek) or moved by poll, so an automatic commit may
         # store it; a position that only came from the committed offset or auto_offset_reset is not stored back.
-        def fetchable?(now) = !@revoked && !@held && !@paused && !@halted && @deferred.nil? && !@position.nil? && !@leader.nil? &&
+        def fetchable?(now) = !@revoked && !@held && !@paused && !@halted && !@validate && @deferred.nil? && !@position.nil? && !@leader.nil? &&
           @await_epoch.nil? && @backoff_until <= now
       end
 
@@ -215,6 +235,7 @@ module Async
             records, position = state.buffer.take(max_records - out.size)
             next if position.nil?
             state.position = position
+            state.position_epoch = state.buffer.epoch || state.position_epoch
             state.committable = true
             touched << state
             unless records.empty?

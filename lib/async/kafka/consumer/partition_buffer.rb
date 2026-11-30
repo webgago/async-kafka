@@ -11,9 +11,11 @@ module Async
       # to `next_offset` even though no record was handed out for the gap, so the consumer never fetches the same
       # offset twice. An empty chunk is such a gap on its own.
       class PartitionBuffer
-        Chunk = Struct.new(:records, :next_offset, :bytes, :index)
+        Chunk = Struct.new(:records, :next_offset, :bytes, :index, :epoch)
 
-        attr_reader :bytes, :record_count
+        # `epoch`: the leader epoch of the last thing `take` consumed (the last record taken, or the whole chunk once it
+        # was used up); nil until something was taken. KIP-320.
+        attr_reader :bytes, :record_count, :epoch
 
         # `on_change` is called with (delta_bytes, delta_records) whenever the contents change, so a registry can
         # keep totals over all partitions.
@@ -35,6 +37,7 @@ module Async
             # Consecutive gaps are one gap: keep only the latest next_offset, so a partition that sees nothing but
             # control batches while nobody polls does not grow its buffer by one chunk per fetch response.
             last.next_offset = chunk.next_offset
+            last.epoch = chunk.epoch || last.epoch
             return self
           end
           chunk.index = 0
@@ -55,6 +58,7 @@ module Async
             available = chunk.records.size - chunk.index
             if available.zero?
               position = chunk.next_offset
+              note_epoch(chunk.epoch)
               @chunks.shift
               next
             end
@@ -70,8 +74,10 @@ module Async
             # limits admit more data while the retained data is still over them.
             adjust(done ? -chunk.bytes : 0, -n)
             position = slice.last.offset + 1
+            note_epoch(slice.last.leader_epoch)
             if done
               position = chunk.next_offset
+              note_epoch(chunk.epoch)
               @chunks.shift
             end
           end
@@ -83,11 +89,14 @@ module Async
           adjust(-@bytes, -@record_count)
           was_empty = @chunks.empty?
           @chunks.clear
+          @epoch = nil
           @on_empty_change&.call(false) unless was_empty
           self
         end
 
         private
+
+        def note_epoch(epoch) = (@epoch = epoch if epoch && epoch >= 0)
 
         def adjust(bytes, records)
           @bytes += bytes
