@@ -55,8 +55,11 @@ class FakeBroker
 
     # topics: {"name" => partition_count | [leader_node_id, ...]} (-1 = no leader). Counts are led by the
     # first broker that joins.
-    def initialize(topics, strict_first_sequence: true)
+    # bump_epochs: answer InitProducerId v3+ that carries a producer id and epoch like KIP-360 says (same id, epoch
+    # + 1) instead of like Kafka 4.0 does for a producer without a transactional id (a new id, epoch 0).
+    def initialize(topics, strict_first_sequence: true, bump_epochs: false)
       @strict_first_sequence = strict_first_sequence
+      @bump_epochs = bump_epochs
       @topics = topics.transform_values {|v| v.is_a?(Integer) ? v : v.dup}
       @brokers = []
       @replicas = {}
@@ -64,6 +67,7 @@ class FakeBroker
       @logs = Hash.new {|h, k| h[k] = []}
       @batches = Hash.new {|h, k| h[k] = []}
       @producers = {}
+      @epochs = {}
       @next_pid = 1000
       @init_requests = []
       @fetch_logs = Hash.new {|h, k| h[k] = FakeLog.new}
@@ -114,6 +118,7 @@ class FakeBroker
     def broker(node_id) = @brokers.find {|b| b.node_id == node_id}
     def leader(topic, partition) = @topics.dig(topic, partition)
     def new_producer_id = (@next_pid += 1)
+    def bump_epochs? = @bump_epochs
     def records(topic, partition) = @logs[[topic, partition]]
 
     # Appends the decoded batches like a broker would. Returns [error_code, base_offset].
@@ -122,7 +127,11 @@ class FakeBroker
       base = log.size
       batches.each do |batch|
         if batch.producer_id >= 0
-          state = (@producers[[topic, partition, batch.producer_id]] ||= {next: @strict_first_sequence ? 0 : batch.base_sequence, seen: {}})
+          # Sequence state is per producer id and epoch: a higher epoch starts again at 0, a lower one is fenced.
+          newest = (@epochs[batch.producer_id] ||= batch.producer_epoch)
+          return [47, -1] if batch.producer_epoch < newest
+          @epochs[batch.producer_id] = batch.producer_epoch
+          state = (@producers[[topic, partition, batch.producer_id, batch.producer_epoch]] ||= {next: @strict_first_sequence ? 0 : batch.base_sequence, seen: {}})
           if batch.base_sequence != state[:next]
             return [46, state[:seen][batch.base_sequence]] if state[:seen].key?(batch.base_sequence)
             return [45, -1]
@@ -634,6 +643,10 @@ class FakeBroker
 
   def init_producer_id(request)
     @directory.init_requests << request
+    message = request.message
+    if @directory.bump_epochs? && message.producer_id >= 0
+      return Messages::InitProducerIdResponse.new(producer_id: message.producer_id, producer_epoch: message.producer_epoch + 1)
+    end
     Messages::InitProducerIdResponse.new(producer_id: @directory.new_producer_id, producer_epoch: 0)
   end
 
