@@ -235,6 +235,7 @@ module Async
           @positions.states.each {|state| state.buffer.clear}
           @offsets.close
           @cluster.close_owner_connections(self) # the Fetch connections (see BrokerFetcher)
+          @brokers.each_value {|broker| @cluster.close_owner_connections(broker.side_owner)}
           @events.notify
         end
 

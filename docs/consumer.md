@@ -185,8 +185,10 @@ consumer opened. The consumer's fibers are children of the task that created it.
 ### Fetching
 
 There is one fetch fiber per broker: the one that serves the assigned partitions it hosts (it leads them, or is their
-preferred read replica, see "Follower fetching" below). At most one Fetch is outstanding
-per broker, on its own connection.
+preferred read replica, see "Follower fetching" below). A connection carries one Fetch at a time, and a partition is
+never in two outstanding Fetches. A partition that becomes ready while a long poll to its broker is outstanding (just
+assigned, resumed, its buffer drained) is fetched at once on a second connection to that broker instead of waiting up
+to `fetch_max_wait` for the poll to end, so a broker has at most two Fetches (and two Fetch connections) in flight.
 
 The consumer uses Fetch v12, negotiated down: v4-v11 brokers work too. It does not use fetch sessions yet
 (`session_id` 0), so every request lists its partitions in full.
