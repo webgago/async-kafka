@@ -425,6 +425,12 @@ fixed too: it keeps enforcement, holds the slow request on a condition, parks 40
 harness (80 to 200 ms bursts) stalled the reactor like a busy runner, a second simulation besides `spin_past_expiry`, still
 not a real GC pause. Details and numbers: BACKLOG B-47.
 
+PR #68 (merged) applied the same finding to a third test, "re-authenticates on the same connection
+before the lifetime ends, across several lifetimes" (`security_reauth.rb:42`), which failed in the unit jobs of a CI run
+of PR #62: `reauth_broker` takes `expiry_grace_ms:` and the test uses 200 ms, the loop running 1.1 s. A reactor stalled
+for 80 ms every 170 ms made the old test fail 3 of 15 runs and the new one 0 of 15; stalls of 200 ms every 170 ms made
+both fail 15 of 15, which is beyond what the grace is meant to absorb. Details: BACKLOG B-47.
+
 ### Related backlog ids
 
 B-35, B-47.

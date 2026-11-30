@@ -13,7 +13,8 @@ to earlier unpublished drafts, not to a released version.
   are optional and lazy: add the `snappy`, `extlz4` or `zstd-ruby` gem to use one; without its gem the codec raises
   `Protocol::UnsupportedCompressionError` naming the gem (a `Producer` with that `compression:` raises `ConfigError` at
   start-up). No new runtime dependency. Snappy uses the Xerial `SnappyOutputStream` framing the Java client writes.
-  `Compression::Registry.standard` is a new registry with these codecs. See BACKLOG B-07 and B-44 for what was verified.
+  `Compression::Registry.standard` is a new registry with these codecs. They were checked against a Kafka 4.0.0 broker
+  and the Java tools in both directions, with no codec change needed. See BACKLOG B-07 and B-44.
 - Producer: a batch the broker rejects with `MESSAGE_TOO_LARGE` is split in half and resent (keeping idempotent
   sequence numbers); a single record that is too large still fails with the error.
 - Producer: the sender fiber of a broker that no longer leads any partition is stopped once its requests finish.
@@ -44,11 +45,37 @@ to earlier unpublished drafts, not to a released version.
   (CreatePartitions and IncrementalAlterConfigs SET/DELETE). The two messages are generated from Kafka 4.0.0. Backlog B-37.
 - **SASL: `saslprep: true`** for the SCRAM mechanisms prepares the user name and password with SASLprep (RFC 4013).
   Off by default, like the Java client, which does not apply it; NFKC uses the Unicode version of your Ruby. Backlog B-32.
+- **Admin: group offsets.** `list_group_offsets(group_id, partitions: nil)`, `alter_group_offsets(group_id, offsets)`,
+  `reset_group_offsets(group_id, topic, to: :earliest | :latest | Time)` and `delete_group_offsets(group_id, partitions)`
+  (OffsetFetch, OffsetCommit, and the new OffsetDelete API, generated from Kafka 4.0.0). Altering, resetting and deleting
+  are for a group with no running consumers: the broker refuses them otherwise and the error says so. Backlog B-37.
+- **Consumer: log truncation detection (KIP-320).** The consumer sends `last_fetched_epoch` and handles `diverging_epoch`
+  and, after a leader change, checks its position with OffsetsForLeaderEpoch. When the new leader's log is shorter than
+  what was read, the position moves back to the truncation point (with a warning); with `auto_offset_reset: :none`,
+  `poll` raises the new `Errors::LogTruncationError` (a subclass of `OffsetOutOfRangeError`, with `divergent_offset`).
+  A position restored from a committed offset is checked only after its first fetched batch. Backlog B-02.
+- **Consumer: rack-aware `range` and `sticky` assignment (KIP-881 style).** With `client_rack:` set on the members, the
+  group leader prefers a member whose rack holds a replica of the partition, after balance (and, for `sticky`, after
+  stickiness). A custom assignor can take an optional `partition_racks:` keyword. The matching is this project's own
+  and may differ from Java's tie-breaking. Backlog B-20.
+- **Producer: leader hints (KIP-951).** A `NOT_LEADER_OR_FOLLOWER` answer to Produce v10+ names the new leader; the
+  producer updates its cached leader and resends without a Metadata round. Adaptive partitioning is not built.
+  Backlog B-14.
+- **`async/kafka/testing` (experimental).** `require "async/kafka/testing"` gives `Testing::Consumer` and
+  `Testing::Producer`, in-memory doubles to test handlers and a whole `Processor` without a broker; `Processor.new(topics,
+  consumer:)` now accepts any object with the methods it calls. Backlog B-24.
 - A warning is now logged once per client when Cluster options (`connect_timeout:`, `socket_factory:`, ...) are passed
   together with `cluster:`; they were already ignored without a message. Backlog B-23.
 
 ### Changed
 
+- **The consumer holds up to two Fetch connections per broker.** A partition that becomes ready (assigned, resumed,
+  buffer drained) while a long poll to its broker is outstanding is fetched at once on a second connection instead of
+  waiting up to `fetch_max_wait`. A consumer therefore opens one more connection to each broker it fetches from (with TLS
+  or SASL, one more handshake and authentication). No new option. Backlog B-05.
+- **Producer: retries wait for the metadata round.** After a stale-leader error (`NOT_LEADER_OR_FOLLOWER` and the like)
+  the batch is held until the metadata round it asked for is done, then sent to the new leader, instead of being resent
+  to the old one after `retry_backoff` and using up `retries`. `delivery_timeout` still applies. Backlog B-49.
 - **`Admin` is built like `Producer` and `Consumer`**: it reads `KAFKA_BOOTSTRAP_SERVERS` when neither
   `bootstrap_servers:` nor `cluster:` is given, validates its options against a schema (`Admin::OPTIONS`, with a
   "did you mean" hint for a misspelling) and is listed in `docs/OPTIONS.md`. New options: `retry_backoff:` and
@@ -61,6 +88,11 @@ to earlier unpublished drafts, not to a released version.
 
 ### Fixed
 
+- **Admin: group calls survive a fresh broker.** The group-coordinator lookup of `list_group_offsets`,
+  `alter_group_offsets`, `delete_group_offsets`, `reset_group_offsets`, `describe_group` and `delete_group` is repeated up
+  to 8 times with an exponential backoff (about 4.5 s with the default `retry_backoff:`), up from 3 attempts. The first
+  call for a new group on Kafka 4.0 could fail with `NotCoordinator` while `__consumer_offsets` was being created.
+- Consumer: one Metadata round, not two, when a topic starts being watched.
 - **LeaveGroup is negotiated up to v5.** The preferred maximum was v4, so the reason field (v5+) was never sent to
   brokers that support it.
 
