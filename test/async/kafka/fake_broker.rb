@@ -145,7 +145,9 @@ class FakeBroker
   attr_reader :port, :requests, :max_pending, :connections_accepted, :node_id, :directory, :produce_calls,
     :fetch_calls, :list_offsets_calls, :sasl, :tls_failures, :tls_handshakes
   attr_accessor :tls
-  attr_accessor :produce_hook, :fetch_hook, :throttle_ms
+  # leader_hints: answer NOT_LEADER_OR_FOLLOWER to Produce with the new leader and its epoch (KIP-951);
+  # hint_endpoints: the node ids whose endpoints go into the answer's node_endpoints (default: none).
+  attr_accessor :produce_hook, :fetch_hook, :throttle_ms, :leader_hints, :hint_endpoints
 
   # topics: {"name" => partition_count}; api_versions_max: highest ApiVersions version it understands.
   # tls: a server-side OpenSSL::SSL::SSLContext (the listener speaks TLS); sasl: a FakeSasl (the listener demands
@@ -574,13 +576,21 @@ class FakeBroker
           code, base = @directory.append(pc.topic, pc.partition, pc.batches)
           base ||= -1
         end
-        Messages::ProduceResponse::PartitionProduceResponse.new(index: pc.partition, error_code: code, base_offset: base)
+        hint = code == 6 && @leader_hints ? @directory.leader(pc.topic, pc.partition) : nil
+        current = hint && hint >= 0 ? Messages::ProduceResponse::LeaderIdAndEpoch.new(leader_id: hint,
+          leader_epoch: @directory.log(pc.topic, pc.partition).leader_epoch) : Messages::ProduceResponse::LeaderIdAndEpoch.new
+        Messages::ProduceResponse::PartitionProduceResponse.new(index: pc.partition, error_code: code, base_offset: base,
+          current_leader: current)
       end
       Messages::ProduceResponse::TopicProduceResponse.new(name: name, partition_responses: responses)
     end
     return Disconnect.new if action.is_a?(ApplyThenDisconnect)
     return NoReply.new if message.acks.zero?
-    Messages::ProduceResponse.new(responses: results, throttle_time_ms: @throttle_ms || 0)
+    endpoints = (@hint_endpoints || []).filter_map do |id|
+      b = @directory.broker(id) or next
+      Messages::ProduceResponse::NodeEndpoint.new(node_id: b.node_id, host: "127.0.0.1", port: b.port)
+    end
+    Messages::ProduceResponse.new(responses: results, throttle_time_ms: @throttle_ms || 0, node_endpoints: endpoints)
   end
   def fetch(request, hook:)
     message = request.message

@@ -60,6 +60,23 @@ module Async
           topics: topics.merge(update.topics).freeze,
           topic_fetched_at: topic_fetched_at.merge(update.topic_fetched_at).freeze)
       end
+
+      # A snapshot where the partition is led by `leader` at `leader_epoch` and `brokers` (an Array of Broker) that
+      # the snapshot did not know are added (known ones are kept as they are). Returns self when there is nothing to
+      # change: the partition is unknown, the epoch is not newer than the one in the snapshot, or the leader is
+      # neither known nor among `brokers`. Freshness times are kept: this is a hint, not a fetch.
+      def with_leader(topic, partition, leader, leader_epoch, brokers = [])
+        info = topics[topic]&.partition(partition) or return self
+        return self unless leader_epoch > info.leader_epoch
+        known = self.brokers.dup
+        brokers.each {|broker| known[broker.node_id] ||= broker}
+        return self unless known.key?(leader)
+        moved = info.with(leader: leader, leader_epoch: leader_epoch, error_code: 0)
+        topic_info = topics[topic]
+        partitions = topic_info.partitions.map {|p| p.partition == partition ? moved : p}.freeze
+        with(brokers: known.freeze,
+          topics: topics.merge(topic => topic_info.with(partitions: partitions)).freeze)
+      end
     end
   end
 end
