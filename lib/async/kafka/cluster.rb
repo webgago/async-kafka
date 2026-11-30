@@ -27,7 +27,7 @@ module Async
       # First Metadata version with allow_auto_topic_creation; older ones cannot ask the broker not to create topics.
       MIN_METADATA_VERSION = 4
 
-      attr_reader :bootstrap_servers, :client_id, :metadata_min_age, :metadata_max_age, :security, :runtime
+      attr_reader :bootstrap_servers, :client_id, :metadata_min_age, :metadata_max_age, :security, :runtime, :early_closes
 
       # The options of a Cluster, which the clients pass on (`Producer.new(connect_timeout: 5, ...)`). A Cluster
       # created by hand takes the same keywords; an unknown one raises ConfigError.
@@ -90,7 +90,7 @@ module Async
         @flight = nil
         @metadata_tracker = nil
         @parent = parent
-        early_closes = Connection::EarlyCloseTracker.new
+        @early_closes = early_closes = Connection::EarlyCloseTracker.new
         @pool = ConnectionPool.new do |host, port, node_id|
           Connection.new(host, port, node_id: node_id, client_id: client_id, socket_factory: socket_factory,
             connect_timeout: connect_timeout, request_timeout_overhead: request_timeout_overhead,

@@ -179,9 +179,10 @@ same. Its message names a TLS/plaintext mismatch as one possible cause. `Async::
 (a `ConnectionError`, not retriable, not transient: producer, consumer and Admin raise it at once instead of retrying)
 is raised only on positive evidence: a plaintext client receiving what looks like a TLS record, a TLS handshake that
 fails with a non-TLS answer ("wrong version number", an HTTP reply), or the same address closing before the first
-response on 3 fresh connections in a row within 30 seconds (the count is kept per cluster and reset by any connection
-that gets an answer). So a real mismatch against a listener that just drops the connection surfaces after the third
-dial, within a few seconds. A TLS 1.3 broker that rejects the client certificate does so after
+response on at least 5 fresh connections in a row spread over at least 10 seconds (the count is kept per cluster and
+reset by any connection that gets an answer; the span keeps a restarting broker behind a port forward, which accepts and
+drops dials for a few seconds, from being taken for a mismatch). So a real mismatch against a listener that just drops
+the connection surfaces about 10 seconds in; until then each attempt fails with the retriable error and its hint. A TLS 1.3 broker that rejects the client certificate does so after
 the handshake, with a certificate alert (`certificate required`, `bad certificate`, ...): while the connection is
 being set up that is raised as a non-retriable `Async::Kafka::TlsError` naming the client certificate, for every caller
 of that connection attempt and for later ones. An early EOF or reset right after the handshake follows the rule above

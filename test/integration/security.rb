@@ -288,9 +288,15 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
         [[is_bootstrap(:ssl), {}, "TLS"], [is_bootstrap(:plaintext), {security_protocol: :ssl, ssl: IS_SSL}, "TLS"]].each do |bootstrap, options, hint|
           cluster = IT::Cluster.new(bootstrap_servers: bootstrap, connect_timeout: 5, **options)
           started = is_now
-          error = is_outcome {cluster.metadata}
-          expect(error).to be_a(IT::NoBrokerAvailableError)
-          expect(error.failures.first.last).to be_a(IT::SecurityProtocolMismatchError)
+          # A listener that drops the connection is told from a restart only by a streak of early closes (the
+          # production span is 10 s; shortened here); a TLS record answer is conclusive at once.
+          cluster.early_closes.min_span = 0.1
+          error = 8.times do
+            result = is_outcome {cluster.metadata}
+            break result if result.is_a?(IT::SecurityProtocolMismatchError)
+            sleep 0.05
+          end
+          expect(error).to be_a(IT::SecurityProtocolMismatchError)
           expect(error.message).to be(:include?, hint)
           expect(is_now - started).to be < 5
           cluster.close

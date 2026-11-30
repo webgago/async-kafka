@@ -46,23 +46,31 @@ module Async
       end
 
       # Counts, per address, the connections that were closed by the peer before the first response frame, in a
-      # row (a successful first response resets it). THRESHOLD such closes within WINDOW seconds are taken as a
-      # listener of the other protocol kind (TLS vs plaintext) rather than a restart: 3 fresh dials is a handful
-      # of backoff delays (under a few seconds), while a broker restart or proxy flap rarely closes three
-      # consecutive dials and the next success clears the count. One tracker per Cluster.
+      # row (a successful first response resets the count). `threshold` such closes spread over at least `min_span`
+      # seconds, each within `window` seconds of the previous one, are taken as a listener of the other protocol
+      # kind (TLS vs plaintext) rather than a restart. The span matters: a restarting broker behind a port
+      # forward, a proxy flap or a replaced pod accepts and drops dials for several seconds, a back-to-back burst
+      # of dials proves nothing; a mismatch never recovers, so waiting ~10 s costs only latency. One per Cluster
+      # (tests tune the accessors).
       class EarlyCloseTracker
-        THRESHOLD = 3
-        WINDOW = 30
+        attr_accessor :threshold, :min_span, :window
 
-        def initialize = @streaks = {}
-
-        # Records a close at `now`; returns the current streak length for `address`.
-        def record(address, now)
-          count, first = @streaks[address]
-          count, first = 0, now if count.nil? || now - first > WINDOW
-          @streaks[address] = [count + 1, first]
-          count + 1
+        def initialize(threshold: 5, min_span: 10, window: 30)
+          @threshold = threshold
+          @min_span = min_span
+          @window = window
+          @streaks = {}
         end
+
+        # Records a close at `now`; returns [closes in the streak, seconds since its first close].
+        def record(address, now)
+          count, first, last = @streaks[address]
+          count, first = 0, now if count.nil? || now - last > @window
+          @streaks[address] = [count + 1, first, now]
+          [count + 1, now - first]
+        end
+
+        def mismatch?(count, span) = count >= @threshold && span >= @min_span
 
         def reset(address) = @streaks.delete(address)
       end
@@ -247,11 +255,11 @@ module Async
 
       # The error for a peer that closed before answering (during version negotiation or the TLS handshake).
       def early_close(error)
-        streak = @early_closes.record(address, @runtime.now)
+        count, span = @early_closes.record(address, @runtime.now)
         text = mismatch_text(error)
-        if streak >= EarlyCloseTracker::THRESHOLD
-          SecurityProtocolMismatchError.new("#{text} (#{streak} connections to #{address} in a row closed before " \
-            "answering)", host: @host, port: @port)
+        if @early_closes.mismatch?(count, span)
+          SecurityProtocolMismatchError.new("#{text} (#{count} connections to #{address} in a row, over #{span.round}s, " \
+            "closed before answering: this is not a restart)", host: @host, port: @port)
         else
           ConnectionClosedError.new(text, host: @host, port: @port, request_sent: false)
         end
