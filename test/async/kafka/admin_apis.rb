@@ -411,6 +411,21 @@ describe "Async::Kafka::Admin, more calls" do
       end
     end
 
+    it "reports the error of the topic's metadata, not an unknown partition, when the topic is not allowed" do
+      am_run(topics: {"orders" => 1}) do |admin, broker|
+        # the topic's own metadata answer carries the error and no partitions
+        admin.topics
+        broker.on(3) do |request|
+          topic = M_AM::MetadataResponse::MetadataResponseTopic.new(error_code: 29, name: "orders", partitions: [])
+          M_AM::MetadataResponse.new(brokers: [M_AM::MetadataResponse::MetadataResponseBroker.new(node_id: 1, host: "127.0.0.1", port: broker.port)],
+            cluster_id: "fake", controller_id: 1, topics: request.message.topics ? [topic] : [])
+        end
+        result = admin.delete_records({am_tp("orders", 0) => 1})
+        expect(result[am_tp("orders", 0)].error).to be_a(PK::Errors::TopicAuthorizationFailed)
+        expect(broker.requests_for(21)).to be(:empty?)
+      end
+    end
+
     it "sends a partition again when its leader moved, and only that partition" do
       am_two_brokers(topics: {"orders" => [1, 1]}) do |admin, directory, one, two|
         2.times {|i| directory.log("orders", i).append(%w[a b c d])}

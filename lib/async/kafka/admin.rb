@@ -618,9 +618,10 @@ module Async
             pending.each_key do |tp|
               topic = snapshot.topics[tp.topic]
               partition = topic&.partition(tp.partition)
-              if topic.nil? || topic.error_code == Errors::Code::UNKNOWN_TOPIC_OR_PARTITION || partition.nil?
+              if topic.nil? || topic.error_code == Errors::Code::UNKNOWN_TOPIC_OR_PARTITION
                 settle.call(tp, Errors::Code::UNKNOWN_TOPIC_OR_PARTITION)
               elsif !topic.error_code.zero? then settle.call(tp, topic.error_code)
+              elsif partition.nil? then settle.call(tp, Errors::Code::UNKNOWN_TOPIC_OR_PARTITION)
               elsif !partition.leader? then settle.call(tp, partition.error_code.zero? ? Errors::Code::LEADER_NOT_AVAILABLE : partition.error_code)
               else by_leader[partition.leader] << tp
               end
