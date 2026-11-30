@@ -472,8 +472,7 @@ it "does not expose an echoed unpadded Base64url form of the password" do
         it "authenticates #{name.inspect} with #{mechanism}" do
           outcome, users = user_connect(mechanism, name)
           expect(outcome).not.to be_a(Exception)
-          # SCRAM user names go through SASLprep (NFKC), PLAIN sends them as they are
-          expect(users).to be == [mechanism == :plain ? name : name.unicode_normalize(:nfkc)]
+          expect(users).to be == [name]
         end
       end
 
@@ -484,12 +483,8 @@ it "does not expose an echoed unpadded Base64url form of the password" do
       end
     end
 
-    it "keeps NFC and NFD names distinct with PLAIN (no normalisation, as in Kafka)" do
-      expect(user_connect(:plain, "ju\u0308rgen").last).to be == ["ju\u0308rgen"]
-    end
-
-    it "sends the NFC form of an NFD name with SCRAM (SASLprep)" do
-      expect(user_connect(:scram_sha_256, "ju\u0308rgen").last).to be == ["j\u00FCrgen"]
+    it "keeps NFC and NFD names distinct (no normalisation, as in Kafka)" do
+      expect(user_connect(:scram_sha_256, "ju\u0308rgen").last).to be == ["ju\u0308rgen"]
     end
 
     it "escapes = and , in the SCRAM-sent user name, non-ASCII or not" do

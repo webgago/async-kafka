@@ -50,11 +50,11 @@ describe "Async::Kafka::Security::Sasl::Saslprep" do
   end
 end
 
-describe "SCRAM with SASLprep" do
+describe "SCRAM with saslprep: true" do
   Scram = Async::Kafka::Security::Sasl::Scram
 
-  def config(user, password, mechanism: :scram_sha_256)
-    AKS::Security::Sasl::Config.new(mechanism: mechanism, username: user, password: password)
+  def config(user, password, mechanism: :scram_sha_256, saslprep: true)
+    AKS::Security::Sasl::Config.new(mechanism: mechanism, username: user, password: password, saslprep: saslprep)
   end
 
   def final_for(password, user: "user")
@@ -90,12 +90,20 @@ describe "SCRAM with SASLprep" do
   end
 
   it "refuses a prohibited password from a callable when it is resolved" do
-    cfg = AKS::Security::Sasl::Config.new(mechanism: :scram_sha_256, username: "u", password: -> {"x\u0007"})
+    cfg = AKS::Security::Sasl::Config.new(mechanism: :scram_sha_256, username: "u", password: -> {"x\u0007"}, saslprep: true)
     expect {cfg.password}.to raise_exception(Async::Kafka::ConfigError)
   end
 
-  it "does not apply SASLprep to PLAIN" do
-    cfg = AKS::Security::Sasl::Config.new(mechanism: :plain, username: "u", password: "I\u{AD}X")
-    expect(cfg.password).to be == "I\u{AD}X"
+  it "is off by default: raw UTF-8 bytes, prohibited characters accepted (Java client parity)" do
+    cfg = config("ju\u0308rgen", "\u2168\u0007", saslprep: false)
+    expect(cfg.saslprep).to be == false
+    expect(cfg.username).to be == "ju\u0308rgen"
+    expect(cfg.password).to be == "\u2168\u0007"
+    expect(AKS::Security::Sasl::Config.new(mechanism: :scram_sha_256, username: "u", password: "p").saslprep).to be == false
+  end
+
+  it "rejects a non-boolean saslprep and saslprep with PLAIN" do
+    expect {config("u", "p", saslprep: "yes")}.to raise_exception(Async::Kafka::ConfigError)
+    expect {config("u", "p", mechanism: :plain)}.to raise_exception(Async::Kafka::ConfigError)
   end
 end
