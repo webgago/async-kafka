@@ -221,7 +221,7 @@ describe "Async::Kafka::Consumer incremental fetch sessions (KIP-227)" do
   describe "FetchSession" do
     def entry(topic, partition, offset, size = 100, epoch = nil)
       state = Struct.new(:topic, :partition, :leader_epoch).new(topic, partition, 0)
-      Async::Kafka::Consumer::BrokerFetcher::Entry.new(state, 0, offset, size, epoch, nil)
+      Async::Kafka::Consumer::BrokerFetcher::Entry.new(state, 0, offset, size, epoch, nil, 0)
     end
 
     def response(id, error = 0) = Struct.new(:session_id, :error_code).new(id, error)
@@ -256,6 +256,20 @@ describe "Async::Kafka::Consumer incremental fetch sessions (KIP-227)" do
       expect(session.complete(failed, response(0, 70))).to be == false
       expect(session.id).to be == 0
       expect(session.plan([entry("t", 1, 0)]).full).to be == true
+    end
+
+    it "remembers the leader epoch that was sent, not the one the state has when the answer arrives" do
+      session = FS_SESSION.new
+      session.complete(session.plan([entry("t", 0, 0)]), response(5))
+      sent = entry("t", 0, 1)
+      plan = session.plan([sent])
+      expect(plan.entries.size).to be == 1
+      sent.state.leader_epoch = 4 # the metadata moved it while the request was out
+      session.complete(plan, response(5))
+      later = entry("t", 0, 1)
+      later.state.leader_epoch = 4
+      later.leader_epoch = 4
+      expect(session.plan([later]).entries.size).to be == 1 # the broker still has epoch 0: the change must be sent
     end
 
     it "closes a session it loses track of with the final epoch" do

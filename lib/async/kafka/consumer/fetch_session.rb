@@ -129,7 +129,7 @@ module Async
         end
 
         def key(entry) = [entry.topic_id || entry.state.topic, entry.state.partition]
-        def params(entry) = [entry.offset, entry.size, entry.state.leader_epoch, entry.epoch].freeze
+        def params(entry) = [entry.offset, entry.size, entry.leader_epoch, entry.epoch].freeze
         def rec(entry) = Rec.new(entry.state.topic, entry.topic_id, entry.state.partition, params(entry))
       end
     end

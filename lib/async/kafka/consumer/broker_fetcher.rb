@@ -21,8 +21,10 @@ module Async
         FETCH = Protocol::Messages::FetchRequest
         TOPIC_IDS_FROM = 13
         SESSIONS_FROM = 7
-        # What one partition looked like when it was put into a request; answers for a changed `token` are dropped.
-        Entry = Struct.new(:state, :token, :offset, :size, :epoch, :topic_id)
+        # What one partition looked like when it was put into a request (`leader_epoch` too: the metadata may move the
+        # state's epoch while the request is out, and the fetch session must remember what was sent); answers for a
+        # changed `token` are dropped.
+        Entry = Struct.new(:state, :token, :offset, :size, :epoch, :topic_id, :leader_epoch)
 
         # Fetch connections per broker: lane 0 is the Fetcher's own, lane 1 belongs to `side_owner`.
         LANES = 2
@@ -115,7 +117,7 @@ module Async
         end
 
         def fetch_states(states, lane)
-          entries = states.map {|s| Entry.new(s, s.token, s.fetch_offset, s.fetch_size, s.fetch_epoch)}
+          entries = states.map {|s| Entry.new(s, s.token, s.fetch_offset, s.fetch_size, s.fetch_epoch, nil, s.leader_epoch)}
           sent_at = @fetcher.clock
           begin
             connection = @fetcher.cluster.connection(@node_id, purpose: :fetch, owner: lane.zero? ? @fetcher : @side_owner)
@@ -206,7 +208,7 @@ module Async
           topics = plan.entries.group_by {|entry| entry.state.topic}.map do |name, group|
             partitions = group.map do |entry|
               FETCH::FetchPartition.new(partition: entry.state.partition,
-                current_leader_epoch: entry.state.leader_epoch || -1, fetch_offset: entry.offset,
+                current_leader_epoch: entry.leader_epoch || -1, fetch_offset: entry.offset,
                 last_fetched_epoch: version >= 12 ? entry.epoch || -1 : -1, log_start_offset: -1, partition_max_bytes: entry.size)
             end
             by_id ? FETCH::FetchTopic.new(topic_id: group.first.topic_id, partitions: partitions) : FETCH::FetchTopic.new(topic: name, partitions: partitions)
