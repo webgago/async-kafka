@@ -111,6 +111,8 @@ module Async
             @leader = false
             @protocol_name = nil
             @topics = nil
+            @names = nil
+            @patterns = [].freeze
             @callbacks = {}
             @rejoin_reason = nil
             @lost = false
@@ -136,10 +138,12 @@ module Async
           # ---- API for the Consumer facade (any fiber) ----
 
           # Subscribes to `topics` (replacing an earlier subscription) and starts the membership.
-          def subscribe(topics, callbacks)
+          def subscribe(names, patterns, callbacks)
             raise StateError, "the consumer is closed" if @closing
-            changed = @topics != topics
-            @topics = topics
+            changed = @names != names || @patterns != patterns
+            @names = names
+            @patterns = patterns
+            @topics = names # patterns are resolved by each join
             @callbacks = callbacks
             @mode = :subscribed
             @last_poll_at = @clock.call
@@ -242,6 +246,8 @@ module Async
               @mode = :none
               transition!(:unjoined)
               @topics = nil
+              @names = nil
+              @patterns = [].freeze
               @callbacks = {}
               @rejoin_reason = nil
               @idle = false
@@ -354,10 +360,36 @@ module Async
           def check_topics(now)
             return if now < @next_check_at
             @next_check_at = now + @group.metadata_check_interval
+            if pattern_changed?
+              @logger.info(self, "group #{@group.group_id.inspect}: topics matching the subscription pattern changed; rejoining")
+              return request_rejoin(:metadata)
+            end
             return unless @topic_watch.known? && @topic_watch.changed?
             @logger.info(self, "group #{@group.group_id.inspect}: partition counts of #{@topic_watch.topics.join(", ")} " \
               "changed; rejoining")
             request_rejoin(:metadata)
+          end
+
+          # The concrete subscription: the explicit names plus the topics of `snapshot` (all topics of the cluster when
+          # nil: a forced refresh) that match a pattern. Internal topics and topics with errors never match. Sorted.
+          def resolve_topics(snapshot = nil)
+            return @names if @patterns.empty?
+            snapshot ||= @cluster.refresh_metadata!(force: true)
+            matched = snapshot.topics.values.filter_map do |info|
+              next if info.is_internal || !info.error_code.zero?
+              info.name if @patterns.any? {|pattern| pattern.match?(info.name)}
+            end
+            (@names + matched).uniq.sort.freeze
+          end
+
+          # Re-resolves the patterns against fresh metadata; true when the set of matching topics differs from the
+          # subscription of the current generation. A failed refresh only skips the check.
+          def pattern_changed?
+            return false if @patterns.empty? || @topics.nil?
+            resolve_topics != @topics
+          rescue ConnectionError, NoBrokerAvailableError, KafkaError, ClosedError => e
+            @logger.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
+            false
           end
 
           def request_rejoin(reason)
@@ -471,6 +503,7 @@ module Async
             stop_heartbeat
             @rejoin_reason = nil
             @topic_watch.clear
+            @topics = resolve_topics unless @patterns.empty? # fresh: a join is also a metadata check
             @coordinator.ensure!
             check_closing!
             if @group.static? && @coordinator.version_for(JOIN) < STATIC_MEMBERSHIP_JOIN_VERSION
