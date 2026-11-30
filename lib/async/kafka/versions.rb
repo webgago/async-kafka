@@ -19,7 +19,9 @@ module Async
         "DescribeGroups" => 5, "ListGroups" => 4, "DeleteGroups" => 2,
         # Admin partitions and configs: the newest generated version of each (CreatePartitions v3 only adds the
         # authorization error of a topic the principal may not alter, IncrementalAlterConfigs v1 is the flexible one).
-        "CreatePartitions" => 3, "IncrementalAlterConfigs" => 1
+        "CreatePartitions" => 3, "IncrementalAlterConfigs" => 1,
+        # Group offsets: OffsetDelete has one version.
+        "OffsetDelete" => 0
       }.freeze
 
       # Supported version range for an API key.

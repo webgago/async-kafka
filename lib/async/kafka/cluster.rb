@@ -175,6 +175,19 @@ module Async
         run_refresh(topics)
       end
 
+      # KIP-951: a broker that answered a request with NOT_LEADER_OR_FOLLOWER may name the new leader of the
+      # partition (`leader_id`, `leader_epoch`) and the endpoints of brokers (an Array of Broker) the cache may not
+      # know. Updates the cached leader at once, without a Metadata round trip, when the hinted epoch is newer than
+      # the cached one and the leader is a known broker (or one of `endpoints`). Returns whether the cache changed;
+      # a later refresh replaces what the hint put there.
+      def apply_leader_hint(topic, partition, leader_id:, leader_epoch:, endpoints: [])
+        current = @metadata or return false
+        updated = current.with_leader(topic, partition, leader_id, leader_epoch, endpoints)
+        return false if updated.equal?(current)
+        @metadata = updated
+        true
+      end
+
       # The brokers of the cached metadata (loaded on first use; never refreshed for being old).
       def brokers = (@metadata || metadata).brokers.values
       def topics = metadata.topics.values
