@@ -58,6 +58,7 @@ if ENV["KAFKA_CLUSTER"]
     expect(r["disordered"]).to be == []
     # The group may hand a record out again after it lost or gave up a partition (at most the batch not committed yet).
     expect(r["redelivered"]).to be <= r["redelivery_allowance"]
+    expect(r["unexplained_redelivered"]).to be == 0
     expect(r["errors_logged"]).to be == 0
     # Stalls are bounded.
     expect(r["max_ack_latency"]).to be < max_ack_latency

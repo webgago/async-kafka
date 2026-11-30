@@ -204,7 +204,8 @@ if ENV["KAFKA_CLUSTER"]
         metadata_wait: 90, retry_backoff_max: 1.0}
       consumer = Async::Kafka::Consumer.new(bootstrap_servers: @bootstrap, group_id: @group_id, group_protocol: @group_protocol,
         enable_auto_commit: false, auto_offset_reset: :earliest, logger: @log, **@net, **options, **@consumer_options)
-      event = ->(kind) {->(tps) {@events << [clock, member, kind, tps.size]}}
+      # The revocation of `close` is not a rebalance: it comes after the last delivery and must not excuse a duplicate.
+      event = ->(kind) {->(tps) {@events << [clock, member, kind, tps.size] unless @stop_consuming}}
       consumer.subscribe([@topic], on_assigned: event.(:assigned), on_revoked: event.(:revoked), on_lost: event.(:lost))
       until @stop_consuming
         records = begin
@@ -248,12 +249,15 @@ if ENV["KAFKA_CLUSTER"]
       gaps = []
       conflicts = []
       redelivered = 0
-      @deliveries.each do |_, _, partition, offset, value|
+      unexplained = 0 # redeliveries before the first time a member gave up or lost a partition
+      first_gone = @events.find {|_, _, kind, size| size.positive? && %i[revoked lost].include?(kind)}&.first
+      @deliveries.each do |at, _, partition, offset, value|
         if offset > max_offset[partition] + 1
           gaps << "#{@topic}-#{partition}: offset #{offset} after #{max_offset[partition]}"
         end
         if log[partition].key?(offset)
           redelivered += 1
+          unexplained += 1 if first_gone.nil? || at < first_gone
           conflicts << "#{partition}@#{offset}: #{log[partition][offset]} then #{value}" if log[partition][offset] != value
         end
         log[partition][offset] = value
@@ -287,6 +291,7 @@ if ENV["KAFKA_CLUSTER"]
         "delivered_unique" => delivered_values.size,
         "redelivered" => redelivered,
         "redelivery_allowance" => gone * BATCH,
+        "unexplained_redelivered" => unexplained,
         "gaps" => gaps.first(10),
         "conflicts" => conflicts.first(10),
         "lost" => lost.first(10),
