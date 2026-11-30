@@ -197,13 +197,14 @@ without LeaveGroup, so the broker evicts it after `session_timeout`. A producer 
 `subscribe` accepts Regexps, alone or mixed with topic names:
 
 ```ruby
-consumer.subscribe([/\Aorders-/])                    # every topic starting with "orders-"
-consumer.subscribe(["audit", /\Aorders-/, /-events\z/]) # explicit names and patterns together
-Async::Kafka.consume([/\Aorders-/], group_id: "g") {|message| ...}  # Processor and consume pass them through
+consumer.subscribe([/orders-.*/])                      # every topic starting with "orders-"
+consumer.subscribe(["audit", /orders-.*/, /.*-events/]) # explicit names and patterns together
+Async::Kafka.consume([/orders-.*/], group_id: "g") {|message| ...}  # Processor and consume pass them through
 ```
 
-- A pattern is matched with `Regexp#match?` against the name of every topic in the cluster, so it is unanchored: use
-  `\A` and `\z` for a whole-name match (Java's client always matches the whole name).
+- A pattern must match the whole topic name, like Java's `Pattern.matcher(topic).matches()`: `/orders/` matches only
+  the topic `orders`, not `orders-dlq`; use `/orders.*/` for a prefix. (The consumer anchors a copy of the pattern
+  with `\A(?:...)\z`, keeping its options.)
 - Internal topics (`__consumer_offsets`, `__transaction_state`, anything the broker flags as internal) and topics whose
   metadata has an error never match.
 - The JoinGroup subscription lists the concrete topic names: the matches plus the explicit names, sorted. Explicit

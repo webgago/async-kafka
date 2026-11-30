@@ -197,8 +197,8 @@ module Async
       #   on_lost(partitions)      the membership was lost (session expired, unknown member): nothing is committed
       # `poll` returns [] whenever the assignment changes, so loops notice. Not allowed after `assign` (StateError).
       #
-      # `topics` are topic names and/or Regexps (alone or mixed). A Regexp is matched (unanchored, `match?`; anchor it
-      # with \A and \z for a whole-name match) against all topics of the cluster, internal topics excluded. The
+      # `topics` are topic names and/or Regexps (alone or mixed). A Regexp must match the WHOLE topic name (like Java's
+      # Pattern#matches: /orders/ does not match "orders-dlq", /orders.*/ does) against all topics of the cluster, internal topics excluded. The
       # JoinGroup subscription lists the concrete matching names plus the explicit names (which are kept even when the
       # topic does not exist yet). The member re-resolves the patterns on every join and every `metadata_max_age`;
       # a changed set of matches (topic created or deleted) makes it rejoin. A pattern that matches nothing joins

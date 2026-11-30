@@ -25,7 +25,7 @@ describe "Async::Kafka::Consumer groups: pattern subscriptions" do
     gt_run(topics: {"orders-a" => 2, "orders-b" => 1, "billing" => 1, "__consumer_offsets" => 1}) do |broker, _c, events|
       broker.directory.internal_topics << "__consumer_offsets"
       consumer = pattern_consumer(broker)
-      gt_subscribe(consumer, "c1", events, [/\Aorders-/])
+      gt_subscribe(consumer, "c1", events, [/orders-.*/])
       expect(gt_stable(consumer)).to be == true
       expect(subscribed_topics(broker)).to be == %w[orders-a orders-b]
       expect(assigned_topics(consumer)).to be == %w[orders-a orders-b]
@@ -48,7 +48,7 @@ describe "Async::Kafka::Consumer groups: pattern subscriptions" do
   it "joins a topic created later that matches, after a metadata refresh" do
     gt_run(topics: {"orders-a" => 1}) do |broker, _c, events|
       consumer = pattern_consumer(broker)
-      gt_subscribe(consumer, "c1", events, [/\Aorders-/])
+      gt_subscribe(consumer, "c1", events, [/orders-.*/])
       expect(gt_stable(consumer)).to be == true
       expect(consumer.generation).to be == 1
       add_topic(broker, "other")
@@ -63,7 +63,7 @@ describe "Async::Kafka::Consumer groups: pattern subscriptions" do
   it "does not rejoin for a new topic that does not match, or for a new internal one" do
     gt_run(topics: {"orders-a" => 1}) do |broker, _c, events|
       consumer = pattern_consumer(broker)
-      gt_subscribe(consumer, "c1", events, [/\Aorders-/])
+      gt_subscribe(consumer, "c1", events, [/orders-.*/])
       expect(gt_stable(consumer)).to be == true
       add_topic(broker, "billing")
       add_topic(broker, "orders-internal", 1, internal: true)
@@ -77,7 +77,7 @@ describe "Async::Kafka::Consumer groups: pattern subscriptions" do
   it "drops a deleted topic from the subscription and rejoins" do
     gt_run(topics: {"orders-a" => 1, "orders-b" => 1}) do |broker, _c, events|
       consumer = pattern_consumer(broker)
-      gt_subscribe(consumer, "c1", events, [/\Aorders-/])
+      gt_subscribe(consumer, "c1", events, [/orders-.*/])
       expect(gt_stable(consumer, count: 2)).to be == true
       broker.directory.topics.delete("orders-b")
       expect(ct_until(5) {consumer.poll(timeout: 0.01); assigned_topics(consumer) == %w[orders-a]}).to be == true
@@ -89,7 +89,7 @@ describe "Async::Kafka::Consumer groups: pattern subscriptions" do
   it "joins with an empty subscription when nothing matches, and picks up the first match later" do
     gt_run(topics: {"billing" => 1}) do |broker, _c, events|
       consumer = pattern_consumer(broker)
-      gt_subscribe(consumer, "c1", events, [/\Aorders-/])
+      gt_subscribe(consumer, "c1", events, [/orders-.*/])
       expect(ct_until(5) {consumer.poll(timeout: 0.01); consumer.group_state == :stable}).to be == true
       expect(subscribed_topics(broker)).to be == []
       expect(consumer.assignment).to be == []
@@ -102,7 +102,7 @@ describe "Async::Kafka::Consumer groups: pattern subscriptions" do
   it "mixes explicit names (kept even when absent) with patterns" do
     gt_run(topics: {"orders-a" => 1, "audit" => 1, "ignored" => 1}) do |broker, _c, events|
       consumer = pattern_consumer(broker)
-      gt_subscribe(consumer, "c1", events, ["audit", "later", /\Aorders-/])
+      gt_subscribe(consumer, "c1", events, ["audit", "later", /orders-.*/])
       expect(gt_stable(consumer)).to be == true
       expect(subscribed_topics(broker)).to be == %w[audit later orders-a]
       expect(assigned_topics(consumer)).to be == %w[audit orders-a]
@@ -110,11 +110,26 @@ describe "Async::Kafka::Consumer groups: pattern subscriptions" do
     end
   end
 
+  it "matches the whole topic name: /orders/ does not match orders-dlq, /orders.*/ does" do
+    gt_run(topics: {"orders" => 1, "orders-dlq" => 1, "my-orders" => 1}) do |broker, _c, events|
+      consumer = pattern_consumer(broker)
+      gt_subscribe(consumer, "c1", events, [/orders/])
+      expect(gt_stable(consumer)).to be == true
+      expect(subscribed_topics(broker)).to be == %w[orders]
+      consumer.close
+      other = pattern_consumer(broker, "c2")
+      gt_subscribe(other, "c2", events, [/orders.*/i])
+      expect(gt_stable(other)).to be == true
+      expect(subscribed_topics(broker)).to be == %w[orders orders-dlq]
+      other.close
+    end
+  end
+
   it "consumes records from a matching topic" do
     gt_run(topics: {"orders-a" => 1}) do |broker, _c, events|
       gt_append(broker, "orders-a", 0, %w[x y])
       consumer = pattern_consumer(broker)
-      gt_subscribe(consumer, "c1", events, [/orders/])
+      gt_subscribe(consumer, "c1", events, [/orders.*/])
       expect(ct_collect(consumer, 2).map(&:value)).to be == %w[x y]
       consumer.close
     end

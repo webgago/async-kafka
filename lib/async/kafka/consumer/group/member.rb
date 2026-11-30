@@ -140,6 +140,7 @@ module Async
           # Subscribes to `topics` (replacing an earlier subscription) and starts the membership.
           def subscribe(names, patterns, callbacks)
             raise StateError, "the consumer is closed" if @closing
+            patterns = patterns.map {|pattern| anchored(pattern)}.freeze
             changed = @names != names || @patterns != patterns
             @names = names
             @patterns = patterns
@@ -370,6 +371,13 @@ module Async
             request_rejoin(:metadata)
           end
 
+          # A copy that must match the whole topic name, like Java's Pattern#matches. (With the x flag a trailing
+          # comment in the source would swallow the closing group, hence the newline.)
+          def anchored(pattern)
+            tail = (pattern.options & Regexp::EXTENDED).zero? ? "" : "\n"
+            Regexp.new("\\A(?:#{pattern.source}#{tail})\\z", pattern.options)
+          end
+
           # The concrete subscription: the explicit names plus the topics of `snapshot` (all topics of the cluster when
           # nil: a forced refresh) that match a pattern. Internal topics and topics with errors never match. Sorted.
           def resolve_topics(snapshot = nil)
@@ -377,7 +385,7 @@ module Async
             snapshot ||= @cluster.refresh_metadata!(force: true)
             matched = snapshot.topics.values.filter_map do |info|
               next if info.is_internal || !info.error_code.zero?
-              info.name if @patterns.any? {|pattern| pattern.match?(info.name)}
+              info.name if @patterns.any? {|pattern| pattern.match?(info.name)} # (anchored)
             end
             (@names + matched).uniq.sort.freeze
           end
