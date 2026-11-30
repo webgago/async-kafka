@@ -1,0 +1,82 @@
+name: Soak
+
+# Leak soak (soak/run.rb): every client type against one Kafka broker for a long time, with churn, broker restarts and
+# connection cuts; fails when memory, objects, connections or file descriptors keep growing after the warm-up. Never
+# runs on pull requests: nightly, or by hand with a duration (minutes).
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "Soak duration in minutes"
+        default: "10"
+      restart_every_minutes:
+        description: "Restart the broker's container every N minutes (0 = never)"
+        default: "4"
+
+# A new manual dispatch on the same ref cancels the one still running.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      LANG: C.UTF-8
+      KAFKA_VERSION: "4.0.0"
+      KAFKA_BOOTSTRAP: localhost:9092
+      SOAK_CSV: ${{ github.workspace }}/soak-samples.csv
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Start the Kafka broker
+        run: docker compose up -d --wait
+      - name: Wait for the broker
+        run: |
+          for i in $(seq 1 45); do
+            if docker compose exec -T kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1; then
+              echo "broker ready after ~$((i * 2))s"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "broker did not become ready in 90s" >&2
+          docker compose logs kafka
+          exit 1
+      - name: Soak
+        run: |
+          minutes="${{ github.event.inputs.duration_minutes || '30' }}"
+          restart="${{ github.event.inputs.restart_every_minutes || '4' }}"
+          export SOAK_DURATION=$((minutes * 60))
+          if [ "$restart" -gt 0 ]; then
+            ( while true; do sleep $((restart * 60)); echo "soak: restarting the broker"; docker compose restart kafka >/dev/null; done ) &
+            restarter=$!
+          fi
+          set +e
+          bundle exec ruby soak/run.rb 2>&1 | tee soak.log
+          status=${PIPESTATUS[0]}
+          [ -n "${restarter:-}" ] && kill "$restarter" 2>/dev/null
+          exit $status
+      - name: Samples
+        if: always()
+        run: |
+          [ -f soak-samples.csv ] && column -s, -t soak-samples.csv | cut -c1-220 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: soak-samples
+          path: |
+            soak-samples.csv
+            soak.log
+      - name: Broker logs
+        if: failure()
+        run: docker compose logs --tail 200 kafka
+      - name: Stop the broker
+        if: always()
+        run: docker compose down -v

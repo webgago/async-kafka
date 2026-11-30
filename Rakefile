@@ -108,4 +108,10 @@ namespace :test do
   end
 end
 
+desc "Leak soak against a real broker (KAFKA_BOOTSTRAP, SOAK_DURATION seconds, default 300); see docs/TESTING.md"
+task :soak do
+  ENV["KAFKA_BOOTSTRAP"] ||= "localhost:9092"
+  sh "bundle exec ruby soak/run.rb"
+end
+
 task default: :test
