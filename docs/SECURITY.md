@@ -111,7 +111,7 @@ raise `ConfigError` when the configuration is built (for a callable `password:`,
 (re)authentication); the message names the field, never the value. Unassigned code points are allowed (the RFC's
 "query string" rule). ASCII credentials without control characters are unchanged. `saslprep:` must be `true` or
 `false` and is refused with PLAIN. The right-to-left and left-to-right tables follow a recent Unicode version
-(Bidi_Class), not the Unicode 3.2 lists of the RFC. OAUTHBEARER never caches: `token:` is called on every
+(Bidi_Class), not the Unicode 3.2 lists of the RFC, and NFKC uses the Unicode version of your Ruby: a handful of rare characters (for example CJK compatibility ideographs such as U+2F868) normalise differently from the Unicode 3.2 the RFC pins, as in most other SASLprep libraries. OAUTHBEARER never caches: `token:` is called on every
 (re)authentication, which is how you refresh; getting the token (OIDC, client credentials) is the application's job.
 Authorization failures (`TOPIC_/GROUP_/CLUSTER_/TRANSACTIONAL_ID_AUTHORIZATION_FAILED`) are non-retriable
 `Async::Kafka::Errors::*` errors from `produce`, `poll`, `commit` and the Processor.

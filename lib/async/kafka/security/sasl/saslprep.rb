@@ -28,6 +28,9 @@ module Async
         # Unicode Bidi_Class (R/AL and L) because Onigmo cannot query that property. The two agree on the characters that
         # existed in 3.2.
         #
+        # NFKC is Ruby's (current Unicode), not pinned to Unicode 3.2 as RFC 4013 says: a few rare characters normalise
+        # differently. Pinning would need a bundled Unicode 3.2 decomposition table; most SASLprep libraries do the same.
+        #
         # Pure ASCII text without control characters comes back unchanged (the same bytes).
         module Saslprep
           T = Tables
