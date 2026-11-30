@@ -96,7 +96,7 @@ namespace :test do
       desc "Multi-broker tests (leader change, fetch sessions across a leader change, topic ids across delete and recreate, follower fetching, KIP-320 truncation, transaction coordinator failover)"
       task(:basic) {run_cluster_files.call(cluster_files)}
 
-      desc "Chaos tests on the cluster, with a producer and a consumer group running throughout (frozen broker, rolling restart, full outage, broker on a new IP; the last one runs its client in a ruby container); about 20 minutes"
+      desc "Chaos tests on the cluster, with a producer and a consumer group running throughout (frozen broker, rolling restart, full outage, broker on a new IP; the last one runs its client in a ruby container); about 7 minutes"
       task(:chaos) {run_cluster_files.call(chaos_files)}
     end
 

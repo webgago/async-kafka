@@ -127,7 +127,7 @@ and the chaos tests (below) in the `cluster-chaos` job (`:chaos`), with the same
 ### The chaos tests
 
 `chaos_pause.rb`, `chaos_rolling_restart.rb`, `chaos_full_outage.rb` and `chaos_new_ip.rb` (`rake test:integration:cluster:chaos`,
-about 17 minutes on a laptop, the CI job `cluster-chaos` runs them on Kafka 4.0.0 and 4.4.0) disturb the cluster while
+about 7 minutes on a laptop and 5 to 6 in CI, where the job `cluster-chaos` runs them on Kafka 4.0.0 and 4.4.0 next to `cluster`) disturb the cluster while
 clients are working, and check what the clients did. `chaos_workload.rb` is the traffic: an idempotent `acks: :all` producer
 writing about 200 records/s, each to an explicit partition of a 3-partition, 3-replica topic (`min.insync.replicas=2`), and a
 consumer group of two members (committing after every batch) reading them. The same producer and consumers stay in use for the

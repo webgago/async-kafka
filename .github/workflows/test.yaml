@@ -141,7 +141,7 @@ jobs:
   restart:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -210,12 +210,12 @@ jobs:
         run: docker compose -f test/integration/cluster/docker-compose.yml down -v
 
   # The chaos tests on the same three-broker cluster (frozen broker, rolling restart, full outage, broker on a new IP), a job of its own
-  # because they take about 20 minutes: the producer and the consumer group run through every disturbance. One of them runs its
+  # (about 6 minutes, in parallel with `cluster`): the producer and the consumer group run through every disturbance. One of them runs its
   # client in a ruby container on the compose network.
   cluster-chaos:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
