@@ -4,6 +4,7 @@ require "async"
 
 require_relative "../errors"
 require_relative "../wakeup"
+require_relative "fetch_session"
 
 module Async
   module Kafka
@@ -19,8 +20,11 @@ module Async
       class BrokerFetcher
         FETCH = Protocol::Messages::FetchRequest
         TOPIC_IDS_FROM = 13
-        # What one partition looked like when it was put into a request; answers for a changed `token` are dropped.
-        Entry = Struct.new(:state, :token, :offset, :size, :epoch, :topic_id)
+        SESSIONS_FROM = 7
+        # What one partition looked like when it was put into a request (`leader_epoch` too: the metadata may move the
+        # state's epoch while the request is out, and the fetch session must remember what was sent); answers for a
+        # changed `token` are dropped.
+        Entry = Struct.new(:state, :token, :offset, :size, :epoch, :topic_id, :leader_epoch)
 
         # Fetch connections per broker: lane 0 is the Fetcher's own, lane 1 belongs to `side_owner`.
         LANES = 2
@@ -37,6 +41,7 @@ module Async
           @in_flight = {} # TopicPartition => true: the partitions of the outstanding Fetches (by tp: a revoked and re-added partition
           # is a new state, but must not be asked for again while the old request is on the broker)
           @side_owner = Object.new
+          @sessions = Array.new(LANES) {FetchSession.new} # lane => the fetch session of its connection (KIP-227)
         end
 
         def start(parent)
@@ -48,8 +53,29 @@ module Async
         # Not in the middle of a Fetch request (stopping it would abandon the request and close the connection).
         def idle? = @in_flight.empty?
 
+        # Tells the broker to drop the fetch sessions of this fetcher (best effort, each bounded by half a second). A
+        # lane that is idle writes the request on its own connection and does not wait for the answer (the connection
+        # is closed right after). A lane with a Fetch outstanding cannot use its connection (the broker reads the next
+        # request of a connection only after it answered), so another open connection to the same broker is used and
+        # its answer awaited; without one the session is left to expire on the broker.
+        def close_sessions
+          @sessions.each_with_index do |session, lane|
+            plan = session.closing_plan or next
+            own = session.connection
+            if own && !own.closed? && !@busy[lane]
+              send_close(own, plan, session.version, wait: false)
+            elsif (other = spare_connection)
+              send_close(other, plan, other.version_for(FETCH), wait: true)
+            end
+            session.drop!
+          rescue StandardError => e
+            @fetcher.settings.logger.debug(self, "closing the fetch session of node #{@node_id} failed: #{e.class}: #{e.message}")
+          end
+        end
+
         # Stops the fibers and closes the second lane's connection (the Fetcher closes the first lane's).
         def stop
+          close_sessions
           @task&.stop
           @fetcher.cluster.close_owner_connection(@node_id, :fetch, @side_owner)
         end
@@ -91,23 +117,57 @@ module Async
         end
 
         def fetch_states(states, lane)
-          entries = states.map {|s| Entry.new(s, s.token, s.fetch_offset, s.fetch_size, s.fetch_epoch)}
+          entries = states.map {|s| Entry.new(s, s.token, s.fetch_offset, s.fetch_size, s.fetch_epoch, nil, s.leader_epoch)}
           sent_at = @fetcher.clock
           begin
             connection = @fetcher.cluster.connection(@node_id, purpose: :fetch, owner: lane.zero? ? @fetcher : @side_owner)
             version = connection.version_for(FETCH)
             version = connection.version_for(FETCH, cap: TOPIC_IDS_FROM - 1) if version >= TOPIC_IDS_FROM && !topic_ids?(entries)
-            response = connection.request(build_request(entries, version), version: version)
+            response = exchange(@sessions[lane], connection, entries, version)
           rescue UnsupportedVersionError => e
             @fetcher.fetch_halted(entries, e)
             return
           rescue Error => e
+            @sessions[lane].reset!
             @fetcher.fetch_failed(entries, e, sent_at, node_id: @node_id)
             return
+          rescue Exception # the fiber was stopped in the middle of a request: the broker's idea of the session is unknown
+            @sessions[lane].reset!
+            raise
           end
           throttle = response.throttle_time_ms
           @throttled_until = @fetcher.clock + throttle / 1000.0 if throttle.positive?
           @fetcher.fetch_completed(@node_id, entries, response, sent_at)
+        end
+
+        # Sends the request for `entries`. With sessions (v7+ and the `fetch_sessions` option) it is a full one or the
+        # difference to the session of this connection; an answer that says the session is gone or out of step is
+        # answered at once with a full request (never more than once: then the answer is handed on as it is).
+        def exchange(session, connection, entries, version)
+          unless @fetcher.settings.fetch_sessions && version >= SESSIONS_FROM
+            return connection.request(build_request(FetchSession::Plan.new(0, FetchSession::FINAL_EPOCH, entries, [], true), version), version: version)
+          end
+          tries = 0
+          loop do
+            session.bind(connection, version)
+            plan = session.plan(entries)
+            response = connection.request(build_request(plan, version), version: version)
+            tries += 1
+            return response if session.complete(plan, response) || tries > 1
+          end
+        end
+
+        def send_close(connection, plan, version, wait:)
+          request = build_request(plan, version)
+          request.max_wait_ms = 0
+          connection.request(request, version: version, response: wait, budget: 0.5)
+        end
+
+        # An open connection to this broker that none of the fetch lanes uses.
+        def spare_connection
+          @fetcher.cluster.connections.find do |c|
+            c.node_id == @node_id && !c.closed? && @sessions.none? {|s| s.connection.equal?(c)}
+          end
         end
 
         # Fetch v13+ (KIP-516) names topics by id. The id comes from the cached Metadata. When any topic of the request
@@ -138,23 +198,28 @@ module Async
           end
         end
 
-        # No fetch sessions (session_id 0 / epoch -1): every request lists its partitions in full.
+        # `plan` is a FetchSession::Plan: the partitions to send (all of them, or only what changed in a session),
+        # the ones to forget, and the session id and epoch (0 / -1: no session).
         #
         # `last_fetched_epoch` (v12+, KIP-320) is the leader epoch of the batch before the fetch offset, -1 when not known.
-        def build_request(entries, version)
+        def build_request(plan, version)
           settings = @fetcher.settings
           by_id = version >= TOPIC_IDS_FROM
-          topics = entries.group_by {|entry| entry.state.topic}.map do |name, group|
+          topics = plan.entries.group_by {|entry| entry.state.topic}.map do |name, group|
             partitions = group.map do |entry|
               FETCH::FetchPartition.new(partition: entry.state.partition,
-                current_leader_epoch: entry.state.leader_epoch || -1, fetch_offset: entry.offset,
+                current_leader_epoch: entry.leader_epoch || -1, fetch_offset: entry.offset,
                 last_fetched_epoch: version >= 12 ? entry.epoch || -1 : -1, log_start_offset: -1, partition_max_bytes: entry.size)
             end
             by_id ? FETCH::FetchTopic.new(topic_id: group.first.topic_id, partitions: partitions) : FETCH::FetchTopic.new(topic: name, partitions: partitions)
           end
+          forgotten = plan.forgotten.group_by {|rec| by_id ? rec.topic_id : rec.topic}.map do |name, group|
+            partitions = group.map(&:partition)
+            by_id ? FETCH::ForgottenTopic.new(topic_id: name, partitions: partitions) : FETCH::ForgottenTopic.new(topic: name, partitions: partitions)
+          end
           FETCH.new(max_wait_ms: (settings.fetch_max_wait * 1000).round, min_bytes: settings.fetch_min_bytes,
-            max_bytes: settings.fetch_max_bytes, isolation_level: settings.isolation_level, session_id: 0,
-            session_epoch: -1, topics: topics, forgotten_topics_data: [], rack_id: settings.client_rack || "")
+            max_bytes: settings.fetch_max_bytes, isolation_level: settings.isolation_level, session_id: plan.session_id,
+            session_epoch: plan.epoch, topics: topics, forgotten_topics_data: forgotten, rack_id: settings.client_rack || "")
         end
       end
     end

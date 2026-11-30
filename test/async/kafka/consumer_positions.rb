@@ -201,7 +201,7 @@ describe "Async::Kafka::Consumer positions" do
 
   describe "pause and resume" do
     it "stops fetching and returning a paused partition, drops its buffer, and refetches from the position" do
-      ct_run do |consumer, broker|
+      ct_run(fetch_sessions: false) do |consumer, broker|
         ct_log(broker, "t", 0).append(Array.new(100) {|i| "a#{i}"})
         ct_log(broker, "t", 1).append(Array.new(10) {|i| "b#{i}"})
         consumer.assign([TP["t", 0], TP["t", 1]])
@@ -261,7 +261,7 @@ describe "Async::Kafka::Consumer positions" do
 
   describe "offsets that hold no records" do
     it "does not stall on a control-only tail and moves the position past it without refetching it" do
-      ct_run do |consumer, broker|
+      ct_run(fetch_sessions: false) do |consumer, broker|
         log = ct_log(broker)
         log.append(%w[a b], producer_id: 1, transactional: true)
         log.append_control(:commit, producer_id: 1)
@@ -306,7 +306,7 @@ describe "Async::Kafka::Consumer positions" do
     end
 
     it "handles compacted offsets: batches that start after the position and records with holes" do
-      ct_run do |consumer, broker|
+      ct_run(fetch_sessions: false) do |consumer, broker|
         log = ct_log(broker)
         log.append(%w[a c e], offsets: [0, 2, 4], last_offset: 6)
         log.append(%w[x], base_offset: 20)

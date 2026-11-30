@@ -60,6 +60,8 @@ module Async
             Validate.positive!(name, value)
             Validate.int32!(name, value)
           }
+        schema.option :fetch_sessions, default: true, check: Validate::BOOLEAN, unit: "true or false",
+          doc: "use incremental fetch sessions (KIP-227): after a full first Fetch, a request carries only the partitions that changed, which cuts the request size and the broker's work on a consumer with many partitions per broker. false sends every partition in every Fetch (the Java client has no option for this)"
         schema.option :max_buffered_bytes, default: 64 * MIB, check: Validate::POSITIVE, unit: "bytes",
           doc: "bound on decoded records not yet returned by poll (an estimate: key + value + headers + 128 per record; soft)"
         schema.option :max_buffered_records, default: 50_000, check: Validate::POSITIVE, unit: "records",
@@ -153,7 +155,7 @@ module Async
         def settings(options)
           options => {isolation_level:, auto_offset_reset:, fetch_min_bytes:, fetch_max_wait:, fetch_max_bytes:,
             max_partition_fetch_bytes:, max_buffered_bytes:, max_buffered_records:, request_timeout:, retry_backoff:,
-            retry_backoff_max:, metadata_wait:, api_timeout:, connections_max_idle:, compression_registry:, client_rack:}
+            retry_backoff_max:, metadata_wait:, api_timeout:, connections_max_idle:, compression_registry:, client_rack:, fetch_sessions:}
           if fetch_max_wait >= request_timeout
             raise ConfigError, "fetch_max_wait (#{fetch_max_wait}) must be shorter than request_timeout (#{request_timeout})"
           end
@@ -163,7 +165,7 @@ module Async
             max_buffered_records: max_buffered_records, request_timeout: request_timeout,
             retry_backoff: retry_backoff, retry_backoff_max: retry_backoff_max, metadata_wait: metadata_wait,
             api_timeout: api_timeout, runtime: Runtime.from(options), connections_max_idle: connections_max_idle,
-            compression_registry: compression_registry || Compression.default, client_rack: client_rack&.dup&.freeze)
+            compression_registry: compression_registry || Compression.default, client_rack: client_rack&.dup&.freeze, fetch_sessions: fetch_sessions)
         end
 
         # nil without a group_id (then no group option is validated, but group_instance_id is refused).
