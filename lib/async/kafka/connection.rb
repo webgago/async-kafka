@@ -168,6 +168,12 @@ module Async
         send_without_response(message, version, timeout, limit, budget, on_write)
       end
 
+      # The BrokerVersions of this broker (dials first).
+      def broker_versions
+        connect
+        @versions
+      end
+
       # Highest version of `request_class` both sides support, optionally capped.
       def version_for(request_class, cap: nil)
         connect
