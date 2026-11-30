@@ -87,6 +87,17 @@ describe "Async::Kafka delegation tokens" do
       end
     end
 
+    it "omits the owner fields when the broker only has CreateDelegationToken v1 or v2" do
+      ranges = AKS::Protocol::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+      [1, 2].each do |max|
+        dt_run(topics: {}, ranges: ranges.merge(38 => (1..max))) do |admin, broker|
+          broker.on(38) {|_request| create_response(token_requester_principal_type: "", token_requester_principal_name: "")}
+          expect(admin.create_delegation_token(renewers: ["User:app"]).token_id).to be == "tok-1"
+          expect(broker.requests_for(38).last.version).to be == max
+        end
+      end
+    end
+
     it "defaults to no renewers and the broker's maximum lifetime" do
       dt_run(topics: {}) do |admin, broker|
         broker.on(38) {|_request| create_response}

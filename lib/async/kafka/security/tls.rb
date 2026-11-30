@@ -111,21 +111,22 @@ module Async
             end
             interval = nil unless reloadable
             builder = if dynamic
-              -> {checked_context(source.call)}
+              # an error of the provider is reported by class only: its message might hold what it was fetching
+              -> {checked_context(call_provider(source))}
             elsif source
               -> {checked_context(source)}
             else
               -> {build_context(options)}
             end
-            initial = begin
-              builder.call
-            rescue ConfigError
-              raise
-            rescue StandardError => e
-              raise ConfigError.new("ssl: ssl_context callable failed (#{e.class})"), cause: nil
-            end
+            initial = builder.call
             Reloader.new(initial: initial, builder: builder, files: files, interval: interval || nil, logger: logger,
               clock: clock || Runtime::CLOCK)
+          end
+
+          def call_provider(source)
+            source.call
+          rescue StandardError => e
+            raise ConfigError.new("ssl: the ssl_context callable failed (#{e.class})"), cause: nil
           end
 
           def watched_files(options)
