@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Repro for the intermittent acks=0 record loss (docs/dev/INVESTIGATIONS.md, section 2; backlog B-11).
+# Repro for the intermittent acks=0 record loss (docs/dev/INVESTIGATIONS.md, section 1; backlog B-11).
 #
 # Per iteration: create a topic with 2 partitions, produce 3 rounds of 40 records with acks: 0 (waiting for the
 # handles and flushing after each round), close the producer, wait 1.5 s, and ask the broker for the end offsets.

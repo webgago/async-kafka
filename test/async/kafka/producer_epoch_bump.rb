@@ -21,9 +21,9 @@ def oo_queue(producer, partition = 0) = pt_accumulator(producer).instance_variab
 def oo_values(broker, partition = 0) = pt_log(broker, "t", partition).map {|r| r.value[/\Av\d+/]}
 
 describe "Async::Kafka::Producer epoch bump after OUT_OF_ORDER_SEQUENCE_NUMBER" do
-  # The state of docs/dev/repro/oosn_repro.rb: batch 0 is acknowledged, then batch 1 is answered with 45 while the
-  # producer believes the broker is somewhere else (acked_sequence forced). Before the fix that retried the same bytes
-  # until DeliveryTimeoutError (40 Produce requests in 2 s).
+  # Batch 0 is acknowledged, then batch 1 is answered with 45 while the producer believes the broker is somewhere
+  # else (acked_sequence forced). Resending the same bytes would loop until DeliveryTimeoutError (40 Produce
+  # requests in 2 s); the producer must bump the epoch instead.
   [[3, "behind"], [0, "ahead"]].each do |acked, name|
     it "no longer stalls on a batch that is #{name} the acknowledged sequence" do
       pt_run(topics: {"t" => 1}, delivery_timeout: 2, **OOSN_TINY) do |producer, broker|

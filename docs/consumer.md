@@ -278,6 +278,6 @@ stable offset. Control records are never returned in either mode.
   partition doubles first, up to `max(fetch_max_bytes, max_partition_fetch_bytes)`. These partitions wait for a seek.
   Batches compressed with snappy, lz4 or zstd are decoded when the matching gem is installed (`snappy`, `extlz4`,
   `zstd-ruby`; async-kafka does not depend on them). Without it the batch fails with a `RecordDecodeError` whose message
-  names the gem to add. The consumer uses the default compression registry (B-08 in `docs/dev/BACKLOG.md`).
+  names the gem to add. By default the consumer uses the default compression registry; see "Compression codecs" above for a registry of its own.
 
 See [Errors](errors.md) for the full list of classes.
