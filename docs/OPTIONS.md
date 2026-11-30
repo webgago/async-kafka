@@ -8,7 +8,7 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 "did you mean" hint; an invalid value raises `ConfigError` naming the option.
 
 - `Producer`, `Consumer` and `Admin` also take the `Cluster` options (connection, security and metadata
-  settings) and pass them on; they are ignored when `cluster:` is given (that cluster keeps its own settings).
+  settings) and pass them on; they are ignored, with a logged warning, when `cluster:` is given (that cluster keeps its own settings).
 - `Producer`, `Consumer` (and so `Processor`) and `Admin` take their bootstrap servers from `bootstrap_servers:`, or
   from `cluster:`, or, when neither is given, from the environment variable `KAFKA_BOOTSTRAP_SERVERS`
   (`"host:port"` entries, comma separated). `Cluster.new` does not read the environment.
@@ -37,11 +37,11 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 | `max_message_bytes` | max_batch_bytes | bytes | max.request.size (Java caps a record with it too) | largest single record accepted |
 | `max_buffered_records` | 50000 | records |  | buffer limit; `produce` waits (max_block) when it is reached |
 | `max_buffered_bytes` | 67108864 | bytes | buffer.memory | buffer limit in bytes; `produce` waits (max_block) when it is reached |
-| `max_request_bytes` | 8000000 | bytes | max.request.size | upper bound of one Produce request |
+| `max_request_bytes` | 8000000 | bytes | max.request.size (Java uses it for records too; see max_message_bytes) | upper bound of one Produce request |
 | `delivery_timeout` | 120 | seconds | delivery.timeout.ms | from the moment a record is buffered until it is acknowledged or failed; at least linger + request_timeout |
 | `retries` | 2147483647 | count | retries | retries per batch, still bounded by delivery_timeout |
 | `compression` | :none | :none, :gzip, ... or a registered codec | compression.type | batch compression codec (see Async::Kafka::Compression) |
-| `partitioner` | Partitioner::Default.new | callable | partitioner.class | chooses a record's partition (see Async::Kafka::Partitioner) |
+| `partitioner` | Partitioner::Default.new | callable | partitioner.class (Java takes a class name, here a callable) | chooses a record's partition (see Async::Kafka::Partitioner) |
 | `max_in_flight` | 5 | requests | max.in.flight.requests.per.connection | requests in flight per broker (and, with idempotence, batches per partition) |
 | `retry_ambiguous` | true | true/false |  | retry a request whose outcome is unknown (at least once); false fails those records instead (at most once) |
 | `max_block` | nil (forever) | seconds | max.block.ms | how long `produce` waits for buffer room before BufferFullError |
@@ -70,9 +70,9 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`
 | `max_partition_fetch_bytes` | 1048576 | bytes | max.partition.fetch.bytes | per partition and request; also the size at which a partition's buffer counts as full. A larger batch makes the consumer ask for more (doubling) before RecordTooLargeError |
 | `max_buffered_bytes` | 67108864 | bytes |  | bound on decoded records not yet returned by poll (an estimate: key + value + headers + 128 per record; soft) |
 | `max_buffered_records` | 50000 | records |  | bound on decoded records not yet returned by poll (soft) |
-| `connections_max_idle` | 600 | seconds | connections.max.idle.ms (here only for brokers that lead none of the assigned partitions) | a broker that led none of the assigned partitions for this long gets its fetch fiber and connection released (they come back if it leads one again) |
+| `connections_max_idle` | 600 | seconds | connections.max.idle.ms (here only for brokers that lead none of the assigned partitions; Java's default is 540 s) | a broker that led none of the assigned partitions for this long gets its fetch fiber and connection released (they come back if it leads one again) |
 | `client_rack` | nil | string | client.rack | the rack (availability zone) of this consumer; with it the consumer may fetch from a follower in the same rack when the brokers run `replica.selector.class=RackAwareReplicaSelector` (KIP-392). Sent as the Fetch `rack_id` and in the group subscription |
-| `api_timeout` | 30 | seconds | default.api.timeout.ms | how long beginning_offsets & co. keep retrying retriable errors |
+| `api_timeout` | 30 | seconds | default.api.timeout.ms | how long beginning_offsets & co. keep retrying retriable errors (Java's default is 60 s) |
 | `compression_registry` | nil | Compression::Registry |  | the codecs used to decompress fetched batches (default: `Compression.default`, the process-wide registry); a consumer with its own registry needs no global registration |
 | `client_id` | "async-kafka-consumer" | string | client.id | sent to the brokers in every request |
 | `request_timeout` | 30 | seconds | request.timeout.ms | seconds for non-fetch requests (ListOffsets) |
@@ -93,7 +93,7 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`
 | `partition_assignors` | [:range, :roundrobin] | :range, :roundrobin or objects | partition.assignment.strategy | in order of preference (see Consumer::Assignors) |
 | `enable_auto_commit` | true | true/false | enable.auto.commit | commit the delivered positions every auto_commit_interval, before every rebalance and on close |
 | `auto_commit_interval` | 5 | seconds | auto.commit.interval.ms | see enable_auto_commit |
-| `leave_on_close` | true; false for a static member | true/false | internal.leave.group.on.close | send LeaveGroup on close |
+| `leave_on_close` | true; false for a static member | true/false | internal.leave.group.on.close (internal, undocumented in Java) | send LeaveGroup on close |
 | `close_timeout` | 10 | seconds | close(Duration) | how long `close` may spend on callbacks, the final commit and LeaveGroup |
 
 Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`.
@@ -149,7 +149,7 @@ Test hooks (`@api private`): `clock`, `random`, `logger`.
 | `client_id` | "async-kafka" | string | client.id | sent to the brokers in every request (the Producer and Consumer default it to their own name) |
 | `connect_timeout` | 10 | seconds | socket.connection.setup.timeout.ms | dialing a broker, including TLS and SASL |
 | `request_timeout_overhead` | 10 | seconds |  | added to a request's own timeout before the connection gives up waiting for the answer |
-| `max_in_flight` | 5 | requests per connection | max.in.flight.requests.per.connection | requests outstanding on one connection |
+| `max_in_flight` | 5 | requests per connection | max.in.flight.requests.per.connection (producer only; the Java consumer has no such key) | requests outstanding on one connection |
 | `max_frame_size` | 104857600 | bytes |  | largest response frame accepted from a broker |
 | `metadata_min_age` | 5 | seconds |  | floor between two metadata refreshes (bypassed after a retriable error) |
 | `metadata_max_age` | 300 | seconds | metadata.max.age.ms | metadata is refreshed on its own once older than this |

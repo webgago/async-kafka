@@ -102,7 +102,7 @@ The options, with their defaults and units, are in the [options reference](OPTIO
 - `retry_backoff:` and `retry_backoff_max:` pace the coordinator lookups of the group calls.
 - `client_id:` defaults to `"async-kafka-admin"`.
 
-Other options, such as `security_protocol:`, go to the `Cluster` the admin creates (they are ignored with `cluster:`).
+Other options, such as `security_protocol:`, go to the `Cluster` the admin creates (they are ignored with `cluster:`, which logs a warning naming them).
 A misspelled option raises `ConfigError` with a "did you mean" hint. See [Security](SECURITY.md).
 
 ## Things to know

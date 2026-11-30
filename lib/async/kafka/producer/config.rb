@@ -43,7 +43,7 @@ module Async
         schema.option :max_buffered_bytes, default: 64 * MIB, check: Validate::POSITIVE, unit: "bytes",
           java: "buffer.memory", doc: "buffer limit in bytes; `produce` waits (max_block) when it is reached"
         schema.option :max_request_bytes, default: 8_000_000, check: Validate::POSITIVE, unit: "bytes",
-          java: "max.request.size", doc: "upper bound of one Produce request"
+          java: "max.request.size (Java uses it for records too; see max_message_bytes)", doc: "upper bound of one Produce request"
         schema.option :delivery_timeout, default: 120, check: Validate::POSITIVE, unit: "seconds",
           java: "delivery.timeout.ms", doc: "from the moment a record is buffered until it is acknowledged or failed; at least linger + request_timeout"
         schema.option :retries, default: INT32_MAX, check: Validate::NON_NEGATIVE, unit: "count", java: "retries",
@@ -56,7 +56,7 @@ module Async
             raise ConfigError, "unknown compression #{value.inspect}: #{e.message}"
           end
         schema.option :partitioner, nullable: true, default_label: "Partitioner::Default.new", unit: "callable",
-          java: "partitioner.class", doc: "chooses a record's partition (see Async::Kafka::Partitioner)",
+          java: "partitioner.class (Java takes a class name, here a callable)", doc: "chooses a record's partition (see Async::Kafka::Partitioner)",
           check: ->(_name, value) {raise ConfigError, "partitioner must respond to call" unless value.respond_to?(:call)}
         schema.option :max_in_flight, default: 5, check: Validate::POSITIVE_INTEGER, unit: "requests",
           java: "max.in.flight.requests.per.connection", doc: "requests in flight per broker (and, with idempotence, batches per partition)"
