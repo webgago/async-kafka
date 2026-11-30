@@ -73,6 +73,26 @@ Each entry is `:range`, `:roundrobin`, `:sticky`, or an object with `#name` and 
   partitions go to the least loaded eligible member. If two members claim the same partition, the claim with the
   highest generation wins (equal generations: the smaller member id). The result is deterministic.
 
+#### Rack-aware assignment (KIP-881)
+
+With `client_rack:` set, a member sends its rack in the group subscription. When the leader sees at least one member
+with a rack and the cached metadata knows the racks of the brokers holding each partition's replicas, `range` and
+`sticky` prefer a member whose rack holds a replica of the partition (so a consumer can fetch from a nearby replica,
+see [consumer.md](consumer.md)). Balance always comes first:
+
+- `range` gives every member the same number of partitions of a topic as without racks, but picks which ones by rack
+  (the ranges are then no longer consecutive).
+- `sticky` still keeps previous partitions and keeps counts within one; the rack only decides among equally good
+  choices (which least loaded member takes an unowned partition, which partition moves to even out counts).
+- `roundrobin` ignores racks (as in Java).
+
+Members without a rack, and partitions with no replica in any member's rack, are assigned as usual. When no member has
+a rack, or no replica rack is known, the result is identical to the one without rack awareness.
+
+A custom assignor receives the racks as an optional keyword: define `#assign(members, partitions, partition_racks: nil)`
+and `partition_racks` is `{TopicPartition => [rack, ...]}`. It is passed only when racks are in play; an assignor with
+the two-argument form keeps working and never sees it. `Assignors::Member#rack_id` is the member's rack.
+
 With `sticky` the member advertises the partitions it held and the generation in its subscription (consumer protocol v2,
 plus the Java user data, so Java members using `StickyAssignor` can share the group).
 
@@ -267,6 +287,6 @@ Subscriptions are written as consumer protocol v0 (v2 with the `sticky` assignor
 
 ### Not yet supported
 
-The cooperative-sticky assignor and incremental (cooperative) rebalancing, rack awareness and the new group protocol (KIP-848).
+The cooperative-sticky assignor and incremental (cooperative) rebalancing and the new group protocol (KIP-848).
 
 The `commit:` modes and `ordering:` belong to the [processing layer](processing.md), not to the consumer.
