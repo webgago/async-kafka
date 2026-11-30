@@ -38,7 +38,8 @@ describe "Async::Kafka::Consumer groups: membership" do
       gt_subscribe(consumer, "c1", events)
       gt_append(broker, "t", 0, ["x"])
       expect(gt_stable(consumer)).to be == true
-      sleep 0.2
+      # wait for the requests asserted on below (a fixed sleep was too short on a loaded CI runner: no OffsetFetch yet)
+      expect(ct_until(5) {[9, 10, 11, 12, 14].all? {|api_key| broker.requests_for(api_key).any?}}).to be == true
       joins = broker.requests_for(11)
       expect(joins.map(&:version).uniq).to be == [7]
       expect(joins.first.message.member_id).to be == ""
