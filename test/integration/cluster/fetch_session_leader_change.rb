@@ -43,8 +43,8 @@ if ENV["KAFKA_CLUSTER"]
         handles = []
         started = cl_clock
         last_record_at = started
-        receive = lambda do
-          records = consumer.poll(timeout: 0)
+        receive = lambda do |timeout = 0|
+          records = consumer.poll(timeout: timeout)
           unless records.empty?
             now = cl_clock
             max_gap = [max_gap, now - last_record_at].max
@@ -73,13 +73,9 @@ if ENV["KAFKA_CLUSTER"]
         end
         handles.each {|h| h.wait(timeout: 110)}
         producer.close
-        # Drain: everything that was acknowledged must arrive.
+        # Drain: everything that was acknowledged must arrive. The records of these polls count for the stall measurement too.
         deadline = cl_clock + 60
-        until got.values.sum(&:size) >= sent || cl_clock > deadline
-          before = got.values.sum(&:size)
-          receive.call
-          consumer.poll(timeout: 0.2).each {|r| got[r.partition] << r.value} if got.values.sum(&:size) == before
-        end
+        receive.call(0.2) until got.values.sum(&:size) >= sent || cl_clock > deadline
         consumer.close
       end
       stopper.join
