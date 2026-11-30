@@ -140,9 +140,11 @@ module Async
           def lookup(attempts, deadline)
             flight = @flight = SingleFlight.new
             done = false
-            limit = deadline && Deadline.now + deadline
+            limit = deadline && Deadline.now + deadline # real time, for the checkouts and requests of find_once
+            # The retry loop compares its deadline with the settings clock (injectable), so it gets one on that clock.
+            loop_limit = deadline && @settings.clock.call + deadline
             begin
-              node = Retry.until_deadline(limit, backoff: Retry::Backoff.from(@settings), classify: lookup_classifier(attempts),
+              node = Retry.until_deadline(loop_limit, backoff: Retry::Backoff.from(@settings), classify: lookup_classifier(attempts),
                 clock: @settings.clock,
                 on_retry: ->(error, attempt, delay) {lookup_retry(error, attempt, delay, limit)}) {find_once(limit)}
               @node_id = node
