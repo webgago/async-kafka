@@ -16,7 +16,10 @@ module Async
         # Admin group operations: the newest version that adds something the admin API returns (DescribeGroups v5
         # is the first flexible one, v6 only adds a group-level error message; ListGroups v5 only adds the
         # types_filter of the new consumer-group protocol, which 4.0 brokers do not need here; DeleteGroups has v2).
-        "DescribeGroups" => 5, "ListGroups" => 4, "DeleteGroups" => 2
+        "DescribeGroups" => 5, "ListGroups" => 4, "DeleteGroups" => 2,
+        # Admin partitions and configs: the newest generated version of each (CreatePartitions v3 only adds the
+        # authorization error of a topic the principal may not alter, IncrementalAlterConfigs v1 is the flexible one).
+        "CreatePartitions" => 3, "IncrementalAlterConfigs" => 1
       }.freeze
 
       # Supported version range for an API key.

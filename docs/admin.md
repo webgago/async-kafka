@@ -1,6 +1,6 @@
 # Admin
 
-`Async::Kafka::Admin` creates, lists and deletes topics, inspects and deletes consumer groups and reads topic and broker
+`Async::Kafka::Admin` creates, lists and deletes topics, inspects and deletes consumer groups, adds partitions, and reads and changes topic and broker
 configs, so you do not need the Kafka command-line tools for those. Use it in setup scripts and tests, because the client
 libraries never create topics for you.
 
@@ -86,7 +86,35 @@ admin.describe_configs(:broker, 1)     # the broker with node id 1, asked direct
 `source` (`:dynamic_topic`, `:dynamic_broker`, `:dynamic_default_broker`, `:static_broker`, `:default`, ...),
 `read_only` and `sensitive`; `default?` is true when the source is `:default`. The `value` of a sensitive config is
 `nil`. `resource_type` is `:topic` or `:broker` (a broker is named by its node id); an unknown topic raises
-`Errors::UnknownTopicOrPartition`. Altering configs is not supported yet.
+`Errors::UnknownTopicOrPartition`.
+
+## Changing configs
+
+```ruby
+admin.alter_configs(:topic, "orders", set: {"retention.ms" => 86_400_000}, delete: ["segment.ms"])
+admin.alter_configs(:broker, 1, set: {"log.cleaner.threads" => 2})
+```
+
+`alter_configs(resource_type, name, set: {}, delete: [])` uses IncrementalAlterConfigs and returns `nil`. `set:` is a
+Hash of config => value (values are sent as strings), `delete:` an Array of configs that go back to their default;
+configs you do not name keep their value, and one call cannot both set and delete the same config. The broker applies
+all the changes of the call or none of them: a config or value it refuses raises `Errors::InvalidConfig`, a missing
+topic `Errors::UnknownTopicOrPartition`. A topic is changed through the controller, a broker (named by its node id) on
+that broker. Bad arguments (an unknown `resource_type`, nothing to change, a malformed name) raise `ConfigError`
+before anything is sent.
+
+## Adding partitions
+
+```ruby
+admin.create_partitions("orders", 6)                      # 6 partitions in total
+admin.create_partitions("orders", 12, validate_only: true) # ask the broker, change nothing
+```
+
+`create_partitions(topic, count, validate_only: false)` grows a topic to `count` partitions in total (a topic can only
+grow, never shrink) and returns `nil` once the metadata shows the new count (`metadata_wait:` bounds that wait). A
+`count` that is not above the current number raises `Errors::InvalidPartitions`, a missing topic
+`Errors::UnknownTopicOrPartition`. Adding partitions changes which partition a key hashes to, so keyed producers see
+their keys move. The new partitions get replicas chosen by the broker.
 
 ## Options
 
@@ -97,7 +125,7 @@ set either, or both arguments are given, the call raises `ConfigError`.
 The options, with their defaults and units, are in the [options reference](OPTIONS.md#admin). The ones you may want:
 
 - `request_timeout:` is how many seconds the broker may take to carry out one request (default 30).
-- `metadata_wait:` is how many seconds `create_topic` and `delete_topic` wait for the change to show in the metadata
+- `metadata_wait:` is how many seconds `create_topic`, `delete_topic` and `create_partitions` wait for the change to show in the metadata
   (default 30). The call then fails with the topic's own error.
 - `retry_backoff:` and `retry_backoff_max:` pace the coordinator lookups of the group calls.
 - `client_id:` defaults to `"async-kafka-admin"`.

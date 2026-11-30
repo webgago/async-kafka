@@ -609,6 +609,105 @@ describe "Async::Kafka::Admin" do
     end
   end
 
+  describe "#create_partitions" do
+    it "grows a topic to the new total and waits for the metadata" do
+      FakeBroker.run(topics: {"orders" => 2}) do |broker|
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+          expect(admin.create_partitions("orders", 5)).to be == nil
+          expect(admin.topics.find {|t| t.name == "orders"}.partitions).to be == 5
+          message = broker.requests_for(37).last.message
+          expect(message.topics.map {|t| [t.name, t.count]}).to be == [["orders", 5]]
+          expect(message.validate_only).to be == false
+        end
+      end
+    end
+
+    it "only validates with validate_only" do
+      FakeBroker.run(topics: {"orders" => 2}) do |broker|
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+          expect(admin.create_partitions("orders", 4, validate_only: true)).to be == nil
+          expect(broker.requests_for(37).last.message.validate_only).to be == true
+          expect(admin.topics.find {|t| t.name == "orders"}.partitions).to be == 2
+          expect(pt_outcome {admin.create_partitions("orders", 2, validate_only: true)}).to be_a(PK::Errors::InvalidPartitions)
+        end
+      end
+    end
+
+    it "raises the broker's error for a count that is not larger, and for a missing topic" do
+      ad_run(topics: {"orders" => 3}) do |admin|
+        error = pt_outcome {admin.create_partitions("orders", 3)}
+        expect(error).to be_a(PK::Errors::InvalidPartitions)
+        expect(error.message).to be(:include?, "orders")
+        expect(pt_outcome {admin.create_partitions("ghost", 3)}).to be_a(PK::Errors::UnknownTopicOrPartition)
+        expect(admin.topics.find {|t| t.name == "orders"}.partitions).to be == 3
+      end
+    end
+
+    it "validates its arguments before sending anything" do
+      ad_run(topics: {"t" => 1}) do |admin, broker|
+        [["t", 0], ["t", -1], ["t", 2.5], ["t", "3"], ["", 2], ["a b", 2], [nil, 2]].each do |topic, count|
+          expect {admin.create_partitions(topic, count)}.to raise_exception(PK::ConfigError)
+        end
+        expect {admin.create_partitions("t", 2, validate_only: "yes")}.to raise_exception(PK::ConfigError)
+        expect(broker.requests_for(37)).to be(:empty?)
+      end
+    end
+  end
+
+  describe "#alter_configs" do
+    it "sets and deletes topic configs" do
+      FakeBroker.run(topics: {"orders" => 1}) do |broker|
+        broker.directory.topic_configs["orders"] = {"segment.ms" => "9"}
+        PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
+          expect(admin.alter_configs(:topic, "orders", set: {"retention.ms" => 60_000, max_message_bytes: "10"}, delete: ["segment.ms"])).to be == nil
+          resource = broker.requests_for(44).last.message.resources.first
+          expect([resource.resource_type, resource.resource_name]).to be == [2, "orders"]
+          expect(resource.configs.map {|c| [c.name, c.config_operation, c.value]}).to be ==
+            [["retention.ms", 0, "60000"], ["max_message_bytes", 0, "10"], ["segment.ms", 1, nil]]
+          expect(admin.describe_configs(:topic, "orders").to_h {|c| [c.name, c.value]}).to be ==
+            {"cleanup.policy" => "delete", "max_message_bytes" => "10", "retention.ms" => "60000"}
+        end
+      end
+    end
+
+    it "raises the broker's error for a refused config and changes nothing" do
+      ad_run(topics: {"orders" => 1}) do |admin, broker|
+        error = pt_outcome {admin.alter_configs(:topic, "orders", set: {"retention.ms" => 1, "bad.config" => "x"})}
+        expect(error).to be_a(PK::Errors::InvalidConfig)
+        expect(error.message).to be(:include?, "orders")
+        expect(broker.directory.topic_configs["orders"]).to be == {}
+        expect(pt_outcome {admin.alter_configs(:topic, "ghost", set: {"a" => "b"})}).to be_a(PK::Errors::UnknownTopicOrPartition)
+      end
+    end
+
+    it "changes a broker's configs on that broker" do
+      ad_two_brokers do |admin, directory, one, two|
+        directory.broker_configs[2] = {"log.cleaner.threads" => "1"}
+        admin.alter_configs(:broker, 2, set: {"log.retention.ms" => 5}, delete: [:"log.cleaner.threads"])
+        expect(one.requests_for(44)).to be(:empty?)
+        resource = two.requests_for(44).last.message.resources.first
+        expect([resource.resource_type, resource.resource_name]).to be == [4, "2"]
+        expect(directory.broker_configs[2]).to be == {"log.retention.ms" => "5"}
+        admin.alter_configs(:broker, "2", delete: ["log.retention.ms"])
+        expect(directory.broker_configs[2]).to be == {}
+      end
+    end
+
+    it "validates its arguments before sending anything" do
+      ad_run(topics: {"t" => 1}) do |admin, broker|
+        expect {admin.alter_configs(:group, "g", set: {"a" => "b"})}.to raise_exception(PK::ConfigError)
+        expect {admin.alter_configs(:topic, "a b", set: {"a" => "b"})}.to raise_exception(PK::ConfigError)
+        expect {admin.alter_configs(:broker, "one", set: {"a" => "b"})}.to raise_exception(PK::ConfigError)
+        expect {admin.alter_configs(:topic, "t")}.to raise_exception(PK::ConfigError)
+        expect {admin.alter_configs(:topic, "t", set: [["a", "b"]])}.to raise_exception(PK::ConfigError)
+        expect {admin.alter_configs(:topic, "t", delete: "a")}.to raise_exception(PK::ConfigError)
+        expect {admin.alter_configs(:topic, "t", set: {"" => "b"})}.to raise_exception(PK::ConfigError)
+        expect {admin.alter_configs(:topic, "t", set: {"a" => "b"}, delete: ["a"])}.to raise_exception(PK::ConfigError)
+        expect(broker.requests_for(44)).to be(:empty?)
+      end
+    end
+  end
+
   it "refuses the group and config calls once closed" do
     ad_run(topics: {"t" => 1}) do |admin|
       admin.close
@@ -616,6 +715,8 @@ describe "Async::Kafka::Admin" do
       expect {admin.delete_group("g")}.to raise_exception(PK::StateError)
       expect {admin.list_groups}.to raise_exception(PK::StateError)
       expect {admin.describe_configs(:topic, "t")}.to raise_exception(PK::StateError)
+      expect {admin.create_partitions("t", 2)}.to raise_exception(PK::StateError)
+      expect {admin.alter_configs(:topic, "t", set: {"a" => "b"})}.to raise_exception(PK::StateError)
     end
   end
 end

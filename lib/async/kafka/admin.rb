@@ -55,6 +55,9 @@ module Async
       CONFIG_SOURCES = {1 => :dynamic_topic, 2 => :dynamic_broker, 3 => :dynamic_default_broker, 4 => :static_broker,
                         5 => :default, 6 => :dynamic_broker_logger, 7 => :client_metrics, 8 => :group_config}.freeze
       CONFIG_RESOURCE_TYPES = {topic: 2, broker: 4}.freeze
+      # IncrementalAlterConfigs operations: SET writes a value, DELETE reverts the config to its default.
+      CONFIG_SET = 0
+      CONFIG_DELETE = 1
 
       # What Consumer::Group::Coordinator reads from its settings.
       CoordinatorSettings = Struct.new(:logger, :retry_backoff, :retry_backoff_max, :clock, :random)
@@ -71,7 +74,7 @@ module Async
         schema.amend :retry_backoff, doc: "first delay before the coordinator of a group is looked up again " \
           "(jittered, exponential up to retry_backoff_max)"
         schema.amend :metadata_wait, default: 30,
-          doc: "how long `create_topic` and `delete_topic` wait for the change to show in the metadata; the call then fails with the topic's own error"
+          doc: "how long `create_topic`, `delete_topic` and `create_partitions` wait for the change to show in the metadata; the call then fails with the topic's own error"
       end
       # The group errors that mean "the coordinator is not ready or has moved": look it up again and send once more.
       COORDINATOR_TROUBLE = Consumer::Group::Codes::COORDINATOR_TROUBLE
@@ -86,7 +89,7 @@ module Async
       # you mean" hint). `clock:`, `random:` and `logger:` are @api private test hooks.
       #
       # request_timeout::  seconds the broker may take to carry out one request (default 30)
-      # metadata_wait::    seconds `create_topic` and `delete_topic` wait for the change to show in the metadata
+      # metadata_wait::    seconds `create_topic`, `delete_topic` and `create_partitions` wait for the change to show in the metadata
       #                    (default 30); the call fails with the topic's own error when it does not
       def initialize(bootstrap_servers: nil, cluster: nil, **options)
         resolved = setup_cluster!("Admin", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
@@ -209,16 +212,7 @@ module Async
           raise ConfigError, "resource_type must be :topic or :broker (got #{resource_type.inspect})"
         end
         raise ConfigError, "keys must be an Array of config names" unless keys.nil? || keys.is_a?(Array)
-        snapshot = @cluster.refresh_metadata!(force: true)
-        if resource_type == :topic
-          validate_name!(resource_name)
-          node = snapshot.brokers.key?(snapshot.controller_id) ? snapshot.controller_id : snapshot.brokers.keys.first
-          name = resource_name
-        else
-          node = Integer(resource_name.to_s, exception: false) or
-            raise ConfigError, "a broker is named by its node id (got #{resource_name.inspect})"
-          name = node.to_s
-        end
+        node, name = config_target(resource_type, resource_name)
         version = @cluster.connection(node).version_for(Protocol::Messages::DescribeConfigsRequest)
         resource = Protocol::Messages::DescribeConfigsRequest::DescribeConfigsResource.new(resource_type: type,
           resource_name: name, configuration_keys: keys&.map(&:to_s))
@@ -231,6 +225,59 @@ module Async
           ConfigEntry.new(name: c.name, value: c.value, source: CONFIG_SOURCES.fetch(c.config_source, :unknown),
             read_only: c.read_only, sensitive: c.is_sensitive)
         end
+      end
+
+      # Raises the topic's error (Errors::InvalidPartitions when `count` is not above the current number,
+      # Errors::UnknownTopicOrPartition for a missing topic) and returns nil once the metadata shows the new count.
+      # `count` is the NEW TOTAL number of partitions (a topic can only grow). With `validate_only: true` the broker
+      # checks the request without changing anything and the call returns right after its answer.
+      def create_partitions(topic, count, validate_only: false)
+        check_open!
+        validate_name!(topic)
+        validate_count!(:count, count)
+        raise ConfigError, "validate_only must be true or false (got #{validate_only.inspect})" unless [true, false].include?(validate_only)
+
+        request = -> {
+          entry = Protocol::Messages::CreatePartitionsRequest::CreatePartitionsTopic.new(name: topic, count: count, assignments: nil)
+          Protocol::Messages::CreatePartitionsRequest.new(topics: [entry], timeout_ms: @request_timeout_ms, validate_only: validate_only)
+        }
+        result = with_controller {|node| @cluster.request(node, request.call, timeout: @request_timeout)}.results.find {|r| r.name == topic}
+        raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "CreatePartitions #{topic.inspect}: no answer for the topic") unless result
+        check_result(result, "CreatePartitions #{topic.inspect}")
+        wait_for_metadata(topic) {|info| info&.partitions && info.partitions.size >= count} unless validate_only
+        nil
+      end
+
+      # Changes configs of a topic (`:topic`, name) or a broker (`:broker`, node id) and returns nil. `set:` is a Hash
+      # of config => value (values are sent as strings), `delete:` an Array of configs to revert to their defaults;
+      # configs that are not named keep their value. Raises the resource's error (Errors::InvalidConfig for a
+      # config or value the broker refuses, Errors::UnknownTopicOrPartition for a missing topic); the broker applies
+      # all of the resource's changes or none. A broker's configs are changed on that broker.
+      def alter_configs(resource_type, resource_name, set: {}, delete: [])
+        check_open!
+        type = CONFIG_RESOURCE_TYPES.fetch(resource_type) do
+          raise ConfigError, "resource_type must be :topic or :broker (got #{resource_type.inspect})"
+        end
+        raise ConfigError, "set must be a Hash of config => value" unless set.is_a?(Hash)
+        raise ConfigError, "delete must be an Array of config names" unless delete.is_a?(Array)
+        set = set.to_h {|key, value| [config_name!(key), value.to_s]}
+        delete = delete.map {|key| config_name!(key)}.uniq
+        raise ConfigError, "nothing to change: give set: or delete:" if set.empty? && delete.empty?
+        both = set.keys & delete
+        raise ConfigError, "config named in both set: and delete: (#{both.join(", ")})" unless both.empty?
+
+        node, name = config_target(resource_type, resource_name)
+        alterable = Protocol::Messages::IncrementalAlterConfigsRequest::AlterableConfig
+        configs = set.map {|key, value| alterable.new(name: key, config_operation: CONFIG_SET, value: value)} +
+          delete.map {|key| alterable.new(name: key, config_operation: CONFIG_DELETE, value: nil)}
+        resource = Protocol::Messages::IncrementalAlterConfigsRequest::AlterConfigsResource.new(resource_type: type,
+          resource_name: name, configs: configs)
+        response = @cluster.request(node, Protocol::Messages::IncrementalAlterConfigsRequest.new(resources: [resource]),
+          timeout: @request_timeout)
+        result = response.responses.find {|r| r.resource_type == type && r.resource_name == name} or
+          raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "IncrementalAlterConfigs #{resource_type} #{name.inspect}: no answer")
+        check_result(result, "IncrementalAlterConfigs #{resource_type} #{name.inspect}")
+        nil
       end
 
       def close
@@ -257,6 +304,26 @@ module Async
 
       def validate_count!(what, value)
         raise ConfigError, "#{what} must be a positive Integer (got #{value.inspect})" unless value.is_a?(Integer) && value.positive?
+      end
+
+      def config_name!(key)
+        name = key.to_s
+        raise ConfigError, "a config name must be a non-empty String or Symbol (got #{key.inspect})" if name.empty?
+        name
+      end
+
+      # [node, resource name] a config call is sent to: a topic's configs from the controller (any broker when it is
+      # unknown), a broker's from that broker, which is named by its node id.
+      def config_target(resource_type, resource_name)
+        snapshot = @cluster.refresh_metadata!(force: true)
+        if resource_type == :topic
+          validate_name!(resource_name)
+          [snapshot.brokers.key?(snapshot.controller_id) ? snapshot.controller_id : snapshot.brokers.keys.first, resource_name]
+        else
+          node = Integer(resource_name.to_s, exception: false) or
+            raise ConfigError, "a broker is named by its node id (got #{resource_name.inspect})"
+          [node, node.to_s]
+        end
       end
 
       def validate_group!(group_id)
@@ -335,7 +402,7 @@ module Async
           snapshot = @cluster.refresh_metadata!(force: attempts > 1)
           node = snapshot.brokers.key?(snapshot.controller_id) ? snapshot.controller_id : snapshot.brokers.keys.first
           response = yield node
-          results = response.respond_to?(:topics) ? response.topics : response.responses
+          results = [:topics, :results, :responses].filter_map {|field| response.public_send(field) if response.respond_to?(field)}.first
           raise Errors.exception_for(Errors::Code::NOT_CONTROLLER, "node #{node}") if
             results.any? {|r| r.error_code == Errors::Code::NOT_CONTROLLER}
           response

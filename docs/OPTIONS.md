@@ -135,7 +135,7 @@ Test hooks (`@api private`): `logger`, `clock`, `random`.
 | `request_timeout` | 30 | seconds | request.timeout.ms | how long the broker may take to carry out one request |
 | `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay before the coordinator of a group is looked up again (jittered, exponential up to retry_backoff_max) |
 | `retry_backoff_max` | 1.0 | seconds | retry.backoff.max.ms | largest delay between retries |
-| `metadata_wait` | 30 | seconds |  | how long `create_topic` and `delete_topic` wait for the change to show in the metadata; the call then fails with the topic's own error |
+| `metadata_wait` | 30 | seconds |  | how long `create_topic`, `delete_topic` and `create_partitions` wait for the change to show in the metadata; the call then fails with the topic's own error |
 
 Test hooks (`@api private`): `clock`, `random`, `logger`.
 
