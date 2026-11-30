@@ -72,6 +72,16 @@ def class_tally
   tally
 end
 
+# Live (not finished) Async::Task instances by annotation: the diff of two of these says which component's fibers pile up.
+def task_tally
+  tally = Hash.new(0)
+  ObjectSpace.each_object(Async::Task) do |task|
+    next if task.finished?
+    tally[task.annotation.to_s.gsub(/\d+(\.\d+)?/, "N")[0, 60]] += 1
+  end
+  tally
+end
+
 def sample(at, counters)
   GC.start(full_mark: true, immediate_sweep: true)
   stat = GC.stat
@@ -82,7 +92,7 @@ def sample(at, counters)
   }
   KEY_CLASSES.each {|column, name| row[column] = tally[name]}
   row.merge!(counters.transform_keys(&:to_s))
-  [row, tally]
+  [row, tally, task_tally]
 end
 
 # ---- connection cutting -----------------------------------------------------------------------------------------
@@ -247,8 +257,7 @@ end
 # ---- run ---------------------------------------------------------------------------------------------------------
 
 samples = []
-first_tally = nil
-last_tally = nil
+first_tally = last_tally = first_tasks = last_tasks = nil
 
 Sync do |task|
   admin = Async::Kafka::Admin.new(**client_options)
@@ -269,10 +278,11 @@ Sync do |task|
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   loop do
     elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-    row, tally = sample(elapsed, COUNTERS.merge(cut: FACTORY.cut))
+    row, tally, tasks = sample(elapsed, COUNTERS.merge(cut: FACTORY.cut))
     samples << row
-    first_tally = tally if first_tally.nil? && elapsed >= WARMUP
+    first_tally, first_tasks = tally, tasks if first_tally.nil? && elapsed >= WARMUP
     last_tally = tally
+    last_tasks = tasks
     log row.slice("t", "rss_kb", "heap_live_slots", "fds", "connections", "tasks", "batches", "buffers").map {|k, v| "#{k}=#{v}"}.join(" ") +
       " produced=#{COUNTERS[:produced]} delivered=#{COUNTERS[:delivered]} processed=#{COUNTERS[:processed]} errors=#{COUNTERS[:errors]}"
     break if elapsed >= DURATION
@@ -314,6 +324,12 @@ if first_tally && last_tally
   diff.sort_by {|_, d| -d.abs}.first(15).each {|name, d| puts format("  %-60s %+d", name, d)}
   kafka = diff.select {|name, _| name.start_with?("Async::Kafka")}.sort_by {|_, d| -d.abs}.first(10)
   puts "Async::Kafka classes: " + (kafka.empty? ? "no change" : kafka.map {|n, d| "#{n.delete_prefix("Async::Kafka::")} #{format("%+d", d)}"}.join(", "))
+end
+
+if first_tasks && last_tasks
+  task_diff = (first_tasks.keys | last_tasks.keys).map {|name| [name, last_tasks[name] - first_tasks[name]]}.reject {|_, d| d.zero?}
+  puts "live Async::Task by annotation, first -> last post-warm-up sample: " +
+    (task_diff.empty? ? "no change" : task_diff.sort_by {|_, d| -d.abs}.first(10).map {|n, d| "#{n.inspect} #{format("%+d", d)}"}.join(", "))
 end
 
 failed = verdicts.reject(&:ok)
