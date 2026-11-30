@@ -67,6 +67,7 @@ Using it:
 - [Consumer](docs/consumer.md): poll records yourself and manage partitions and offsets by hand.
 - [Consumer groups](docs/consumer-groups.md): share a topic between several consumers and commit offsets.
 - [Processing](docs/processing.md): handle messages with a block, with ordering, concurrency and error handling.
+- [Testing your handlers](docs/processing.md#testing-your-handlers): test a handler or a whole processor without a broker (`async/kafka/testing`, experimental).
 - [Admin](docs/admin.md): create, list and delete topics, inspect and delete consumer groups, add partitions, read and change configs from Ruby.
 
 Operating it:
