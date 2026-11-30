@@ -207,6 +207,11 @@ module Async
       end
       private_constant :Lane
 
+      # What the processor calls on its consumer: a Consumer, or a double such as Testing::Consumer, must have these.
+      PROCESSOR_CONSUMER_API = %i[subscribe poll commit pause resume keepalive! buffered_besides? fetched_lag close
+        group_state auto_commit? max_poll_interval rebalance_timeout].freeze
+      private_constant :PROCESSOR_CONSUMER_API
+
       attr_reader :consumer, :failure, :commit_mode, :ordering
 
       # `topics` (names or Regexps, see Consumer#subscribe) are subscribed by `run`. Options not listed in OPTIONS (bootstrap_servers:, group_id:, client_id:,
@@ -341,7 +346,9 @@ module Async
       def build_consumer(consumer, options, runtime_options)
         if consumer
           raise ConfigError, "pass either consumer: or consumer options, not both (got #{options.keys.inspect})" unless options.empty?
-          raise ConfigError, "consumer must be an Async::Kafka::Consumer" unless consumer.is_a?(Consumer)
+          unless consumer.is_a?(Consumer) || (PROCESSOR_CONSUMER_API - consumer.methods).empty?
+            raise ConfigError, "consumer must be an Async::Kafka::Consumer (or an Async::Kafka::Testing::Consumer)"
+          end
           raise ConfigError, "the consumer needs a group_id" if consumer.group_state.nil?
           if consumer.auto_commit?
             raise ConfigError, "the processor commits offsets itself: create the consumer with enable_auto_commit: false"
