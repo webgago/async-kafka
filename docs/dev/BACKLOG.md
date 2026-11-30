@@ -53,9 +53,9 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-37 | Admin: everything beyond create/list/delete topic | NOT BUILT | Admin |
 | B-38 | Admin is outside `ClientLifecycle`, `Options` and `KAFKA_BOOTSTRAP_SERVERS` | PARTIAL | Admin |
 | B-39 | Java option-name accuracy notes in the option schemas | PARTIAL | Docs |
-| B-40 | Examples, security suite and restart suite are not run by CI | KNOWN LIMIT | Tooling/Environment |
+| B-40 | Examples, security suite and restart suite are not run by CI | PARTIAL | Tooling/Environment |
 | B-41 | async-runner 0.2.0 is GitHub-only; no `--commit` CLI flag | KNOWN LIMIT | Tooling/Environment |
-| B-42 | The examples broker is unsuitable for the group integration tests | KNOWN LIMIT | Tooling/Environment |
+| B-42 | The examples broker is unsuitable for the group integration tests | PARTIAL | Tooling/Environment |
 | B-43 | Kafka 3.x was never exercised | UNVERIFIED | Compatibility |
 | B-44 | Snappy Xerial framing and the lz4 gem choice | UNVERIFIED | Compatibility |
 | B-45 | Default `group.version` for KIP-848 on 4.0 brokers | UNVERIFIED | Compatibility |
@@ -533,11 +533,15 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-40. Examples, security suite and restart suite are not run by CI
 
-- **Status:** KNOWN LIMIT
+- **Status:** PARTIAL
 - **What:** CI runs `bundle exec sus` for every push and pull request, and `rake test:integration` on pushes to `main`
   (Ruby 3.3 and 3.4). It does not run `rake test:integration:security`, `rake test:integration:restart` or any script in
   `examples/` (eight numbered scripts, `consume.rb`, `consume_standalone.rb`); the examples were never run against a
   broker as part of an automated check.
+- **Update:** branch `ci-suites` adds the jobs `examples` (new `rake test:integration:examples`, the examples compose
+  file), `security` (`security/up.sh`, `rake test:integration:security`) and `restart` (`rake test:integration:restart`)
+  to `.github/workflows/test.yaml`, on pushes to `main` and manual dispatch, one runner each. Status PARTIAL until they
+  have run green once in CI: they were written and checked by reading only (the YAML parses; nothing was executed).
 - **Evidence:** `.github/workflows/test.yaml:10-21,23-61`; `Rakefile:13,30,39`; `examples/README.md:23-34`.
 - **Origin:** the 2026-11 handoff (sections 5.2 and 5.6).
 - **Known / not known:** Not known: whether all examples still run against 4.0.0 after PRs #20 to #34 (they use `Admin`,
@@ -558,11 +562,14 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-42. The examples broker is unsuitable for the group integration tests
 
-- **Status:** KNOWN LIMIT
+- **Status:** PARTIAL
 - **What:** A broker started from `examples/docker-compose.yml` lacks `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000`, so
   the dead-member test in `consumer_groups.rb` and the two crash tests in `processing.rb` (session timeouts of 3 to
   4 s) fail with `INVALID_SESSION_TIMEOUT`. The root `docker-compose.yml` is the one the tests need.
-- **Evidence:** `docker-compose.yml:21-22`, `examples/docker-compose.yml` (no such setting),
+- **Update:** the file is fixed (a broker created from the old file still fails until recreated): `examples/docker-compose.yml` now sets `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS: 1000` (the examples use
+  a 10 s session timeout, so it changes nothing for them); `docs/TESTING.md` and STATUS section 5 say so. A broker
+  created from the old file must be recreated.
+- **Evidence:** `docker-compose.yml:21-22`, `examples/docker-compose.yml` (no such setting before the fix),
   `test/integration/consumer_groups.rb:385`, `docs/TESTING.md:34-36`.
 - **Origin:** investigation of 2026-11 (INVESTIGATIONS section 3).
 - **Known / not known:** Known and verified with a temporary broker. Not known: the full pass totals on the misconfigured

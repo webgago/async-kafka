@@ -145,15 +145,16 @@ docker compose down -v
 | For | the integration tests | the examples |
 | Project name | none (taken from the directory) | `name: async-kafka-examples` |
 | Port | `9092:9092` | `127.0.0.1:${KAFKA_PORT:-9092}` |
-| `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS` | `1000` (line 22) | not set (Kafka 4.0 default 6000) |
+| `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS` | `1000` (line 22) | `1000` (B-42 fix) |
 | `KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS` | `0` | `0` |
 | `KAFKA_NUM_PARTITIONS` | not set | `3` |
 | Healthcheck | none | yes |
 | Container for `docker exec` | `docker compose ps -q kafka` | `async-kafka-examples-kafka-1` (rake does not auto-discover it) |
 
-Do not run the consumer-group and processing integration tests against a broker started from the examples file: the
-dead-member test in `test/integration/consumer_groups.rb` and the two crash tests in `test/integration/processing.rb`
-use session timeouts of 3 to 4 s, which that broker rejects with `INVALID_SESSION_TIMEOUT` (code 26). Details, the
+The examples file now sets the minimum session timeout too (B-42), so the group and processing integration tests also
+work against it (pass `KAFKA_CONTAINER=async-kafka-examples-kafka-1`). A broker started from an older copy of the file
+rejects the dead-member test in `test/integration/consumer_groups.rb` and the two crash tests in
+`test/integration/processing.rb` (session timeouts of 3 to 4 s) with `INVALID_SESSION_TIMEOUT` (code 26): recreate it. Details, the
 verification and the fix in [`INVESTIGATIONS.md`](INVESTIGATIONS.md#3-shared-local-broker-configuration).
 
 ### CI
@@ -161,8 +162,10 @@ verification and the fix in [`INVESTIGATIONS.md`](INVESTIGATIONS.md#3-shared-loc
 `.github/workflows/test.yaml`: the `test` job runs `bundle exec sus` on Ruby 3.3 and 3.4 for every push to `main`,
 every pull request and manual dispatch. The `integration` job runs only on pushes to `main` and manual dispatch
 (Ruby 3.3 and 3.4, `BUNDLE_WITH=runner`, `LANG=C.UTF-8`): it starts the root compose broker, waits up to 90 s for it and
-runs `KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration`. The security and restart
-suites and the examples are not run by CI. The results of CI runs are not visible from the repository.
+runs `KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec rake test:integration`. The `examples`, `security` and `restart` jobs
+(same triggers as `integration`, one runner each) run `rake test:integration:examples` against the examples compose
+file, `test/integration/security/up.sh` plus `rake test:integration:security`, and `rake test:integration:restart`
+(B-40; first run of these jobs not yet seen). The results of CI runs are not visible from the repository.
 
 ### Environment variables
 
