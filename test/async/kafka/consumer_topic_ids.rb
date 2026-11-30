@@ -28,7 +28,7 @@ describe "Async::Kafka::Consumer Fetch by topic id (KIP-516)" do
     end
   end
 
-  it "follows a topic that was deleted and created again: refreshes the metadata and asks with the new id" do
+  it "follows a topic that was deleted and created again: refreshes the metadata, asks with the new id and starts over" do
     ct_run(topics: {"t" => 1}) do |consumer, broker|
       tids_append(ct_log(broker), %w[a b c])
       consumer.assign([TIDS_TP["t", 0]])
@@ -38,11 +38,38 @@ describe "Async::Kafka::Consumer Fetch by topic id (KIP-516)" do
       new_id = broker.directory.topic_id("t")
       expect(new_id).not.to be == old_id
       tids_append(ct_log(broker), %w[v0 v1 v2 v3 v4])
-      expect(ct_values(ct_collect(consumer, 2))).to be == %w[v3 v4]
+      # The position (3) belonged to the old topic: the new one is read from its start, none of it skipped.
+      expect(ct_values(ct_collect(consumer, 5))).to be == %w[v0 v1 v2 v3 v4]
       expect(ct_until {tids_requested(broker).last.last == new_id}).to be == true
       # the old id is tried a bounded number of times, then dropped
       after = tids_requested(broker).drop_while {|r| r.last != new_id}
       expect(after.map(&:last).uniq).to be == [new_id]
+    end
+  end
+
+  it "starts a recreated topic over even when it is shorter than the old position (not a log truncation)" do
+    ct_run(topics: {"t" => 1}) do |consumer, broker|
+      tids_append(ct_log(broker), %w[a b c d e])
+      consumer.assign([TIDS_TP["t", 0]])
+      expect(ct_values(ct_collect(consumer, 5))).to be == %w[a b c d e]
+      broker.directory.recreate_topic("t")
+      tids_append(ct_log(broker), %w[v0 v1])
+      expect(ct_values(ct_collect(consumer, 2))).to be == %w[v0 v1]
+      expect(consumer.position(TIDS_TP["t", 0])).to be == 2
+    end
+  end
+
+  it "raises LogTruncationError for a recreated topic with auto_offset_reset :none" do
+    ct_run(topics: {"t" => 1}, auto_offset_reset: :none) do |consumer, broker|
+      tids_append(ct_log(broker), %w[a b c])
+      consumer.assign([TIDS_TP["t", 0]])
+      consumer.seek(TIDS_TP["t", 0], 0)
+      expect(ct_values(ct_collect(consumer, 3))).to be == %w[a b c]
+      broker.directory.recreate_topic("t")
+      tids_append(ct_log(broker), %w[v0 v1 v2 v3])
+      error = ct_outcome {ct_collect(consumer, 1)}
+      expect(error).to be_a(CK::LogTruncationError)
+      expect(error.message).to be(:include?, "created again")
     end
   end
 
