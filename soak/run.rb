@@ -117,7 +117,10 @@ end
 
 # ---- the workload -----------------------------------------------------------------------------------------------
 
-COUNTERS = Hash.new(0)
+# Every counter exists from the start, so the first sample (and the CSV header taken from it) has all the columns.
+COUNTER_NAMES = %i[produced delivered failed processed member_consumed handler_errors errors topics_created topics_deleted
+  members_joined members_left admin_calls admin_opened storms].freeze
+COUNTERS = Hash.new(0).merge!(COUNTER_NAMES.to_h {|name| [name, 0]})
 FACTORY = CuttingFactory.new
 
 def client_options = {bootstrap_servers: BOOTSTRAP, socket_factory: FACTORY}
@@ -314,8 +317,14 @@ if first_tally && last_tally
 end
 
 failed = verdicts.reject(&:ok)
-if COUNTERS[:delivered].zero? || COUNTERS[:processed].zero?
-  warn "soak: FAIL: the workload did not run (delivered=#{COUNTERS[:delivered]} processed=#{COUNTERS[:processed]})"
+# The workload must keep making progress through the measured window (a stalled client would look leak-free):
+# each of these counters has to grow between the start of the last quarter of the window and its end. A broker
+# outage is shorter than a quarter of the window.
+stalled = %w[delivered processed member_consumed].select do |counter|
+  window.last[counter] <= window[[window.size - [window.size / 4, 1].max - 1, 0].max][counter]
+end
+if COUNTERS[:delivered].zero? || COUNTERS[:processed].zero? || stalled.any?
+  warn "soak: FAIL: the workload stalled (delivered=#{COUNTERS[:delivered]} processed=#{COUNTERS[:processed]}; no progress in the last quarter of the window: #{stalled.join(", ").then {|names| names.empty? ? "-" : names}})"
   exit 1 unless ENV["SOAK_NO_FAIL"] == "1"
 end
 if failed.any?
