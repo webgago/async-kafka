@@ -7,12 +7,10 @@ at version 0.2.0 (`07c3069`) and updated for the changes merged since (PRs #37 t
 
 ## 1. Release state
 
-- `Async::Kafka::VERSION` is `0.2.0` (`lib/async/kafka/version.rb:4`).
-- `CHANGELOG.md` heads the section "0.2.0 (not yet released)" and says that 0.0.1 and 0.1.0 were never published, so
-  0.2.0 is meant to be the first release. Its "Unreleased" section lists the changes of PRs #37 to #78 (PR #70, the
-  release preparation that turns it into 0.3.0, was still open when this was updated). There is no git tag in the checkout this
-  file was written from, and nothing in the repository shows that a gem was pushed to RubyGems: treat 0.2.0 as
-  prepared, not published.
+- `Async::Kafka::VERSION` is `0.3.0` (`lib/async/kafka/version.rb:4`). **0.3.0 prepared, not published.**
+- `CHANGELOG.md` heads the section "0.3.0 (release date to be set when published)" with an empty "Unreleased" section
+  above it, which now holds the changes of PRs #37 to #79. It says that 0.0.1, 0.1.0 and 0.2.0 were never published, so 0.3.0 is meant to be the first release.
+  There is no git tag and RubyGems has no `async-kafka` (checked 2026-11-30): nothing was ever pushed.
 - `async-kafka.gemspec`: Ruby `>= 3.3`, one runtime dependency (`async ~> 2.46`), development dependencies `rake` and
   `sus`, `rubygems_mfa_required`. The gem ships `lib/**`, `README.md`, `CHANGELOG.md`, `LICENSE`, `NOTICE` and
   `LICENSES/Apache-2.0.txt` (not `docs/`, `examples/` or `test/`).
