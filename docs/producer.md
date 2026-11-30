@@ -111,8 +111,8 @@ depend on. Add the one you use to your Gemfile:
 
 The gem is loaded the first time the codec is used. If it is missing, `Producer.open` raises `ConfigError` that names
 the gem. To use another implementation, register it for the same id with `Async::Kafka::Compression.register` (see
-[Internals](INTERNALS.md#record-batches)). These codecs were checked with unit tests and the Kafka source, not against a
-real broker yet; see `docs/dev/BACKLOG.md` B-07 and B-44.
+[Internals](INTERNALS.md#record-batches)). These codecs were checked against a real Kafka 4.0.0 broker and the Java tools, in both
+directions (B-07, B-44 in `docs/dev/BACKLOG.md`).
 
 Without idempotence at most one request per partition is in flight. With idempotence up to `max_in_flight` (5)
 are. A retried batch is resent byte for byte, with the same producer id, epoch and sequence, before any later batch.

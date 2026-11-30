@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Deterministic repro of the acks=0 loss with the in-process fake broker (docs/dev/INVESTIGATIONS.md, section 2;
+# Deterministic repro of the acks=0 loss with the in-process fake broker (docs/dev/INVESTIGATIONS.md, section 1;
 # backlog B-11). No real broker, no Docker.
 #
 # A real Kafka broker that fails a Produce with acks=0 (for example NOT_LEADER_OR_FOLLOWER right after the topic was

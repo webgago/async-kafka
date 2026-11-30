@@ -74,7 +74,7 @@ module Async
 
       OffsetAndTimestamp = Offsets::OffsetAndTimestamp
 
-      # @api private -- for the group coordinator of milestone 6b (assign/revoke hooks, committable offsets).
+      # @api private -- for the group coordinator (assign/revoke hooks, committable offsets).
       attr_reader :fetcher, :cluster, :coordinator, :committer, :member
 
       # Either `bootstrap_servers:` ("host:port,host:port" or an Array) or an existing `cluster:` (which the

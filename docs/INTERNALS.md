@@ -41,8 +41,8 @@ Async::Kafka::RecordBatch.decode_all(fetch_records_bytes) # => {batches: [...], 
 
 The snappy codec reads and writes the Xerial `SnappyOutputStream` framing that Kafka's Java client uses (a
 `0x82 "SNAPPY" 0x00` header with two version words, then blocks that each carry a 4-byte big-endian length), not a bare
-snappy block. It is checked against the documented format and the Kafka and snappy-java sources, not against a payload
-captured from a broker (B-44). The lz4 codec reads and writes the standard LZ4 frame, as Kafka's `Lz4BlockOutputStream`
+snappy block. It is checked against the documented format and the Kafka and snappy-java sources, and against a real Kafka 4.0.0
+broker and the Java tools in both directions (B-44). The lz4 codec reads and writes the standard LZ4 frame, as Kafka's `Lz4BlockOutputStream`
 does.
 
 `decode_all` skips a trailing truncated batch (`partial: true`), raises `Protocol::CorruptBatchError` on a CRC

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Instrumented variant of acks0.rb (docs/dev/INVESTIGATIONS.md, section 2; backlog B-11).
+# Instrumented variant of acks0.rb (docs/dev/INVESTIGATIONS.md, section 1; backlog B-11).
 #
 # Wraps Producer::Sender#acknowledge_unconfirmed to count the records the sender considered delivered at the moment
 # of `close`, and after the close polls the broker's end offsets at 0, 0.5, 1.5, 3, 6 and 10 s. It tells apart

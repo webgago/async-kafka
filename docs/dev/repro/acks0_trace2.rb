@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Event tracer for the acks=0 loss (docs/dev/INVESTIGATIONS.md, section 2; backlog B-11).
+# Event tracer for the acks=0 loss (docs/dev/INVESTIGATIONS.md, section 1; backlog B-11).
 #
 # Logs, per iteration, the connection lifecycle (every Connection#terminate, every Produce write) and every batch
 # the sender considers delivered (Producer::Sender#acknowledge_unconfirmed), with milliseconds since start. On a
