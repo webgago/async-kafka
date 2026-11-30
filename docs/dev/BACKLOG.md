@@ -301,8 +301,7 @@ The other 29 ids (B-01, B-02, ...) are in [Done](#done).
   `admin/delegation_tokens.rb`, `versions.rb` (the four delegation-token APIs), `docs/SECURITY.md` ("Certificate
   reload", "Delegation tokens", "Not supported"); tests `test/async/kafka/security_tls_reload.rb`,
   `security_delegation_tokens.rb` and `test/integration/security.rb`.
-- **Known / not known:** Not verified: certificate rotation against a real broker with a real CA. Not changed here:
-  line 35 of `docs/SECURITY.md` still says delegation tokens are not supported.
+- **Known / not known:** Not verified: certificate rotation against a real broker with a real CA.
 - **Repro:** `bundle exec sus test/async/kafka/security_tls_reload.rb test/async/kafka/security_delegation_tokens.rb`.
 
 ## Admin
