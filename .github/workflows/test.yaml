@@ -6,6 +6,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A newer run for the same pull request (or the same branch, for manual dispatches) cancels the older one, so
+# superseded commits do not hold the runner queue. Pushes to main are never cancelled: each gets its own group (by
+# commit), because a group keeps only one pending run even without cancel-in-progress, so every merge gets a full run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
