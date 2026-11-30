@@ -30,6 +30,10 @@ not published yet; fold them into it when it is.
 - **Gzip decoding returns every concatenated member** (before, all but the first were silently dropped) and **rejects a
   corrupt trailing member**: trailing bytes that start with the gzip magic number but are not a valid member raise
   `Protocol::DecodeError`. Other trailing bytes are still ignored.
+- **A consumer resets its position when a topic is deleted and created again** under the same name (its topic id
+  changes): the position is resolved again with `auto_offset_reset`, or, with `:none`, the partition raises
+  `LogTruncationError`. Before, the old position was kept: a shorter new log was taken for a truncation and skipped to
+  its end, a longer one silently lost its first records (PR #94).
 
 ### Added
 
@@ -45,7 +49,7 @@ not published yet; fold them into it when it is.
 - **Admin retry budget** (PR #84): the `api_timeout` option (default 60 s) and a per-call `timeout:`. Backlog B-51.
 - **Fetch sessions** (PR #89): `consumer/fetch_session.rb` and the `fetch_sessions` option (default true), KIP-227. A
   Fetch of 1000 partitions encodes to 33048 bytes in full and 29 bytes incrementally. Epoch wrap and closing the session
-  of a busy lane were not tested end to end; a cluster test is in progress and not part of this release. Backlog B-01.
+  of a busy lane were not tested end to end; cluster tests (PR #94) run sessions across a leader change on three brokers. Backlog B-01.
 - **Fetch v13 topic ids** (PR #83), with UNKNOWN_TOPIC_ID and INCONSISTENT_TOPIC_ID refreshing the metadata. Produce
   stays at v12 (topic ids in Produce are v13, Kafka 4.1). Backlog B-04.
 - **Leader hints in Fetch answers** (PR #85): the consumer follows `current_leader`. No real broker was seen sending it.

@@ -177,8 +177,9 @@ file, `test/integration/security/up.sh` plus `rake test:integration:security`, a
 `test/integration/cluster/docker-compose.yml` and runs `rake test:integration:cluster`: `producer_leader_change.rb`,
 `follower_fetching.rb`, `log_truncation.rb` and `transaction_coordinator_failover.rb`, which stop and start the broker
 containers (B-14, B-03, B-02, B-12); it is a matrix over Kafka 4.0.0 and 4.4.0 since PR #88. Kafka 4.4's command-line tools
-print "Option ... is deprecated" lines, which the test that parses their output filters out. A cluster test of fetch
-sessions (B-01) is in progress on a separate branch, `fetch-session-cluster-test`, and is not part of `main`. The results of CI runs are not visible from the repository.
+print "Option ... is deprecated" lines, which the test that parses their output filters out. PR #94 added
+`fetch_session_leader_change.rb` (fetch sessions across a leader stop and kill) and `topic_id_recreate.rb` (a
+topic deleted and created again under its name, with and without sessions, assigned and subscribed). The results of CI runs are not visible from the repository.
 
 ### Environment variables
 
@@ -277,7 +278,7 @@ behaviour, not open tasks; the entries that could become work are also in `BACKL
   OffsetCommit and OffsetFetch are negotiated up to v9 for every consumer since PR #77 (the classic path is otherwise
   unchanged).
 - Fetch sessions (B-01, PR #89) have unit tests (fake broker); epoch wrap and the closing of a
-  session for a busy lane were not tested end to end, and a cluster test is pending on a separate branch. The encoded
+  session for a busy lane were not tested end to end, and the cluster tests of PR #94 run sessions across a leader change. The encoded
   size of a Fetch for 1000 partitions is 33048 B full and 29 B incremental (encoding only, not a throughput
   measurement). Certificate reload and delegation tokens (B-34) were tested by unit tests and the security integration test,
   not by a rotation against a real broker with a real CA.
