@@ -61,6 +61,38 @@ module Async
           topic_fetched_at: topic_fetched_at.merge(update.topic_fetched_at).freeze)
       end
 
+      # KIP-320: a Metadata answer can come from a broker that has not caught up (it may still name the previous
+      # leader). A partition whose leader epoch in this snapshot is OLDER than the one in `previous` (nil: nothing
+      # cached) keeps the entry of `previous`, so the cache never goes back to a stale leader (like the Java
+      # client's Metadata cache). A partition without an epoch (-1: old broker, or no leader known) is taken as it
+      # is, and so is every partition of a topic that now has another topic id (deleted and created again: its epochs
+      # start over) or an error. Returns self when nothing had to be kept; a kept leader that this snapshot's
+      # broker list lacks is added to the list. The topics in `except` are taken as they are (see
+      # Cluster#forget_leader_epochs: on brokers without topic ids a re-created topic cannot be told apart).
+      def without_epoch_regressions(previous, except: nil)
+        return self if previous.nil?
+        known = nil
+        kept = topics.to_h do |name, topic|
+          old = previous.topics[name]
+          next [name, topic] if except&.include?(name)
+          next [name, topic] unless old && old.topic_id == topic.topic_id && topic.error_code.zero?
+          changed = false
+          partitions = topic.partitions.map do |part|
+            before = old.partition(part.partition)
+            next part unless before && part.leader_epoch >= 0 && before.leader_epoch > part.leader_epoch
+            changed = true
+            if before.leader? && !brokers.key?(before.leader) && previous.brokers.key?(before.leader)
+              known ||= brokers.dup
+              known[before.leader] = previous.brokers[before.leader]
+            end
+            before
+          end
+          [name, changed ? topic.with(partitions: partitions.freeze) : topic]
+        end
+        return self if kept.all? {|name, topic| topic.equal?(topics[name])}
+        with(topics: kept.freeze, brokers: (known || brokers).freeze)
+      end
+
       # A snapshot where the partition is led by `leader` at `leader_epoch` and `brokers` (an Array of Broker) that
       # the snapshot did not know are added (known ones are kept as they are). Returns self when there is nothing to
       # change: the partition is unknown, the epoch is not newer than the one in the snapshot, or the leader is

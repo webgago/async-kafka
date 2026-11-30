@@ -92,7 +92,7 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`
 | `heartbeat_interval` | 3 | seconds | heartbeat.interval.ms | seconds between heartbeats; must be below session_timeout |
 | `rebalance_timeout` | 300 | seconds | max.poll.interval.ms (for this purpose) | most seconds the member may take after a rebalance started to finish its on_revoked callback and rejoin; also bounds every callback |
 | `max_poll_interval` | rebalance_timeout | seconds or nil | max.poll.interval.ms | seconds without any `poll` call after which the member leaves the group on its own (nil or false turns it off) |
-| `partition_assignors` | [:range, :roundrobin] | :range, :roundrobin, :sticky or objects | partition.assignment.strategy | in order of preference (see Consumer::Assignors) |
+| `partition_assignors` | [:range, :roundrobin] | :range, :roundrobin, :sticky, :cooperative_sticky or objects | partition.assignment.strategy | in order of preference (see Consumer::Assignors) |
 | `enable_auto_commit` | true | true/false | enable.auto.commit | commit the delivered positions every auto_commit_interval, before every rebalance and on close |
 | `auto_commit_interval` | 5 | seconds | auto.commit.interval.ms | see enable_auto_commit |
 | `leave_on_close` | true; false for a static member | true/false | internal.leave.group.on.close (internal, undocumented in Java) | send LeaveGroup on close |

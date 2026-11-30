@@ -319,7 +319,7 @@ describe "Async::Kafka::Producer::Sender acknowledgements" do
     identity = Async::Kafka::Producer::Idempotence.new(true).tap {|i| i.install(7, 0)}
     resets = []
     config = Async::Kafka::Producer::Config.build(**sender_config_options, clock: -> {now[0]})
-    identity.define_singleton_method(:reset!) {|error| resets << error}
+    identity.define_singleton_method(:reset!) {|error, bump: false| resets << error}
     context = Async::Kafka::Producer::Sender::Context.new(config: config, accumulator: accumulator,
       idempotence: identity, cluster: nil, owner: nil, on_refresh: ->(*, **) {}, on_fatal: ->(_error) {},
       wake: -> {}, timeout_error: ->(_batch) {})

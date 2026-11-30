@@ -232,10 +232,14 @@ module Async
           return unless @state == :in_transaction || @state == :committing
           case error
           when ProducerFatalError, ClosedError, TransactionAbortedError, TransactionAbortableError then nil
-          when KafkaError then classify_failure(error)
+          when KafkaError
+            # A record the broker rejected (INVALID_RECORD, MESSAGE_TOO_LARGE, ...) only invalidates its transaction.
+            fatal_for_batch?(error) ? classify_failure(error) : abortable!(error)
           else abortable!(error)
           end
         end
+
+        FATAL_BATCH_CODES = (FENCED_CODES + [Code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED, Code::CLUSTER_AUTHORIZATION_FAILED]).freeze
 
         # The producer's sequence numbers can no longer be trusted (a batch of unknown outcome failed, the broker
         # lost the producer id, ...): the transaction has to be aborted and the epoch bumped to start over.
@@ -288,6 +292,8 @@ module Async
           else ""
           end
         end
+
+        def fatal_for_batch?(error) = FATAL_BATCH_CODES.include?(error.code)
 
         def adding? = @state == :in_transaction || @state == :committing
 
@@ -353,7 +359,7 @@ module Async
           Retry.until_deadline(deadline, backoff: @config.backoff, classify: Retry::TRANSIENT, clock: @config.clock,
             timeout: ->(last) {timeout_error(what, last)}) do
             coordinator.ensure!(deadline: remaining(deadline))
-            response = coordinator.request(build.call, timeout: @config.request_timeout)
+            response = coordinator.request(build.call, timeout: @config.request_timeout, budget: remaining(deadline))
             code = code_of.call(response)
             unless code.zero?
               coordinator.error_seen(code)

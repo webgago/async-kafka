@@ -34,6 +34,10 @@ module Async
         attr_accessor :serial, :gap, :attempts, :retry_at, :last_error, :sent_at, :encoded, :producer_id,
           :producer_epoch, :base_sequence,
           :await_epoch
+        # Whether an attempt *before the latest one* had started writing the batch to a broker (set when a failed
+        # attempt is retried): that earlier attempt may have stored it, which the latest attempt having been
+        # rejected cannot rule out. See Sender#out_of_order.
+        attr_accessor :written_before
         # The metadata round (MetadataTracker epoch) a failed attempt asked for: the batch is not sent again before it
         # has completed (nil: not waiting).
         # Set once a Produce request holding this batch started to be written: from then on the broker may have
@@ -78,7 +82,7 @@ module Async
         end
 
         def drop_encoding!
-          @encoded = @producer_id = @producer_epoch = @base_sequence = @written = nil
+          @encoded = @producer_id = @producer_epoch = @base_sequence = @written = @written_before = nil
         end
       end
     end

@@ -119,7 +119,7 @@ module Async
       #                             also bounds every callback
       # max_poll_interval::         seconds without any `poll` call after which the member leaves the group on its own
       #                             (default: rebalance_timeout; nil turns it off)
-      # partition_assignors::       :range, :roundrobin, :sticky or objects with #name and #assign, in order of preference
+      # partition_assignors::       :range, :roundrobin, :sticky, :cooperative_sticky or objects with #name and #assign, in order of preference
       #                             (see Consumer::Assignors)
       # enable_auto_commit, auto_commit_interval::  see above
       # leave_on_close::            send LeaveGroup on close (default: true, false for static members)

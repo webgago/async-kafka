@@ -9,6 +9,7 @@ require "json"
 require "async/kafka"
 
 require_relative "support"
+require_relative "../async/kafka/fake_token_endpoint"
 
 if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
   IS_DIR = ENV.fetch("KAFKA_SECURITY_DIR")
@@ -225,6 +226,24 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
           expect(error.message).to be(:include?, "OAUTHBEARER")
           cluster.close
         end
+      end
+    end
+
+    it "OAUTHBEARER with the OAuth client-credentials provider against a local token endpoint (token cached across connections, authzid)" do
+      issued = ->(_request, _count) {[200, {access_token: IS_JWT.call("alice"), token_type: "Bearer", expires_in: 3600}]}
+      FakeTokenEndpoint.run(issued) do |endpoint|
+        provider = IT::Security::OAuth::ClientCredentials.new(token_endpoint_url: endpoint.url, client_id: "alice", client_secret: "m8-client-secret")
+        [nil, "alice"].each do |authzid|
+          Sync do
+            sasl = {mechanism: :oauthbearer, token: provider}
+            sasl[:authzid] = authzid if authzid
+            cluster = IT::Cluster.new(bootstrap_servers: is_bootstrap(:sasl_plaintext), security_protocol: :sasl_plaintext,
+              sasl: sasl, connect_timeout: 5)
+            expect(cluster.metadata).not.to be == nil
+            cluster.close
+          end
+        end
+        expect(endpoint.requests.size).to be == 1
       end
     end
 

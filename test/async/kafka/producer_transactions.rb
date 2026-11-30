@@ -455,6 +455,31 @@ describe "Async::Kafka::Producer transactions" do
     end
   end
 
+  with "review fixes" do
+    it "bounds a coordinator request by the call's timeout" do
+      tx_run do |producer, broker|
+        broker.on(22) {FakeBroker::Hang.new}
+        started = pt_now
+        expect(pt_outcome {producer.init_transactions(timeout: 0.3)}).to be_a(PK::WaitTimeoutError)
+        expect(pt_now - started).to be < 0.9
+      end
+    end
+
+    it "only makes the transaction abortable when the broker rejects a record (INVALID_RECORD)" do
+      tx_run do |producer, broker|
+        broker.produce_hook = ->(_call) {FakeBroker::Fail.new({["t", 0] => 87})}
+        producer.begin_transaction
+        pt_outcome {producer.produce("t", "bad", partition: 0).wait(timeout: 3)}
+        expect(pt_outcome {producer.commit_transaction}).to be_a(PK::TransactionAbortableError)
+        broker.produce_hook = nil
+        producer.abort_transaction
+        expect(producer.transaction_state).to be == :ready
+        producer.transaction {producer.produce("t", "ok", partition: 0)}
+        expect(tx_visible(broker)).to be == ["ok"]
+      end
+    end
+  end
+
   with "fencing" do
     def newer_producer(broker)
       other = PK::Producer.new(bootstrap_servers: broker.address, **pt_options, transactional_id: "tx-1")
