@@ -187,7 +187,10 @@ describe "Async::Kafka re-authentication (KIP-368)" do
   end
 
   it "keeps arrival order for requests that arrive while the replay is running" do
-    reauth_broker(lifetime_ms: 300) do |broker|
+    # Expiry is not enforced here: this test is about ordering, and the broker is in the same reactor as the client,
+    # so a stalled reactor (a loaded runner) makes the fake judge a request that was written before the session ran
+    # out only after it did (the margin is 15% of 300 ms = 45 ms). Enforcement is covered by the tests above and below.
+    reauth_broker(lifetime_ms: 300, enforce: false) do |broker|
       conn = reauth_connection(broker, mechanism: :plain).connect
       order = []
       tasks = []
