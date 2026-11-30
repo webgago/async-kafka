@@ -278,8 +278,10 @@ module Async
             return fetch_failed(entries, error, sent_at, node_id: node_id)
           end
           index = {} # {topic => {partition => data}}: no TopicPartition built per partition of a hot response
+          names = nil # Fetch v13+ answers carry the topic id (KIP-516) where older ones carry the name
+          entries.each {|entry| (names ||= {})[entry.topic_id] = entry.state.topic if entry.topic_id}
           response.responses.each do |topic|
-            by_partition = (index[topic.topic] ||= {})
+            by_partition = (index[(names && names[topic.topic_id]) || topic.topic] ||= {})
             topic.partitions.each {|data| by_partition[data.partition_index] = data}
           end
           tally = @fetch_tally = [0, 0, 0] if @instrumenter # partitions with records, records, bytes (see #accept)

@@ -190,7 +190,9 @@ never in two outstanding Fetches. A partition that becomes ready while a long po
 assigned, resumed, its buffer drained) is fetched at once on a second connection to that broker instead of waiting up
 to `fetch_max_wait` for the poll to end, so a broker has at most two Fetches (and two Fetch connections) in flight.
 
-The consumer uses Fetch v12, negotiated down: v4-v11 brokers work too. It does not use fetch sessions yet
+The consumer uses Fetch v13, negotiated down: v4-v12 brokers work too. From v13 a Fetch names each topic by its id
+(KIP-516, taken from the cached metadata); a topic that was deleted and created again gets a new id, which the consumer
+picks up from refreshed metadata. Older versions name topics. It does not use fetch sessions yet
 (`session_id` 0), so every request lists its partitions in full.
 
 ### Follower fetching
