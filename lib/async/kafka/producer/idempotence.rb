@@ -46,7 +46,11 @@ module Async
         # known_topics::  -> Array of the topics the producer writes to
         # on_fatal::      ->(error) the producer cannot go on
         # wake::          -> the dispatcher should look again
-        def bind(accumulator:, cluster:, owner:, backoff:, on_refresh:, known_topics:, on_fatal:, wake:)
+        # transaction::   the Transaction of a transactional producer, or nil. Then the producer id comes from
+        #                 InitProducerId of the transaction coordinator (`install`, called by it) and a sequence
+        #                 problem aborts the transaction (see Transaction#sequence_error!) instead of renewing the id
+        def bind(accumulator:, cluster:, owner:, backoff:, on_refresh:, known_topics:, on_fatal:, wake:, transaction: nil)
+          @transaction = transaction
           @accumulator = accumulator
           @cluster = cluster
           @owner = owner
@@ -94,6 +98,7 @@ module Async
 
         # Starts (as a child of `parent`) the acquisition of a producer id when one is needed and records wait.
         def start(parent)
+          return if @transaction
           return unless needs_init? && @init_task.nil?
           return unless @accumulator.pending? && @accumulator.inflight_batches.zero?
           task = parent.async(annotation: "kafka init producer id") do
@@ -110,6 +115,7 @@ module Async
         # The producer id can no longer be trusted: have it renewed, or fail the producer after too many resets.
         def reset!(error)
           return unless @enabled
+          return @transaction.sequence_error!(error) if @transaction
           return @wake.call if request_reset
           @on_fatal.call(Producer.fatal_error("idempotent producer could not recover its sequence state after " \
             "#{MAX_RESETS_WITHOUT_PROGRESS} producer id resets without progress; last error: " \

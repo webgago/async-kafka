@@ -42,8 +42,12 @@ module Async
         # on_fatal::      ->(error) the producer cannot go on
         # wake::          -> the dispatcher should look again
         # timeout_error:: ->(batch) the DeliveryTimeoutError for a batch that used up its delivery_timeout
+        # transaction::   the Transaction of a transactional producer (nil otherwise): which partitions may be sent to,
+        #                 and what a fencing answer means
         Context = Data.define(:config, :accumulator, :idempotence, :cluster, :owner, :on_refresh, :on_fatal,
-          :wake, :timeout_error)
+          :wake, :timeout_error, :transaction) do
+          def initialize(transaction: nil, **rest) = super(transaction: transaction, **rest)
+        end
 
         attr_reader :node_id
 
@@ -52,6 +56,8 @@ module Async
           @config = context.config
           @accumulator = context.accumulator
           @idempotence = context.idempotence
+          @transaction = context.transaction
+          @gate = @transaction&.method(:partition_ready?)
           @node_id = node_id
           @wakeup = Wakeup.new
           @requests = 0
@@ -99,7 +105,7 @@ module Async
           return [] if @requests >= @config.max_in_flight
           return [] if @idempotence.enabled? && !@idempotence.ready?
           @accumulator.drain(@node_id, now: clock, max_bytes: @config.max_request_bytes,
-            partition_limit: @config.partition_limit, identity: identity)
+            partition_limit: @config.partition_limit, identity: identity, gate: @gate)
         end
 
         def identity = @idempotence.enabled? ? @idempotence : nil
@@ -192,7 +198,7 @@ module Async
             end
             PRODUCE::TopicProduceData.new(name: name, partition_data: data)
           end
-          PRODUCE.new(transactional_id: nil, acks: @config.acks, timeout_ms: (@config.request_timeout * 1000).to_i,
+          PRODUCE.new(transactional_id: @config.transactional_id, acks: @config.acks, timeout_ms: (@config.request_timeout * 1000).to_i,
             topic_data: topics)
         end
 
@@ -236,7 +242,15 @@ module Async
 
           error = broker_error(batch, result)
           queue = @accumulator.queue_of(batch)
-          if RESET_CODES.include?(code) && idempotent?
+          if @transaction && Transaction::FENCED_CODES.include?(code)
+            # Another producer took over the transactional id: nothing this producer sends can be accepted again.
+            @transaction.batch_failed(error)
+            fail_batch(batch, error, applied: :unknown)
+          elsif @transaction && RESET_CODES.include?(code)
+            # The producer id is gone (the transaction cannot go on): fail the batch now, the transaction is aborted
+            # and the epoch bumped (Transaction#sequence_error!, called through the idempotence state).
+            fail_batch(batch, error, applied: :unknown)
+          elsif RESET_CODES.include?(code) && idempotent?
             reset_and_retry(batch, error)
           elsif code == OUT_OF_ORDER_SEQUENCE_NUMBER && idempotent?
             # An earlier batch of this partition has not been acknowledged yet (it failed or is being resent):

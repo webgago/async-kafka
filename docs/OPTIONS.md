@@ -32,6 +32,8 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 | `key_serializer` | nil | callable |  | like value_serializer, for keys |
 | `acks` | :all | :all, 1 or 0 | acks | how many replicas must acknowledge a write; an unset acks lets retries: 0 switch idempotence off, an explicit one other than :all conflicts with it |
 | `idempotent` | true (see acks and retries) | true/false | enable.idempotence | acquire a producer id and number batches so retries cannot duplicate or reorder records |
+| `transactional_id` | nil | string | transactional.id | makes the producer transactional (`init_transactions`, `begin_transaction`, `commit_transaction`, ...); implies idempotence; every record must be produced inside a transaction. Producers with the same id fence each other |
+| `transaction_timeout` | 60 | seconds | transaction.timeout.ms | how long the transaction coordinator waits for a transaction to be committed or aborted before it aborts it itself (the broker's transaction.max.timeout.ms caps it); only with transactional_id |
 | `linger` | 0.01 | seconds | linger.ms | how long a batch may wait for more records |
 | `max_batch_bytes` | 1000000 | bytes | batch.size | upper bound of one record batch (a single larger record within max_message_bytes still goes alone) |
 | `max_message_bytes` | max_batch_bytes | bytes | max.request.size (Java caps a record with it too) | largest single record accepted |

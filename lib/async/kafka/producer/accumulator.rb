@@ -52,7 +52,7 @@ module Async
         # `leader_lookup` (->(topic, partition) { node_id or nil }) and `on_settled` (->(entry) {}) are
         # collaborators from the producer; `wake` is called when a sender should look again.
         def initialize(max_batch_bytes:, linger:, max_records:, max_bytes:, delivery_timeout:, compression:,
-          clock:, wake:, leader_lookup:, on_settled: nil)
+          clock:, wake:, leader_lookup:, on_settled: nil, on_batch_failed: nil, transactional: false)
           @max_batch_bytes = max_batch_bytes
           @linger = linger
           @max_records = max_records
@@ -63,6 +63,9 @@ module Async
           @wake = wake
           @leader_lookup = leader_lookup
           @on_settled = on_settled
+          # ->(error) a batch settled with an error (a transactional producer turns it into an abortable error)
+          @on_batch_failed = on_batch_failed
+          @transactional = transactional
           @queues = {}
           # Queues without a leader (an ordered set), so a wakeup does not look at all the others.
           @unled = {}
@@ -203,12 +206,14 @@ module Async
 
         # Takes the next sendable batch of each partition led by `node_id` (at most `partition_limit` in
         # flight per partition, at most `max_bytes` of encoded batches in total except for a first big batch), encodes it with
-        # `identity` (an Idempotence, or nil) and moves it to in-flight. Returns [batch, ...].
-        def drain(node_id, now:, max_bytes:, partition_limit:, identity: nil)
+        # `identity` (an Idempotence, or nil) and moves it to in-flight. Returns [batch, ...]. `gate`
+        # (->(topic, partition) {bool}) holds a partition back (a transactional partition that is not in the transaction yet).
+        def drain(node_id, now:, max_bytes:, partition_limit:, identity: nil, gate: nil)
           queues = @by_leader.fetch(node_id) {return []}
           taken = []
           total = 0
           queues.each do |queue|
+            next if gate && !gate.call(queue.topic, queue.partition)
             # Until the first batch of a partition is acknowledged the broker has no sequence state for our
             # producer id and accepts whatever base sequence arrives first. With several batches in flight, a
             # transient failure of the first one (e.g. NOT_LEADER_OR_FOLLOWER) would let a later one claim the
@@ -269,6 +274,7 @@ module Async
           queue = queue_of(batch)
           return unless queue.inflight.delete(batch)
           @inflight_batches -= 1
+          @settled.signal # a transaction waiting for the in-flight requests to end looks again
         end
 
         # Puts a not-yet-delivered batch back in send order (ahead of newer batches).
@@ -293,7 +299,7 @@ module Async
             id, epoch, sequence = batch.producer_id, batch.producer_epoch, batch.base_sequence
             halves.each do |part|
               bytes = RecordBatch.build(part.entries.map(&:record), compression: @compression, producer_id: id,
-                producer_epoch: epoch, base_sequence: sequence)
+                producer_epoch: epoch, base_sequence: sequence, transactional: @transactional)
               part.encode!(bytes, id, epoch, sequence)
               sequence = Sequence.add(sequence, part.size)
             end
@@ -408,6 +414,7 @@ module Async
         # Settles every record of `batch` (not in flight any more) and frees its buffer room. `report` maps an
         # entry index to a DeliveryReport; otherwise every record fails with a copy of `error`.
         def settle_batch(batch, error: nil)
+          @on_batch_failed&.call(error) if error
           batch.entries.each_with_index do |entry, index|
             report = error ? nil : yield(entry, index)
             settled = entry.handle.settle(report: report, error: error && copy_of(error))
@@ -450,14 +457,41 @@ module Async
           wake_waiters
         end
 
+        # A transaction is being aborted: fails every batch that is not in flight (open or ready, never sent or waiting
+        # for a retry) with `error`, without telling `on_batch_failed`. Returns whether one of them already carried a
+        # sequence number: the sequences of that partition then have a gap and the producer's epoch must be bumped.
+        def discard_unsent(error)
+          sequenced = false
+          @queues.each_value do |queue|
+            [queue.open, *queue.ready].compact.each do |batch|
+              sequenced ||= batch.sequenced?
+              fail_settling(batch, error)
+            end
+            queue.open = nil
+            queue.ready.clear
+            rekey(queue)
+          end
+          @held.clear
+          wake_waiters
+          sequenced
+        end
+
+        # Does any batch wait to be sent or is in flight?
+        def unsent_or_inflight? = @queues.each_value.any? {|queue| !queue.idle?}
+
+        # Blocks the calling fiber until no request carrying a batch is in flight (a retried batch that went back to its
+        # queue does not count). `timeout` bounds the wait; returns false when it passed.
+        def wait_no_inflight(timeout: nil) = Waiting.wait(@settled, timeout) {@inflight_batches.zero?}
+
         # Serial of the last record appended so far (see `wait_settled`).
         def last_serial = @entry_serial
 
         # Blocks the calling fiber until every record appended before this call (or, with `upto`, up to that
         # serial) is settled.
-        def wait_settled(timeout: nil, upto: nil)
+        # `also` (a callable) ends the wait early when it answers true (a transaction that failed meanwhile).
+        def wait_settled(timeout: nil, upto: nil, also: nil)
           target = upto || @entry_serial
-          done = -> {@unsettled.empty? || @unsettled.first[0] > target}
+          done = -> {@unsettled.empty? || @unsettled.first[0] > target || also&.call}
           Waiting.wait(@settled, timeout, &done) or
             raise WaitTimeoutError, "flush timed out after #{timeout}s with #{@unsettled.size} records pending"
         end
@@ -473,6 +507,14 @@ module Async
         end
 
         def copy_of(error) = error.dup
+
+        # settle_batch without the failure notification.
+        def fail_settling(batch, error)
+          hook, @on_batch_failed = @on_batch_failed, nil
+          settle_batch(batch, error: error)
+        ensure
+          @on_batch_failed = hook
+        end
 
         def expired?(batch, now) = now - batch.created_at >= @delivery_timeout
 
@@ -585,7 +627,7 @@ module Async
             sequence = identity ? queue.next_sequence : nil
             bytes = RecordBatch.build(batch.entries.map(&:record), compression: @compression,
               producer_id: identity ? identity.id : -1, producer_epoch: identity ? identity.epoch : -1,
-              base_sequence: sequence || -1)
+              base_sequence: sequence || -1, transactional: @transactional)
             if bytes.bytesize > @max_batch_bytes && batch.size > 1
               queue.ready.insert(1, halve(batch))
               next

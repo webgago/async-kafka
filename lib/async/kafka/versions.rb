@@ -21,7 +21,11 @@ module Async
         # authorization error of a topic the principal may not alter, IncrementalAlterConfigs v1 is the flexible one).
         "CreatePartitions" => 3, "IncrementalAlterConfigs" => 1,
         # Group offsets: OffsetDelete has one version.
-        "OffsetDelete" => 0
+        "OffsetDelete" => 0,
+        # Transactions: the newest versions of the classic protocol (KIP-98 / KIP-890 part 1). AddPartitionsToTxn
+        # v4+ is for brokers only; EndTxn v5 and TxnOffsetCommit v5 belong to transaction protocol v2 (KIP-890
+        # part 2), which bumps the epoch on every transaction and is not implemented.
+        "AddPartitionsToTxn" => 3, "AddOffsetsToTxn" => 4, "EndTxn" => 4, "TxnOffsetCommit" => 4
       }.freeze
 
       # Supported version range for an API key.

@@ -171,6 +171,20 @@ module Async
     # with it and the producer refuses new records. `cause` holds the original error.
     class ProducerFatalError < Error; end
 
+    # The producer's transactional id is used by a newer producer (PRODUCER_FENCED, or INVALID_PRODUCER_EPOCH when an
+    # older epoch is used): this producer can never write transactionally again and must be closed. A ProducerFatalError;
+    # `cause` holds the broker's error.
+    class ProducerFencedError < ProducerFatalError; end
+
+    # An error that ends the current transaction but not the producer: `abort_transaction` (or the `transaction` block,
+    # which does it) clears it and the producer can begin another transaction. `cause` holds the original error (a
+    # failed delivery, a broker answer, ...); a commit that would lose records raises this instead of committing.
+    class TransactionAbortableError < Error; end
+
+    # The error of the delivery handles of records that were still buffered (not sent yet) when their transaction was
+    # aborted.
+    class TransactionAbortedError < Error; end
+
     # delivery_timeout passed before the record was acknowledged. `last_error` is the last retriable error
     # seen for the batch (nil if it never got that far).
     class DeliveryTimeoutError < Error

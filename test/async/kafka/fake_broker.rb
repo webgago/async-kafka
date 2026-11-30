@@ -38,6 +38,12 @@ class FakeBroker
   PartitionCall = Struct.new(:topic, :partition, :bytes, :batches, keyword_init: true)
   # One record as stored in a partition log.
   Stored = Struct.new(:offset, :key, :value, :headers, :timestamp, :producer_id, :producer_epoch, :base_sequence,
+    :txn_id, :txn_number, keyword_init: true)
+
+  # What the fake transaction coordinator knows of one transactional id: its producer id and epoch, the partitions and
+  # group offsets of the open transaction, and `number`, which counts the transactions it ended (a record remembers the
+  # number of the transaction it was written in, see Directory#visible?). `state` is :empty or :ongoing.
+  FakeTxn = Struct.new(:id, :producer_id, :epoch, :state, :partitions, :groups, :pending_offsets, :number, :timeout_ms,
     keyword_init: true)
 
   # A consumer group the fake brokers know (Admin tests): `coordinator` is the node id that coordinates it (nil: the first
@@ -51,7 +57,9 @@ class FakeBroker
   # broker-like idempotence check) and producer ids.
   class Directory
     attr_reader :brokers, :topics, :logs, :batches, :init_requests, :fetch_logs, :internal_topics, :topic_configs,
-      :groups, :broker_configs
+      :groups, :broker_configs, :transactions, :outcomes, :txn_requests
+    # The node id of the transaction coordinator (nil: the first broker).
+    attr_accessor :txn_coordinator
 
     # topics: {"name" => partition_count | [leader_node_id, ...]} (-1 = no leader). Counts are led by the
     # first broker that joins.
@@ -71,6 +79,56 @@ class FakeBroker
       @topic_configs = {}
       @groups = {}
       @broker_configs = Hash.new {|h, k| h[k] = {}}
+      @transactions = {}
+      @outcomes = {} # [transactional id, transaction number] => :commit or :abort
+      @txn_requests = [] # [api_key, message] of AddPartitionsToTxn, AddOffsetsToTxn, TxnOffsetCommit and EndTxn, in order
+    end
+
+    def txn_coordinator_node = @txn_coordinator || @brokers.first.node_id
+
+    # The transaction state of `id` (created by the first InitProducerId).
+    def transaction(id) = @transactions[id]
+
+    # Is the record visible to a read_committed consumer: not transactional, or written by a transaction that committed.
+    def visible?(stored) = stored.txn_id.nil? || @outcomes[[stored.txn_id, stored.txn_number]] == :commit
+
+    # The records of the partition a read_committed (`committed: true`) or read_uncommitted consumer would see.
+    def visible_records(topic, partition, committed: true)
+      committed ? records(topic, partition).select {|r| visible?(r)} : records(topic, partition).dup
+    end
+
+    # InitProducerId of a transactional id: a new id starts at epoch 0; a known one gets its epoch bumped (fencing the older
+    # producer; the transaction it left open is aborted). A request that names a producer id and epoch (KIP-360) must name
+    # the current ones. Returns [error_code, producer_id, epoch].
+    def init_transactional(id, producer_id, epoch, timeout_ms)
+      txn = @transactions[id]
+      if txn.nil?
+        txn = @transactions[id] = FakeTxn.new(id: id, producer_id: new_producer_id, epoch: -1, state: :empty,
+          partitions: [], groups: [], pending_offsets: {}, number: 0, timeout_ms: timeout_ms)
+      elsif producer_id >= 0 && (producer_id != txn.producer_id || epoch != txn.epoch)
+        return [epoch < txn.epoch ? 47 : 49, -1, -1]
+      end
+      finish_txn(txn, :abort) if txn.state == :ongoing
+      txn.epoch += 1
+      txn.timeout_ms = timeout_ms
+      [0, txn.producer_id, txn.epoch]
+    end
+
+    # Applies the outcome of the open transaction: its records become visible (commit) or not (abort), and the offsets it
+    # sent become the group's committed offsets (commit).
+    def finish_txn(txn, outcome)
+      @outcomes[[txn.id, txn.number]] = outcome
+      if outcome == :commit
+        txn.pending_offsets.each do |group_id, offsets|
+          group = @groups[group_id] || add_group(group_id, state: "Empty")
+          group.offsets.merge!(offsets)
+        end
+      end
+      txn.partitions = []
+      txn.groups = []
+      txn.pending_offsets = {}
+      txn.state = :empty
+      txn.number += 1
     end
 
     # Registers a consumer group for the Admin group calls.
@@ -122,7 +180,7 @@ class FakeBroker
       base = log.size
       batches.each do |batch|
         if batch.producer_id >= 0
-          state = (@producers[[topic, partition, batch.producer_id]] ||= {next: @strict_first_sequence ? 0 : batch.base_sequence, seen: {}})
+          state = (@producers[[topic, partition, batch.producer_id, batch.producer_epoch]] ||= {next: @strict_first_sequence ? 0 : batch.base_sequence, seen: {}})
           if batch.base_sequence != state[:next]
             return [46, state[:seen][batch.base_sequence]] if state[:seen].key?(batch.base_sequence)
             return [45, -1]
@@ -313,6 +371,7 @@ class FakeBroker
     when 2 then list_offsets(request)
     when 23 then offset_for_leader_epoch(request)
     when 22 then init_producer_id(request)
+    when 24, 25, 26, 28 then transaction_request(request)
     when 19 then create_topics(request)
     when 20 then delete_topics(request)
     when 10 then find_coordinator(request)
@@ -433,7 +492,7 @@ class FakeBroker
   def find_coordinator(request, naming: nil)
     m = request.message
     key = request.version >= 4 ? m.coordinator_keys.first : m.key
-    coordinator = @directory.broker(naming || @directory.coordinator_of(key))
+    coordinator = @directory.broker(naming || (m.key_type == 1 ? @directory.txn_coordinator_node : @directory.coordinator_of(key)))
     return Messages::FindCoordinatorResponse.new(error_code: 0, node_id: coordinator.node_id, host: "127.0.0.1", port: coordinator.port) if request.version < 4
     entry = Messages::FindCoordinatorResponse::Coordinator.new(key: key, node_id: coordinator.node_id, host: "127.0.0.1",
       port: coordinator.port, error_code: 0)
@@ -634,7 +693,92 @@ class FakeBroker
 
   def init_producer_id(request)
     @directory.init_requests << request
-    Messages::InitProducerIdResponse.new(producer_id: @directory.new_producer_id, producer_epoch: 0)
+    m = request.message
+    return Messages::InitProducerIdResponse.new(producer_id: @directory.new_producer_id, producer_epoch: 0) if m.transactional_id.nil?
+    code = txn_fault(22) || (txn_coordinates? ? 0 : 16)
+    return Messages::InitProducerIdResponse.new(error_code: code) unless code.zero?
+    code, producer_id, epoch = @directory.init_transactional(m.transactional_id, m.producer_id, m.producer_epoch, m.transaction_timeout_ms)
+    Messages::InitProducerIdResponse.new(error_code: code, producer_id: producer_id, producer_epoch: epoch)
+  end
+
+  # Error codes the next requests of an API get instead of their normal answer (transaction tests): `fail_next(26, 51, 51)`
+  # answers the next two EndTxn requests with CONCURRENT_TRANSACTIONS. A `nil` entry lets one request through.
+  def fail_next(api_key, *codes)
+    (@txn_faults ||= Hash.new {|h, k| h[k] = []})[api_key].concat(codes)
+    self
+  end
+  public :fail_next
+
+  def txn_fault(api_key) = (@txn_faults && @txn_faults[api_key].shift) || nil
+
+  def txn_coordinates? = @directory.txn_coordinator_node == @node_id
+
+  # AddPartitionsToTxn (24), AddOffsetsToTxn (25), EndTxn (26) and TxnOffsetCommit (28) of the fake transaction
+  # coordinator, all recorded in directory.txn_requests. Every answer follows the checks of a real broker that matter to a
+  # client: the coordinator is this broker (NOT_COORDINATOR), the producer id and epoch are the current ones
+  # (PRODUCER_FENCED / INVALID_PRODUCER_EPOCH), the transaction is in a state that allows the call (INVALID_TXN_STATE).
+  def transaction_request(request)
+    m = request.message
+    @directory.txn_requests << [request.api_key, m]
+    id = request.api_key == 24 ? m.v3_and_below_transactional_id : m.transactional_id
+    pid = request.api_key == 24 ? m.v3_and_below_producer_id : m.producer_id
+    epoch = request.api_key == 24 ? m.v3_and_below_producer_epoch : m.producer_epoch
+    txn = @directory.transaction(id)
+    code = txn_fault(request.api_key)
+    code ||= if !txn_coordinates? then 16
+    elsif txn.nil? then 105
+    elsif pid != txn.producer_id then 49
+    elsif epoch < txn.epoch then 90
+    elsif epoch > txn.epoch then 49
+    end
+    code ||= apply_transaction_request(request, txn)
+    txn_response(request, code || 0, m)
+  end
+
+  def apply_transaction_request(request, txn)
+    m = request.message
+    case request.api_key
+    when 24
+      txn.state = :ongoing
+      m.v3_and_below_topics.each do |t|
+        t.partitions.each {|p| txn.partitions << [t.name, p] unless txn.partitions.include?([t.name, p])}
+      end
+      nil
+    when 25
+      txn.state = :ongoing
+      txn.groups << m.group_id unless txn.groups.include?(m.group_id)
+      nil
+    when 26
+      return 48 if txn.state != :ongoing
+      @directory.finish_txn(txn, m.committed ? :commit : :abort)
+      nil
+    when 28
+      return 48 unless txn.groups.include?(m.group_id)
+      return 16 unless coordinates?(m.group_id)
+      offsets = (txn.pending_offsets[m.group_id] ||= {})
+      m.topics.each {|t| t.partitions.each {|p| offsets[[t.name, p.partition_index]] = p.committed_offset}}
+      nil
+    end
+  end
+
+  def txn_response(request, code, message)
+    case request.api_key
+    when 24
+      Messages::AddPartitionsToTxnResponse.new(results_by_topic_v3_and_below: message.v3_and_below_topics.map do |t|
+        Messages::AddPartitionsToTxnResponse::AddPartitionsToTxnTopicResult.new(name: t.name,
+          results_by_partition: t.partitions.map do |p|
+            Messages::AddPartitionsToTxnResponse::AddPartitionsToTxnPartitionResult.new(partition_index: p, partition_error_code: code)
+          end)
+      end)
+    when 25 then Messages::AddOffsetsToTxnResponse.new(error_code: code)
+    when 26 then Messages::EndTxnResponse.new(error_code: code)
+    when 28
+      Messages::TxnOffsetCommitResponse.new(topics: message.topics.map do |t|
+        Messages::TxnOffsetCommitResponse::TxnOffsetCommitResponseTopic.new(name: t.name, partitions: t.partitions.map do |p|
+          Messages::TxnOffsetCommitResponse::TxnOffsetCommitResponsePartition.new(partition_index: p.partition_index, error_code: code)
+        end)
+      end)
+    end
   end
 
   def produce(request, hook:)
@@ -651,14 +795,20 @@ class FakeBroker
     return action if action && !action.is_a?(Fail) && !action.is_a?(ApplyThenDisconnect)
 
     codes = action.is_a?(Fail) ? action.codes : {}
+    txn = message.transactional_id && @directory.transaction(message.transactional_id)
     results = partitions.group_by(&:topic).map do |name, parts|
       responses = parts.map do |pc|
         code = codes[[pc.topic, pc.partition]]
         code ||= (@directory.leader(pc.topic, pc.partition) == @node_id ? nil : 6)
+        code ||= produce_transaction_check(txn, pc) if message.transactional_id
         base = -1
         unless code
+          size = @directory.records(pc.topic, pc.partition).size
           code, base = @directory.append(pc.topic, pc.partition, pc.batches)
           base ||= -1
+          if txn && code.zero?
+            @directory.records(pc.topic, pc.partition)[size..].each {|r| r.txn_id = txn.id; r.txn_number = txn.number}
+          end
         end
         hint = code == 6 && @leader_hints ? @directory.leader(pc.topic, pc.partition) : nil
         current = hint && hint >= 0 ? Messages::ProduceResponse::LeaderIdAndEpoch.new(leader_id: hint,
@@ -676,6 +826,17 @@ class FakeBroker
     end
     Messages::ProduceResponse.new(responses: results, throttle_time_ms: @throttle_ms || 0, node_endpoints: endpoints)
   end
+
+  # A transactional Produce is accepted for the current producer epoch and a partition that is in the open transaction.
+  def produce_transaction_check(txn, part)
+    return 105 if txn.nil?
+    batch = part.batches.first
+    return 49 if batch && batch.producer_id != txn.producer_id
+    return 47 if batch && batch.producer_epoch < txn.epoch
+    return 48 unless txn.partitions.include?([part.topic, part.partition])
+    nil
+  end
+
   def fetch(request, hook:)
     message = request.message
     parts = message.topics.flat_map do |topic|
