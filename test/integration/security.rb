@@ -406,7 +406,15 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_SECURITY_DIR"] && ENV["KAFKA_CONTAINER"]
           token = admin.create_delegation_token(max_lifetime: 3600)
           expect(token.owner).to be == "User:admin"
           expect(token.hmac.bytesize).to be > 0
-          expect(admin.describe_delegation_tokens.map(&:token_id)).to be(:include?, token.token_id)
+          # the token reaches the broker's cache with the metadata log: give it a moment
+          ids = []
+          deadline = is_now + 15
+          loop do
+            ids = admin.describe_delegation_tokens.map(&:token_id)
+            break if ids.include?(token.token_id) || is_now > deadline
+            sleep 0.2
+          end
+          expect(ids).to be(:include?, token.token_id)
 
           [:scram_sha_256, :scram_sha_512].each do |mechanism|
             sasl = {mechanism: mechanism, username: token.token_id, password: token.password, tokenauth: true}
