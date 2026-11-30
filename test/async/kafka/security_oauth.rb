@@ -144,6 +144,34 @@ describe "Async::Kafka::Security::OAuth::ClientCredentials" do
     end
   end
 
+  it "keeps no JSON parser cause (its message holds the body) and masks a secret echoed in the error code" do
+    responses = [[400, "{not json s3cr3t/+"], [401, {error: "invalid_client s3cr3t/+"}], [401, {error: "invalid_clients3cr3t/+x", error_description: "d"}]]
+    FakeTokenEndpoint.run(->(_r, n) { responses[n - 1] }) do |endpoint|
+      p = provider(endpoint)
+      errors = responses.map { Sync { sec_outcome { p.call } } }
+      errors.each do |error|
+        expect(error).to be_a(AKS::Security::OAuth::TokenError)
+        expect(error.cause).to be == nil
+        expect(error.full_message(highlight: false)).not.to be(:include?, "s3cr3t")
+      end
+      expect(errors[1].message).to be == "the token endpoint answered 401"
+    end
+  end
+
+  it "accepts an IPv6 loopback endpoint" do
+    server = begin
+      TCPServer.new("::1", 0)
+    rescue SystemCallError
+      nil
+    end
+    next unless server
+    server.close
+    FakeTokenEndpoint.run(->(_r, _n) { [200, token_json("v6")] }, host: "::1") do |endpoint|
+      p = CC.new(token_endpoint_url: "http://[::1]:#{endpoint.port}/t", client_id: "c", client_secret: "s")
+      expect(Sync { p.call.value }).to be == "v6"
+    end
+  end
+
   it "rejects a response without access_token, a non-bearer token and a body that is not JSON" do
     responses = [[200, {foo: 1}], [200, {access_token: "x", token_type: "mac"}], [200, "<html>"], [500, "boom s3cr3t/+"]]
     FakeTokenEndpoint.run(->(_r, n) { responses[n - 1] }) do |endpoint|

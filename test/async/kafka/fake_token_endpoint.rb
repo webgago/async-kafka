@@ -13,11 +13,11 @@ class FakeTokenEndpoint
 
   attr_reader :requests, :port
 
-  def initialize(handler)
+  def initialize(handler, host: "127.0.0.1")
     @handler = handler
     @requests = []
     @mutex = Mutex.new
-    @server = TCPServer.new("127.0.0.1", 0)
+    @server = TCPServer.new(host, 0)
     @port = @server.addr[1]
     @threads = []
     @acceptor = Thread.new { accept_loop }
@@ -25,8 +25,8 @@ class FakeTokenEndpoint
 
   def url = "http://127.0.0.1:#{@port}/oauth2/token"
 
-  def self.run(handler)
-    endpoint = new(handler)
+  def self.run(handler, **options)
+    endpoint = new(handler, **options)
     yield endpoint
   ensure
     endpoint&.stop

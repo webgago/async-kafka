@@ -92,6 +92,7 @@ describe "Async::Kafka credential callable failures" do
     def leaky_endpoint_responses(secret)
       # an endpoint that echoes the client secret in its error text, in the body, and in a non-JSON page
       [[401, {error: "invalid_client", error_description: "bad secret #{secret}"}], [500, "oops #{secret}"],
+        [401, {error: "invalid_client #{secret}"}], [401, {error: "invalid_client#{secret}"}],
         [400, {error: "invalid_request", error_description: "Basic #{["billing:#{secret}"].pack("m0")}"}]]
     end
 
@@ -104,7 +105,7 @@ describe "Async::Kafka credential callable failures" do
           security = AKS::Security.new(protocol: :sasl_plaintext, sasl: {mechanism: :oauthbearer, token: provider})
           errors = []
           logged = captured_console do
-            3.times do
+            responses.size.times do
               error = sec_outcome {sec_connection(broker, security: security).connect}
               errors << error
               Console.warn(self, "connect failed", error)

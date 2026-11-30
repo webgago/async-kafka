@@ -42,7 +42,7 @@ module Async
         class ClientCredentials
           DEFAULT_REFRESH_RATIO = 0.8
           MAX_BODY = 1_048_576
-          LOOPBACK = %w[localhost 127.0.0.1 ::1 [::1]].freeze
+          LOOPBACK = %w[localhost 127.0.0.1 ::1].freeze
 
           # token_endpoint_url::  https URL (plain http only for localhost: the client secret is sent in the request)
           # client_id, client_secret::  the client's credentials; client_secret is a String or a callable
@@ -135,7 +135,7 @@ module Async
               raise ConfigError, "oauth: token_endpoint_url must be an http(s) URL"
             end
             raise ConfigError, "oauth: token_endpoint_url must not carry credentials" if uri.userinfo
-            if uri.scheme != "https" && !LOOPBACK.include?(uri.host.downcase)
+            if uri.scheme != "https" && !LOOPBACK.include?(uri.hostname.downcase)
               raise ConfigError, "oauth: token_endpoint_url must be https (the client secret is sent in the request)"
             end
             uri.freeze
@@ -167,7 +167,7 @@ module Async
             request.basic_auth(URI.encode_www_form_component(@client_id), URI.encode_www_form_component(secret)) if @client_auth == :basic
             request.body = body
             ::Timeout.timeout(@timeout, TokenError, "the token request took longer than #{@timeout}s") do
-              http = Net::HTTP.new(@uri.host, @uri.port)
+              http = Net::HTTP.new(@uri.hostname, @uri.port)
               http.use_ssl = @uri.scheme == "https"
               http.open_timeout = @timeouts[:open_timeout]
               http.read_timeout = @timeouts[:read_timeout]
@@ -211,7 +211,7 @@ module Async
             end
             [Sasl::Token.new(value: value.dup.freeze, extensions: @extensions), lifetime(json["expires_in"], value)]
           rescue JSON::ParserError
-            raise TokenError, "the token endpoint answered #{response.code} with a body that is not JSON"
+            raise TokenError, "the token endpoint answered #{response.code} with a body that is not JSON", cause: nil
           end
 
           # Seconds the token is good for: expires_in, else the JWT exp, else 0 (never cached).
@@ -229,7 +229,8 @@ module Async
             parts = ["the token endpoint answered #{code}"]
             if json
               error = json["error"].to_s
-              parts << error.gsub(/[^\x20-\x7E]/, "?")[0, 80] if error.match?(/\A[\x20-\x21\x23-\x5B\x5D-\x7E]+\z/)
+              # only a bare error code (no spaces: free text could echo the secret), masked anyway
+              parts << scrub(error[0, 80], secret) if error.match?(/\A[A-Za-z0-9_.\-]+\z/)
               description = json["error_description"].to_s.gsub(/[^\x20-\x7E]/, "?")[0, 200]
               parts << "(#{scrub(description, secret)})" unless description.empty?
             end
