@@ -192,7 +192,8 @@ to `fetch_max_wait` for the poll to end, so a broker has at most two Fetches (an
 
 The consumer uses Fetch v13, negotiated down: v4-v12 brokers work too. From v13 a Fetch names each topic by its id
 (KIP-516, taken from the cached metadata); a topic that was deleted and created again gets a new id, which the consumer
-picks up from refreshed metadata. Older versions name topics.
+picks up from refreshed metadata. Older versions name topics, and so does a request whose topics have no id in the
+metadata (a rolling upgrade can leave metadata from a broker below Metadata v10).
 
 Fetch requests use incremental fetch sessions (KIP-227, Fetch v7+) by default. Each fetch connection of a broker (the
 two lanes above) has its own session: the first request lists every partition and asks the broker for a session; the
