@@ -315,7 +315,8 @@ B-42; B-18 (the unused `group.consumer.*` settings).
 The option reference (`docs/OPTIONS.md`, generated from the schemas) names a Java configuration key for many options.
 All 41 distinct Java keys claimed exist in the Kafka 4.0 producer or consumer configuration; none is wrong. Three
 semantic differences and several default differences are worth a note; seven optional corrections are listed in
-`BACKLOG.md` B-39 with file, line and old/new text.
+`BACKLOG.md` B-39 with file, line and old/new text. Rows 1 to 6 were applied in PR #44 (doc and `java:` strings only);
+row 7 (the `linger` default) was not.
 
 ### Established facts
 
@@ -410,6 +411,20 @@ the broker could already have expired. PR #31 makes the request path close the g
 
 `bundle exec sus test/async/kafka/security_reauth.rb` (unit test; fake broker). Part of the normal suite.
 
+### Later: the ordering flake of B-47 (PR #54, merged)
+
+A test of the same file, "keeps arrival order for requests that arrive while the replay is running"
+(`security_reauth.rb:189`), failed once in CI with `ConnectionClosedError ... closed the connection before a response
+frame`. PR #54 traced it to the fake's timing, not to a client race: `FakeSasl` judges the expiry when it processes a
+request and shares the reactor with the client, so a stalled reactor lets a request written before the session ended be
+processed after `expires_at`, and the fake disconnects. The test now uses a fake broker with `enforce: false`. The
+client-side gating described above was not shown to be at fault. The test "re-authenticates before the session the last
+authentication started expires" (now about `security_reauth.rb:309`) had the same signature under 80 ms stalls and was
+fixed too: it keeps enforcement, holds the slow request on a condition, parks 40 requests of 50 ms, and `FakeSasl` got a
+200 ms `expiry_grace_ms` tolerance; a mutation check shows it still catches a late re-authentication. The PR's GVL-stall
+harness (80 to 200 ms bursts) stalled the reactor like a busy runner, a second simulation besides `spin_past_expiry`, still
+not a real GC pause. Details and numbers: BACKLOG B-47.
+
 ### Related backlog ids
 
-B-35.
+B-35, B-47.

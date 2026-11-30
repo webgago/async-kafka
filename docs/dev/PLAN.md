@@ -8,8 +8,8 @@ see "Unverified" at the end.
 ## Status as of 0.2.0
 
 Version 0.2.0 is prepared and not yet released (`CHANGELOG.md`). Milestones 1 to 8 are done; milestone 9 (KIP-848,
-cooperative-sticky) is not built; milestone 10 is split into 10a (producer transactions, not built) and 10b (Admin,
-partial: create, list and delete topic). The notes below were written while the milestones were built: where the code
+cooperative-sticky) is not built (an eager sticky assignor exists, B-19); milestone 10 is split into 10a (producer
+transactions, not built) and 10b (Admin, partial: topics, groups, configs and partitions, B-37). The notes below were written while the milestones were built: where the code
 has moved on, a **Today** line says so. What is open is listed once, in [`BACKLOG.md`](BACKLOG.md), and the notes point
 to its ids instead of repeating it. How to run things and where they live: [`STATUS.md`](STATUS.md). The review that
 reshaped the code after 0.0.1 is [`RECOMMENDATIONS.md`](RECOMMENDATIONS.md).
@@ -53,7 +53,7 @@ reshaped the code after 0.0.1 is [`RECOMMENDATIONS.md`](RECOMMENDATIONS.md).
 5. **Consumer**: one fetch fiber per broker, at most one fetch outstanding, backpressure from handlers. Group
    coordination with the heartbeat in its own fiber. Pause and resume per partition.
 6. **Admin**: basic topic and group calls. **Today:** `Admin` creates, lists and deletes topics, lists, describes and deletes
-   groups and reads topic and broker configs; the rest is not built (B-37).
+   groups, reads topic and broker configs, adds partitions and alters configs (SET/DELETE); the rest is not built (B-37).
 
 API versions to target (confirmed against the JSON definitions and fixed in `ClientVersions::PREFERRED_MAX`,
 `lib/async/kafka/versions.rb`): Metadata v12, Produce up to v11 (v13 needs Kafka 4.1+ brokers), Fetch v12, JoinGroup v7,
@@ -113,8 +113,9 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
 9. KIP-848 (new group protocol), then cooperative-sticky rebalancing if needed. **Not built** (B-18, B-19).
 10. Transactions and admin, now two items:
     - 10a. Producer transactions. **Not built** (B-12).
-    - 10b. Admin. **Partial:** `Admin` creates, lists and deletes topics, lists, describes and deletes groups and reads
-      configs (`lib/async/kafka/admin.rb`); the rest is B-37 (B-36 and B-38 are done).
+    - 10b. Admin. **Partial:** `Admin` creates, lists and deletes topics, lists, describes and deletes groups, reads
+      configs, creates partitions and alters configs (`lib/async/kafka/admin.rb`); the rest is B-37 (B-36 and B-38 are
+      done).
 
 ### Milestone 4 notes
 
@@ -129,7 +130,9 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
   would otherwise arrive unclaimed while the in-flight permit is already free. Callers sharing the connection get
   `ConnectionClosedError` (`request_sent: true`) and reconnect on their next request.
 - Metadata needs v4+ (`allow_auto_topic_creation`); a broker that offers less raises `UnsupportedVersionError`.
-- `Retry.run(idempotent: true)` also retries errors that may have reached the broker (`maybe_delivered?`).
+- `Retry.run(idempotent: true)` also retries errors that may have reached the broker (`maybe_delivered?`). **Today:**
+  `Retry.run` is gone (PR #48, B-26); the coordinator lookup retries `maybe_delivered?` errors through the classifier
+  of `Retry.until_deadline`.
 - Error table generated from `Errors.java` 4.0.0; retriable = exception class descends from `RetriableException`.
 - Verified live against Kafka 4.0.0 (`rake test:integration`).
 - **Today:** a client's Produce, Fetch and group connections are keyed by `[node_id, purpose, owner]` (PR #13), so one
@@ -185,7 +188,7 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
   up to `max(fetch_max_bytes, max_partition_fetch_bytes)`.
 - Fetch v12 only is exercised on the wire by the unit tests and Kafka 4.0.0; the code uses no field that is missing
   from v4-v11. Not done: fetch sessions (`session_id` 0 always, B-01), `last_fetched_epoch` / truncation detection
-  (KIP-320, always -1, B-02), follower fetching (`rack_id`, `preferred_read_replica`, B-03), fetch v13+ (topic ids,
+  (KIP-320, always -1, B-02), follower fetching (**today built**: `client_rack`, `preferred_read_replica`, B-03), fetch v13+ (topic ids,
   B-04), interrupting a long poll when the assignment changes (a new partition on a broker waits for that broker's
   current Fetch, at most `fetch_max_wait`, B-05), consumer-level compression registry (uses `Compression.default`,
   B-08), lag metrics (B-06).
@@ -215,7 +218,9 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
 - Assignors are ports of `RangeAssignor` / `RoundRobinAssignor` (4.0.0, no rack awareness); the unit vectors are the
   ones from `RangeAssignorTest` / `RoundRobinAssignorTest`. A custom assignor is any object with `#name` and
   `#assign(members, partitions)` (documented in `assignors.rb`; `Member` already carries owned partitions and the
-  generation of v1+ subscriptions for a later sticky assignor).
+  generation of v1+ subscriptions for a later sticky assignor). **Today:** `Assignors::Sticky` (eager, PR #49, B-19)
+  uses them, and a member whose assignor answers `#subscription_metadata` writes a v2 subscription (v3 with a
+  `client_rack`, B-03); other members write v0, or v3 when they have a `client_rack`.
 - Deviations from the brief / decisions: (1) `close(commit: nil)` commits only with `enable_auto_commit` unless
   `commit: true` is passed (Java does not commit on close without auto-commit); the revoke path likewise commits only
   with auto-commit, so a manual committer commits its own watermark from `on_revoked`. (2) The heartbeat keeps running
@@ -245,9 +250,10 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
   false)` if it committed itself); it must turn off `enable_auto_commit` for `commit: :batch`/`:message`. It needs a
   per-partition `take` from `Positions` and a hook to learn about assignment changes (`Fetcher#assignment_changed`
   already wakes polls; `on_assigned`/`on_revoked` are the natural places to start and stop per-partition workers).
-- Not done: cooperative/sticky assignors (B-19), rack-aware assignment (B-20), pattern subscriptions (B-21), KIP-848
-  (B-18), follower fetching (B-03), LeaveGroup reasons beyond a fixed text (B-29), a per-consumer compression registry
-  (B-08). **Today** the member's state is a transition table (`Member::TRANSITIONS`, `transition!`) and a `TopicWatch`
+- Not done at the time: cooperative/sticky assignors (B-19), rack-aware assignment (B-20), pattern subscriptions (B-21),
+  KIP-848 (B-18), follower fetching (B-03), LeaveGroup reasons beyond a fixed text (B-29), a per-consumer compression
+  registry (B-08). Since then B-08, B-21, B-03 and B-29 are built, the eager sticky assignor of B-19 exists
+  (cooperative-sticky does not), and B-18 and B-20 are still not built. **Today** the member's state is a transition table (`Member::TRANSITIONS`, `transition!`) and a `TopicWatch`
   object notices partition-count changes (RECOMMENDATIONS I-H3, I-H1).
 
 ### Milestone 6c notes (processing layer, runner integration)
@@ -324,7 +330,7 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
 - Verified live (apache/kafka 4.0.0, `test/integration/security/`): every protocol and mechanism including
   OAUTHBEARER with the broker's default unsecured JWT validator, mutual TLS, wrong CA, wrong host name, protocol
   mismatches, three or more re-authentications with a 5 s lifetime, ACL denial; see the milestone report for numbers.
-- Not done: GSSAPI (B-31), SASLprep (B-32), OAUTHBEARER token acquisition (OIDC) and `sasl_authzid` for OAUTHBEARER
+- Not done at the time: GSSAPI (B-31), SASLprep (B-32; since then an opt-in, `sasl: {saslprep: true}`), OAUTHBEARER token acquisition (OIDC) and `sasl_authzid` for OAUTHBEARER
   (B-33), delegation tokens, TLS context reload, session resumption tuning and per-broker overrides (B-34), compression
   gems (B-07), KIP-848 (B-18).
 

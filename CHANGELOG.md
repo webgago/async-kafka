@@ -25,6 +25,27 @@ to earlier unpublished drafts, not to a released version.
   `Compression.default`). Backlog B-08.
 - Consumer: `lag`, `total_lag` (end offset minus position, per partition and summed) and `fetched_lag` (no I/O).
   `ProcessorStats` has a new `lag` field. Backlog B-06 (client metrics in general are still not built).
+- **Consumer: pattern subscriptions.** `subscribe` (and `Processor` / `Async::Kafka.consume` `topics`) accepts Regexps,
+  alone or mixed with topic names. A pattern must match the whole topic name, like Java (`/orders/` does not match
+  "orders-dlq"); internal topics never match. Matches are resolved again on every join and every `metadata_max_age`,
+  and a topic created or deleted that changes the matches makes the member rejoin. Backlog B-21.
+- **Consumer: the `sticky` assignor** (`partition_assignors: [:sticky]`): eager rebalancing that keeps each member's
+  partitions where it can and moves as few as possible. It sends the owned partitions and generation in its
+  subscription and a Java `StickyAssignor` user-data blob, which has not been checked against a Java member.
+  Cooperative-sticky is still not built. Backlog B-19.
+- **Consumer: follower fetching (KIP-392) with the new `client_rack:` option.** The rack is sent as the Fetch `rack_id`
+  and in the group subscription; when the brokers name a preferred read replica the consumer fetches from it and falls
+  back to the leader when the replica disappears, fails, answers OFFSET_OUT_OF_RANGE or after `metadata_max_age`.
+  Not verified against a real broker. Backlog B-03.
+- **Consumer: LeaveGroup reasons.** `Consumer#close(reason:)` and `Consumer#unsubscribe(reason:)` take an optional text
+  for the broker's logs; the defaults say "the consumer is closing", "the consumer unsubscribed" and, when the poll
+  interval was exceeded, how long there was no `poll`. Backlog B-29.
+- **Admin: `create_partitions(topic, count, validate_only:)` and `alter_configs(:topic | :broker, name, set:, delete:)`**
+  (CreatePartitions and IncrementalAlterConfigs SET/DELETE). The two messages are generated from Kafka 4.0.0. Backlog B-37.
+- **SASL: `saslprep: true`** for the SCRAM mechanisms prepares the user name and password with SASLprep (RFC 4013).
+  Off by default, like the Java client, which does not apply it; NFKC uses the Unicode version of your Ruby. Backlog B-32.
+- A warning is now logged once per client when Cluster options (`connect_timeout:`, `socket_factory:`, ...) are passed
+  together with `cluster:`; they were already ignored without a message. Backlog B-23.
 
 ### Changed
 
@@ -33,6 +54,15 @@ to earlier unpublished drafts, not to a released version.
   "did you mean" hint for a misspelling) and is listed in `docs/OPTIONS.md`. New options: `retry_backoff:` and
   `retry_backoff_max:` (used for the coordinator lookups of group calls). The messages of an invalid
   `request_timeout:` or `metadata_wait:` changed.
+- The option reference (`docs/OPTIONS.md`) notes where a Java default or meaning differs (`api_timeout`,
+  `connections_max_idle`, `leave_on_close`, `max_in_flight`, `partitioner`, `max_request_bytes`). Backlog B-39.
+- Internal: the group coordinator lookup uses `Retry.until_deadline`; `Retry.run` and `Retry::Annotation` are removed.
+  An error raised by a failed lookup no longer carries `retry_attempts`. Backlog B-26.
+
+### Fixed
+
+- **LeaveGroup is negotiated up to v5.** The preferred maximum was v4, so the reason field (v5+) was never sent to
+  brokers that support it.
 
 ## 0.2.0 (not yet released)
 
