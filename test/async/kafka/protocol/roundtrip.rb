@@ -53,7 +53,7 @@ describe "Generated message round trips" do
 
   it "covers a meaningful number of classes and versions" do
     classes = M::REGISTRY.values.flat_map {|e| [e[:request], e[:response]]}
-    expect(classes.size).to be == 70
+    expect(classes.size).to be == 80
     expect(classes.sum {|k| k::VALID_VERSIONS.size}).to be > 150
   end
 end
