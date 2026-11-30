@@ -51,7 +51,7 @@ by a different design). Paths are under `lib/async/kafka/` unless they start wit
 | A-M3 | Produce and handle API inconsistencies | DONE | `consumer/group/commit_handle.rb:32`, `producer/delivery.rb:34,49`, `producer.rb:155` | |
 | A-M4 | Option lists huge and flat | DONE | `options.rb`, `docs/OPTIONS.md`, `test/async/kafka/options.rb:84-94` | |
 | A-M5 | Reactor requirement, `ensure` in the README | PARTIAL | `processor.rb:794-803` (`consume` wraps `Sync`), `docs/getting-started.md` | B-22 |
-| A-M6 | Handlers are hard to test | PARTIAL | `consumer/record.rb:31` (`build`), `docs/processing.md:167-170` | B-24 |
+| A-M6 | Handlers are hard to test | DONE (closed by PR #61) | `consumer/record.rb` (`build`), `testing.rb`, `testing/consumer.rb`, `testing/producer.rb`, `processor.rb` (`PROCESSOR_CONSUMER_API`), `docs/processing.md` ("Testing your handlers") | B-24 |
 | A-M7 | `on_error` documentation | DONE | `docs/processing.md:119-139`, `docs/runner.md:71-74` | |
 | A-L1 | Seconds and milliseconds | DONE | `consumer.rb:408-416`, `consumer/record.rb:77` | |
 | A-L2 | Runner DSL | DONE | `runner.rb:56,76-88`, `client_lifecycle.rb:83` | B-38 |
@@ -683,7 +683,7 @@ block); use `.open` in every README example; document the `Interrupt` pattern, o
 
 #### A-M6. Handlers are hard to test
 
-**Partly done:** `ConsumerRecord.build` and the stats list (`docs/processing.md`). Still open (B-24): an `async/kafka/testing` module exposing the fake broker, and a `Processor` that accepts a ready-made record source.
+**Done:** `ConsumerRecord.build` and the stats list (`docs/processing.md`) first; then PR #61 added the opt-in, experimental `async/kafka/testing` module (`Testing::Consumer`, an in-memory consumer that `Processor.new(topics, consumer:)` accepts, and `Testing::Producer`). The module is not the fake broker the proposal below named: the fake broker is a wire-protocol server tied to the test helpers and is not shipped. A `Processor` that takes any object with the methods it calls (`PROCESSOR_CONSUMER_API`) replaced the "ready-made record source". See B-24.
 
 `Processor.new` always builds a real `Consumer` (`processor.rb:180`), and the in-process fake broker
 (`test/async/kafka/fake_broker.rb`) is not shipped. A user testing a handler has to build a `ConsumerRecord`

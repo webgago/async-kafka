@@ -20,7 +20,8 @@ reshaped the code after 0.0.1 is [`RECOMMENDATIONS.md`](RECOMMENDATIONS.md).
 - The core depends only on `async`. The `async-runner` integration is an optional file.
 - Two commit modes, switched with one setting (`commit:`).
 - Per-partition ordering is the default (`ordering:`).
-- Target brokers: Kafka 3.x and 4.x (KRaft). Protocol versions are negotiated per broker. **Today:** only 4.0.0 was ever
+- Target brokers: Kafka 3.x and 4.x (KRaft). Protocol versions are negotiated per broker. **Today:** the unit suite, the
+  codegen and most runs use 4.0.0; the CI integration matrix also runs 3.9.2 (PR #66); other 3.x brokers were not
   exercised (B-43).
 
 ## 2. What the research changes
@@ -45,15 +46,16 @@ reshaped the code after 0.0.1 is [`RECOMMENDATIONS.md`](RECOMMENDATIONS.md).
    Re-authentication drains in-flight requests and queues new ones in order (`Connection::ReauthGate`).
 3. **Cluster**: a single metadata fiber with coalesced refresh requests and a minimum refresh interval (today
    `Cluster::MetadataTracker`, with per-topic freshness). Error classification with a retriable flag per error code.
-   Leader-epoch tracking (today: the epoch is stored and sent as `current_leader_epoch`, and truncation detection is not
-   built, B-02).
+   Leader-epoch tracking (today: the epoch is stored and sent as `current_leader_epoch`, and KIP-320 truncation detection
+   is built: `last_fetched_epoch`, `diverging_epoch` and OffsetsForLeaderEpoch validation, PR #63, B-02).
 4. **Producer**: bounded buffer per partition with a linger time. Murmur2 partitioning compatible with the Java client.
    Idempotence by default: up to 5 in-flight batches per partition, sequences assigned at send time, retried batches
    stay at the head of the queue.
-5. **Consumer**: one fetch fiber per broker, at most one fetch outstanding, backpressure from handlers. Group
+5. **Consumer**: one fetch fiber per broker, at most one fetch outstanding (**today** up to two per broker, on two
+   connections, so a newly ready partition does not wait for a long poll, PR #64, B-05), backpressure from handlers. Group
    coordination with the heartbeat in its own fiber. Pause and resume per partition.
 6. **Admin**: basic topic and group calls. **Today:** `Admin` creates, lists and deletes topics, lists, describes and deletes
-   groups, reads topic and broker configs, adds partitions and alters configs (SET/DELETE); the rest is not built (B-37).
+   groups, reads topic and broker configs, adds partitions, alters configs (SET/DELETE) and lists, alters, resets and deletes group offsets; the rest is not built (B-37).
 
 API versions to target (confirmed against the JSON definitions and fixed in `ClientVersions::PREFERRED_MAX`,
 `lib/async/kafka/versions.rb`): Metadata v12, Produce up to v11 (v13 needs Kafka 4.1+ brokers), Fetch v12, JoinGroup v7,
@@ -114,7 +116,7 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
 10. Transactions and admin, now two items:
     - 10a. Producer transactions. **Not built** (B-12).
     - 10b. Admin. **Partial:** `Admin` creates, lists and deletes topics, lists, describes and deletes groups, reads
-      configs, creates partitions and alters configs (`lib/async/kafka/admin.rb`); the rest is B-37 (B-36 and B-38 are
+      configs, creates partitions, alters configs and handles group offsets (`lib/async/kafka/admin.rb`); the rest is B-37 (B-36 and B-38 are
       done).
 
 ### Milestone 4 notes
@@ -165,7 +167,8 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
   producerId with contiguous baseSequence per partition; gzip batches are flagged; 20 fibers x 500 records keep
   order; a broker restart in the middle of a run loses and duplicates nothing (no producer id reset needed).
 - Not done at the time: transactions (B-12), using `current_leader`/`node_endpoints` from Produce responses (v10+) to
-  skip a metadata round trip and sticky partitioner load statistics (B-14), batch splitting after a broker
+  skip a metadata round trip (**today** done for `NOT_LEADER_OR_FOLLOWER`, PR #60) and sticky partitioner load
+  statistics (still not built; B-14), batch splitting after a broker
   MESSAGE_TOO_LARGE (B-13; records fail instead). SASL/TLS was done in milestone 8. A client-side split of a batch whose
   compressed encoding exceeds the limit exists (`producer/accumulator.rb`, `prepare` and `split`).
 
@@ -188,9 +191,9 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
   up to `max(fetch_max_bytes, max_partition_fetch_bytes)`.
 - Fetch v12 only is exercised on the wire by the unit tests and Kafka 4.0.0; the code uses no field that is missing
   from v4-v11. Not done: fetch sessions (`session_id` 0 always, B-01), `last_fetched_epoch` / truncation detection
-  (KIP-320, always -1, B-02), follower fetching (**today built**: `client_rack`, `preferred_read_replica`, B-03), fetch v13+ (topic ids,
-  B-04), interrupting a long poll when the assignment changes (a new partition on a broker waits for that broker's
-  current Fetch, at most `fetch_max_wait`, B-05), consumer-level compression registry (uses `Compression.default`,
+  (KIP-320, always -1 at the time; **today built**, PR #63, B-02), follower fetching (**today built**: `client_rack`, `preferred_read_replica`, B-03), fetch v13+ (topic ids,
+  B-04), interrupting a long poll when the assignment changes (a new partition on a broker waited for that broker's
+  current Fetch, at most `fetch_max_wait`; **today** it is fetched on a second connection, PR #64, B-05), consumer-level compression registry (uses `Compression.default`,
   B-08), lag metrics (B-06).
 - Hooks for 6b/6c: `Fetcher#assign(tps, offsets)`, `Fetcher#revoke(tps)` (drops buffers, stops fetching, late
   answers ignored), `Fetcher#snapshot` / `Consumer#positions` (`{tp => next offset}`, i.e. what a commit stores),
@@ -215,7 +218,8 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
   (`require_stable`), all through the existing negotiation (the Committer and Member also handle the pre-v4/v8 shapes).
   Subscription blobs are written as consumer protocol v0 and decoded up to v3 (a newer version is read as v3, like
   Java); assignment blobs the same.
-- Assignors are ports of `RangeAssignor` / `RoundRobinAssignor` (4.0.0, no rack awareness); the unit vectors are the
+- Assignors are ports of `RangeAssignor` / `RoundRobinAssignor` (4.0.0, no rack awareness; **today** `Range` and
+  `Sticky` take racks into account, with this project's own matching, PR #59, B-20); the unit vectors are the
   ones from `RangeAssignorTest` / `RoundRobinAssignorTest`. A custom assignor is any object with `#name` and
   `#assign(members, partitions)` (documented in `assignors.rb`; `Member` already carries owned partitions and the
   generation of v1+ subscriptions for a later sticky assignor). **Today:** `Assignors::Sticky` (eager, PR #49, B-19)
@@ -253,7 +257,7 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
 - Not done at the time: cooperative/sticky assignors (B-19), rack-aware assignment (B-20), pattern subscriptions (B-21),
   KIP-848 (B-18), follower fetching (B-03), LeaveGroup reasons beyond a fixed text (B-29), a per-consumer compression
   registry (B-08). Since then B-08, B-21, B-03 and B-29 are built, the eager sticky assignor of B-19 exists
-  (cooperative-sticky does not), and B-18 and B-20 are still not built. **Today** the member's state is a transition table (`Member::TRANSITIONS`, `transition!`) and a `TopicWatch`
+  (cooperative-sticky does not), B-20 is built (rack-aware Range and Sticky, PR #59), and B-18 is still not built. **Today** the member's state is a transition table (`Member::TRANSITIONS`, `transition!`) and a `TopicWatch`
   object notices partition-count changes (RECOMMENDATIONS I-H3, I-H1).
 
 ### Milestone 6c notes (processing layer, runner integration)
@@ -275,8 +279,8 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
   round-robin per call); `Consumer#keepalive!` (new, with `auto_commit?`, `rebalance_timeout`, `max_poll_interval`,
   `buffered_partitions`) while saturated; poll timeout and keepalive are capped at max_poll_interval / 4. A full
   lane is paused only while another partition has fetched records waiting (a pause drops the fetch buffer and a
-  resumed partition waits for the broker's current Fetch: pausing unconditionally cost ~7x throughput in the live
-  run). `max_outstanding_records` (default max(10_000, 2 x max_queued_records)) also pauses a partition whose
+  resumed partition waited for the broker's current Fetch, **today** it is fetched on a second connection, B-05:
+  pausing unconditionally cost ~7x throughput in the live run). `max_outstanding_records` (default max(10_000, 2 x max_queued_records)) also pauses a partition whose
   tracker holds that many delivered offsets past a blocked watermark (`:key`/`:none`), resuming at half.
   The consumer's fetch buffer bound is soft (one response per partition, up to `max_partition_fetch_bytes`).
 - Decisions: null keys with `ordering: :key` are one serial lane per partition (same key in different partitions is
@@ -336,7 +340,8 @@ Each ran in its own worktree under `.worktrees/` (current conventions: `STATUS.m
 
 ## 7. Unverified
 
-- Snappy's Xerial framing and which lz4 gem to use (B-44).
+- Snappy's Xerial framing and which lz4 gem to use (B-44). **Today** checked against a real Kafka 4.0.0 broker and the
+  Java tools in both directions (PR #62).
 - CRC-32C: resolved with a table-driven slice-by-8 in pure Ruby (`CRC32C.implementation=` can swap in a native one),
   verified against real Kafka 4.0.0 segments (`test/async/kafka/broker_fixtures.rb`). **Today** an installed `digest-crc`
   is picked up automatically and `ASYNC_KAFKA_PURE_CRC32C` keeps pure Ruby (`record_batch/crc32c.rb`).
