@@ -53,7 +53,13 @@ module Async
 
           # A reason is free text for the broker's logs: keep it to one bounded string.
           def self.clamp_reason(reason)
-            text = reason.to_s.scrub
+            text = reason.to_s
+            # Binary text is taken as UTF-8; any other encoding is converted (unmappable bytes become "?").
+            text = if text.encoding == Encoding::BINARY
+              text.dup.force_encoding(Encoding::UTF_8)
+            else
+              text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+            end.scrub
             text.length > MAX_REASON_LENGTH ? "#{text[0, MAX_REASON_LENGTH - 3]}..." : text
           end
           PROTOCOL_TYPE = "consumer"

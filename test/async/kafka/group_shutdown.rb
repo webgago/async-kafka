@@ -351,6 +351,20 @@ describe "Async::Kafka::Consumer groups: shutdown paths" do
       end
     end
 
+    it "converts a long reason in another encoding to UTF-8 before cutting it" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, events|
+        joined_consumer(broker, events).close(reason: ("a" * 300).encode("UTF-16LE"))
+        sent = reasons(broker).first
+        expect(sent.length).to be == 255
+        expect(sent.encoding).to be == Encoding::UTF_8
+        expect(sent).to be == "#{"a" * 252}..."
+      end
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, events|
+        joined_consumer(broker, events).close(reason: ("b" * 300).b)
+        expect(reasons(broker).first.length).to be == 255
+      end
+    end
+
     it "sends no reason on LeaveGroup versions below 5" do
       ranges = FakeBroker::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
       ranges[LEAVE_API] = (0..4)
