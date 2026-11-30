@@ -26,6 +26,11 @@ the repo's `docker-compose.yml`, with `KAFKA_CONTAINER` set and the `runner` bun
 `examples/docker-compose.yml`; locally `EXAMPLES_RUNNER=1` also runs `examples/consume.rb` with async-runner),
 `security` (`security/up.sh` and `rake test:integration:security`) and `restart` (`rake test:integration:restart`).
 
+To run against another broker version, set `KAFKA_VERSION` (an `apache/kafka` image tag; default `4.0.0`), for
+example `KAFKA_VERSION=3.9.2 docker compose up -d`, then run the tests as above with `KAFKA_VERSION` still exported
+(tests that depend on the broker version read it). CI's `integration` job runs 4.0.0 on Ruby 3.3 and 3.4 and 3.9.2 on
+Ruby 3.4 through the same variable.
+
 Any broker works (`KAFKA_BOOTSTRAP=host:port`); the tests create the 3-partition topic `async-kafka-it`
 (`KAFKA_TEST_TOPIC` to rename) themselves and assume the broker advertises `localhost:9092`.
 

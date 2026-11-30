@@ -63,7 +63,7 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`
 | `key_deserializer` | nil | callable |  | turns the bytes of a (non-nil) key into the record's `key`; the bytes stay in `raw_key` (default: binary Strings) |
 | `value_deserializer` | nil | callable |  | like key_deserializer, for values |
 | `isolation_level` | :read_uncommitted | :read_uncommitted or :read_committed | isolation.level | with :read_committed aborted transactions are skipped and only records below the last stable offset are returned |
-| `auto_offset_reset` | :latest | :earliest, :latest or :none | auto.offset.reset | where a partition without a position starts, or restarts after OFFSET_OUT_OF_RANGE; :none raises NoOffsetError / OffsetOutOfRangeError from poll instead |
+| `auto_offset_reset` | :latest | :earliest, :latest or :none | auto.offset.reset | where a partition without a position starts, or restarts after OFFSET_OUT_OF_RANGE; :none raises NoOffsetError / OffsetOutOfRangeError (LogTruncationError after a log truncation, KIP-320) from poll instead |
 | `fetch_min_bytes` | 1 | bytes | fetch.min.bytes | the broker answers a Fetch when this many bytes are ready or fetch_max_wait passed |
 | `fetch_max_wait` | 0.5 | seconds | fetch.max.wait.ms | see fetch_min_bytes; must be shorter than request_timeout |
 | `fetch_max_bytes` | 52428800 | bytes | fetch.max.bytes | upper bound of one Fetch response (soft: the first batch is always sent) |
