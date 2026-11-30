@@ -25,6 +25,7 @@ module Async
           "CreateTopics" => 19,
           "DeleteTopics" => 20,
           "InitProducerId" => 22,
+          "OffsetForLeaderEpoch" => 23,
           "DescribeConfigs" => 32,
           "CreatePartitions" => 37,
           "SaslAuthenticate" => 36,

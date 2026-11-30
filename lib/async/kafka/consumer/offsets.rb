@@ -19,6 +19,11 @@ module Async
         # What a broker answered for one partition. `offset` is -1 when no record matches a timestamp.
         Result = Data.define(:offset, :timestamp, :leader_epoch, :error_code)
 
+        EPOCH = Protocol::Messages::OffsetForLeaderEpochRequest
+        # What a broker answered to OffsetsForLeaderEpoch for one partition: where the log of `leader_epoch` (the
+        # largest epoch the broker has that is not above the one asked about) ends. Both are -1 when it knows none.
+        EpochEnd = Data.define(:end_offset, :leader_epoch, :error_code)
+
         # The answer to Consumer#offsets_for_times for one partition.
         OffsetAndTimestamp = Data.define(:offset, :timestamp, :leader_epoch)
 
@@ -64,6 +69,32 @@ module Async
           response.topics.each do |topic|
             topic.partitions.each do |p|
               results[TopicPartition.new(topic.name, p.partition_index)] = Result.new(offset: p.offset, timestamp: p.timestamp,
+                leader_epoch: p.leader_epoch, error_code: p.error_code)
+            end
+          end
+          results
+        end
+
+        # One OffsetsForLeaderEpoch request (KIP-320) to `node_id`: where does the log of an epoch end? `targets` is
+        # {TopicPartition => [epoch asked about, current leader epoch]}. Returns {TopicPartition => EpochEnd}. Raises
+        # UnsupportedVersionError when the broker has no usable version (it needs v3: the current leader epoch).
+        def epoch_ends(node_id, targets)
+          connection = @cluster.connection(node_id, purpose: :normal, owner: self)
+          version = connection.version_for(EPOCH)
+          raise UnsupportedVersionError, "OffsetsForLeaderEpoch v#{version} cannot carry the current leader epoch" if version < 3
+          topics = targets.group_by {|tp, _| tp.topic}.map do |name, entries|
+            partitions = entries.map do |tp, (asked, current)|
+              EPOCH::OffsetForLeaderPartition.new(partition: tp.partition, current_leader_epoch: current || -1,
+                leader_epoch: asked)
+            end
+            EPOCH::OffsetForLeaderTopic.new(topic: name, partitions: partitions)
+          end
+          response = connection.request(EPOCH.new(replica_id: -2, topics: topics), version: version,
+            timeout: @request_timeout)
+          results = {}
+          response.topics.each do |topic|
+            topic.partitions.each do |p|
+              results[TopicPartition.new(topic.topic, p.partition)] = EpochEnd.new(end_offset: p.end_offset,
                 leader_epoch: p.leader_epoch, error_code: p.error_code)
             end
           end

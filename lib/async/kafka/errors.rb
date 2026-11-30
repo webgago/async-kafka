@@ -326,5 +326,19 @@ module Async
           nil, retriable: false)
       end
     end
+
+    # KIP-320: the log of a partition was truncated below the consumer's position (a leader change lost records the
+    # consumer had already read) and `auto_offset_reset` is :none, so the consumer cannot move itself. `offset` is the
+    # position, `divergent_offset` the first offset known to diverge (nil when the broker no longer knows the
+    # position's epoch). The partition waits for a seek.
+    class LogTruncationError < OffsetOutOfRangeError
+      attr_reader :divergent_offset
+
+      def initialize(topic:, partition:, offset:, divergent_offset: nil, detail: nil)
+        @divergent_offset = divergent_offset
+        super(topic: topic, partition: partition, offset: offset,
+          detail: "the log was truncated#{divergent_offset && " to offset #{divergent_offset}"}#{detail && ", #{detail}"}")
+      end
+    end
   end
 end

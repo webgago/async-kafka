@@ -30,7 +30,7 @@ module Async
               "isolation_level must be :read_uncommitted or :read_committed (got #{value.inspect})")
           }
         schema.option :auto_offset_reset, default: :latest, unit: ":earliest, :latest or :none", java: "auto.offset.reset",
-          doc: "where a partition without a position starts, or restarts after OFFSET_OUT_OF_RANGE; :none raises NoOffsetError / OffsetOutOfRangeError from poll instead",
+          doc: "where a partition without a position starts, or restarts after OFFSET_OUT_OF_RANGE; :none raises NoOffsetError / OffsetOutOfRangeError (LogTruncationError after a log truncation, KIP-320) from poll instead",
           check: ->(name, value) {
             Validate.one_of!(name, value, OFFSET_RESETS,
               "auto_offset_reset must be :earliest, :latest or :none (got #{value.inspect})")

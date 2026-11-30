@@ -32,7 +32,7 @@ class FakeBroker
   FetchFault = Struct.new(:codes, :cut, keyword_init: true)
   # What the broker received in one Fetch / ListOffsets request.
   FetchCall = Struct.new(:request, :broker, :partitions, :at, keyword_init: true)
-  FetchPart = Struct.new(:topic, :partition, :offset, :max_bytes, :epoch)
+  FetchPart = Struct.new(:topic, :partition, :offset, :max_bytes, :epoch, :last_epoch)
   # What the broker received in one Produce request, with the batches decoded by the project's own codec.
   ProduceCall = Struct.new(:request, :broker, :partitions, keyword_init: true)
   PartitionCall = Struct.new(:topic, :partition, :bytes, :batches, keyword_init: true)
@@ -143,7 +143,7 @@ class FakeBroker
   Protocol = Async::Kafka::Protocol
 
   attr_reader :port, :requests, :max_pending, :connections_accepted, :node_id, :directory, :produce_calls,
-    :fetch_calls, :list_offsets_calls, :sasl, :tls_failures, :tls_handshakes
+    :fetch_calls, :list_offsets_calls, :epoch_calls, :sasl, :tls_failures, :tls_handshakes
   attr_accessor :tls
   attr_accessor :produce_hook, :fetch_hook, :throttle_ms
 
@@ -159,6 +159,7 @@ class FakeBroker
     @produce_calls = []
     @fetch_calls = []
     @list_offsets_calls = []
+    @epoch_calls = []
     @api_versions_max = api_versions_max
     @ranges = ranges || Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
     @handlers = {}
@@ -307,6 +308,7 @@ class FakeBroker
     when 0 then produce(request, hook: hook)
     when 1 then fetch(request, hook: hook)
     when 2 then list_offsets(request)
+    when 23 then offset_for_leader_epoch(request)
     when 22 then init_producer_id(request)
     when 19 then create_topics(request)
     when 20 then delete_topics(request)
@@ -586,7 +588,8 @@ class FakeBroker
     message = request.message
     parts = message.topics.flat_map do |topic|
       topic.partitions.map do |p|
-        FetchPart.new(topic.topic, p.partition, p.fetch_offset, p.partition_max_bytes, p.current_leader_epoch)
+        FetchPart.new(topic.topic, p.partition, p.fetch_offset, p.partition_max_bytes, p.current_leader_epoch,
+          p.last_fetched_epoch)
       end
     end
     call = FetchCall.new(request: request, broker: self, partitions: parts, at: Process.clock_gettime(Process::CLOCK_MONOTONIC))
@@ -623,18 +626,28 @@ class FakeBroker
         end
         bytes = "".b
         aborted = []
-        unless code
+        diverging = Messages::FetchResponse::EpochEndOffset.new
+        if code.nil? && part.last_epoch.to_i >= 0
+          # KIP-320: the log of the epoch the consumer last read must still reach its fetch offset.
+          epoch, end_offset = log.end_offset_for_epoch(part.last_epoch)
+          if epoch != part.last_epoch || end_offset < part.offset
+            diverging = Messages::FetchResponse::EpochEndOffset.new(epoch: epoch, end_offset: end_offset)
+            diverged = true
+          end
+        end
+        unless code || diverged
           code, bytes, aborted = log.read(part.offset, part.max_bytes, read_committed: read_committed)
           cut = fault&.cut&.[](tp)
           cut = cut.call(part, bytes.bytesize) if cut.respond_to?(:call)
           bytes = bytes.byteslice(0, bytes.bytesize - cut) if cut&.positive?
         end
+        code ||= 0 # a diverging answer carries no error
         errors ||= code != 0
         total += bytes.bytesize
         preferred = (message.rack_id.to_s.empty? || leader != @node_id) ? nil : @directory.preferred_replica(*tp)
         Messages::FetchResponse::PartitionData.new(partition_index: part.partition, error_code: code,
           high_watermark: log.high_watermark, last_stable_offset: log.last_stable_offset,
-          log_start_offset: log.start_offset, records: bytes, preferred_read_replica: preferred || -1,
+          log_start_offset: log.start_offset, diverging_epoch: diverging, records: bytes, preferred_read_replica: preferred || -1,
           aborted_transactions: aborted.map {|a| Messages::FetchResponse::AbortedTransaction.new(producer_id: a.producer_id, first_offset: a.first_offset)})
       end
       Messages::FetchResponse::FetchableTopicResponse.new(topic: name, partitions: partitions)
@@ -671,5 +684,29 @@ class FakeBroker
       Messages::ListOffsetsResponse::ListOffsetsTopicResponse.new(name: topic.name, partitions: partitions)
     end
     Messages::ListOffsetsResponse.new(topics: topics)
+  end
+
+  # OffsetsForLeaderEpoch (KIP-320): where the log of the asked epoch ends. The leader epoch of the request is checked
+  # like Fetch checks it (FENCED_LEADER_EPOCH 74, UNKNOWN_LEADER_EPOCH 75).
+  def offset_for_leader_epoch(request)
+    message = request.message
+    @epoch_calls << request
+    topics = message.topics.map do |topic|
+      partitions = topic.partitions.map do |p|
+        log = @directory.log(topic.topic, p.partition)
+        leader = @directory.leader(topic.topic, p.partition)
+        code = if leader.nil? then 3
+        elsif leader != @node_id && !@directory.replica?(topic.topic, p.partition, @node_id) then 6
+        elsif p.current_leader_epoch >= 0 && p.current_leader_epoch < log.leader_epoch then 74
+        elsif p.current_leader_epoch > log.leader_epoch then 75
+        else 0
+        end
+        epoch, end_offset = code.zero? ? log.end_offset_for_epoch(p.leader_epoch) : [-1, -1]
+        Messages::OffsetForLeaderEpochResponse::EpochEndOffset.new(error_code: code, partition: p.partition,
+          leader_epoch: epoch, end_offset: end_offset)
+      end
+      Messages::OffsetForLeaderEpochResponse::OffsetForLeaderTopicResult.new(topic: topic.topic, partitions: partitions)
+    end
+    Messages::OffsetForLeaderEpochResponse.new(topics: topics)
   end
 end
