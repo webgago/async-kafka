@@ -66,6 +66,7 @@ module Async
           @queues = {}
           # Queues without a leader (an ordered set), so a wakeup does not look at all the others.
           @unled = {}
+          @held = [] # batches that wait for a metadata round (see #hold)
           # When a queue has to be looked at again: `@expiry` has the delivery_timeout of its oldest unsent batch,
           # `@timers` the linger of its open batch or the retry backoff of its head. Entries whose time is not the
           # queue's current key any more are stale and dropped when they reach the top.
@@ -238,6 +239,27 @@ module Async
           end
           queues.rotate! unless queues.empty? # do not always start with the same partition
           taken
+        end
+
+        # The batch (just requeued after a stale-leader error) is not sent again before the metadata round `epoch` has
+        # completed (see #release_held), or it runs out of its delivery_timeout.
+        def hold(batch, epoch)
+          batch.await_epoch = epoch
+          @held << batch
+        end
+
+        # Lets the held batches go whose round has completed (`epoch` is the highest completed one) or whose topic is in
+        # `topics` (a round of theirs failed: they are retried, and ask again, instead of waiting for later rounds).
+        # Returns whether any was released.
+        def release_held(epoch, topics = [])
+          released = @held.reject! do |batch|
+            wait = batch.await_epoch
+            next true if wait.nil?
+            next false unless wait <= epoch || topics.include?(batch.topic)
+            batch.await_epoch = nil
+            true
+          end
+          !released.nil?
         end
 
         def queue_of(batch) = @queues.fetch([batch.topic, batch.partition])
@@ -547,7 +569,7 @@ module Async
         # else the open batch when its linger is over (it is sealed here).
         def sendable(queue, now)
           if (head = queue.ready.first)
-            return head.retry_at <= now ? head : nil
+            return head.retry_at <= now && head.await_epoch.nil? ? head : nil
           end
           open = queue.open
           return nil unless open && now - open.created_at >= @linger

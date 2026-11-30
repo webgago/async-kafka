@@ -624,12 +624,27 @@ module Async
             @cluster.refresh_metadata!(topics: topics, force: true)
             @topic_watch.report_errors(topics)
             counts = @topic_watch.counts(topics)
-            result = assignor.assign(members, counts)
+            result = Assignors.call(assignor, members, counts, partition_racks(members, topics))
             @topic_watch.remember(topics, counts)
             members.map do |m|
               tps = result.fetch(m.member_id) {[]}.map {|tp| TopicPartition.wrap(tp)}
               SYNC::SyncGroupRequestAssignment.new(member_id: m.member_id,
                 assignment: Protocol::ConsumerProtocol.encode_assignment(tps))
+            end
+          end
+
+          # {TopicPartition => [racks of the brokers holding a replica]} from the cached metadata; nil unless some
+          # member has a rack (nothing to match then).
+          def partition_racks(members, topics)
+            return nil unless members.any? {|m| m.rack_id && !m.rack_id.empty?}
+            snapshot = @cluster.cached_metadata or return nil
+            topics.each_with_object({}) do |topic, acc|
+              info = snapshot.topics[topic]
+              next unless info && info.error_code.zero?
+              info.partitions.each do |p|
+                racks = p.replicas.filter_map {|id| snapshot.brokers[id]&.rack}.uniq
+                acc[TopicPartition.new(topic, p.partition)] = racks unless racks.empty?
+              end
             end
           end
 

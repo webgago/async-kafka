@@ -10,6 +10,7 @@ require_relative "producer"
 require_relative "retry"
 require_relative "runtime"
 require_relative "consumer/group/coordinator"
+require_relative "consumer/offsets"
 require_relative "protocol/consumer_protocol"
 
 module Async
@@ -58,6 +59,11 @@ module Async
       # IncrementalAlterConfigs operations: SET writes a value, DELETE reverts the config to its default.
       CONFIG_SET = 0
       CONFIG_DELETE = 1
+
+      # One committed offset of `list_group_offsets`: `offset` is the next offset the group will read, `leader_epoch`
+      # the epoch of the leader when it was committed (nil when none was recorded), `metadata` the string committed
+      # with it ("" when none).
+      CommittedOffset = Data.define(:offset, :leader_epoch, :metadata)
 
       # What Consumer::Group::Coordinator reads from its settings.
       CoordinatorSettings = Struct.new(:logger, :retry_backoff, :retry_backoff_max, :clock, :random)
@@ -280,6 +286,135 @@ module Async
         nil
       end
 
+      # The committed offsets of a group, as {TopicPartition => CommittedOffset}, sorted by topic and partition.
+      # `partitions:` (TopicPartitions or ["topic", n] Arrays) limits the answer to those; without it every partition
+      # the group has a committed offset for is returned. A partition without a committed offset is left out.
+      # Works for active groups too. Raises Errors::GroupIdNotFound only where the broker does (most answer an empty
+      # Hash for an unknown group).
+      def list_group_offsets(group_id, partitions: nil)
+        check_open!
+        validate_group!(group_id)
+        wanted = partitions && group_partitions!(partitions, :partitions)
+        context = "OffsetFetch #{group_id.inspect}"
+        found = with_group_coordinator(group_id) do |coordinator|
+          version = coordinator.version_for(Protocol::Messages::OffsetFetchRequest)
+          response = coordinator.request(offset_fetch_request(group_id, wanted, version), version: version, timeout: @request_timeout)
+          topics = if version >= 8
+            group = response.groups.find {|g| g.group_id == group_id}
+            raise Errors.exception_for(Errors::Code::COORDINATOR_NOT_AVAILABLE, "#{context}: no answer for the group") unless group
+            Errors.raise_for(group.error_code, context)
+            group.topics
+          else
+            Errors.raise_for(response.error_code, context) if version >= 2
+            response.topics
+          end
+          entries = topics.flat_map do |t|
+            t.partitions.map {|p| [TopicPartition.new(t.name, p.partition_index), p]}
+          end
+          # inside the block: a coordinator error of one partition makes the lookup run again
+          entries.each {|tp, p| Errors.raise_for(p.error_code, "#{context} for #{tp}")}
+          entries
+        end
+        found.reject {|_, p| p.committed_offset < 0}.sort_by(&:first).to_h do |tp, p|
+          [tp, CommittedOffset.new(offset: p.committed_offset, leader_epoch: p.committed_leader_epoch.to_i < 0 ? nil : p.committed_leader_epoch,
+            metadata: p.metadata || "")]
+        end
+      end
+
+      # Sets the committed offsets of a group ({TopicPartition => offset}; keys may also be ["topic", n] Arrays) and
+      # returns nil. The group must be EMPTY (no consumer connected, stop them first): the commit is the one a
+      # consumer outside the group protocol makes (generation -1, no member id), which the broker refuses for a
+      # group with members, and the call then raises Errors::UnknownMemberId (or Errors::IllegalGeneration) with
+      # a message saying so. A group that does not exist yet is created by the commit. The offsets are the next
+      # offset the group will read. Other failures of a partition (Errors::UnknownTopicOrPartition,
+      # Errors::OffsetMetadataTooLarge, ...) are raised after the whole request was answered, the message names every
+      # partition that failed; the other partitions were committed.
+      def alter_group_offsets(group_id, offsets)
+        check_open!
+        validate_group!(group_id)
+        offsets = group_offsets!(offsets)
+        context = "OffsetCommit #{group_id.inspect}"
+        with_group_coordinator(group_id) do |coordinator|
+          version = coordinator.version_for(Protocol::Messages::OffsetCommitRequest)
+          response = coordinator.request(offset_commit_request(group_id, offsets), version: version, timeout: @request_timeout)
+          failed = response.topics.flat_map do |t|
+            t.partitions.reject {|p| p.error_code.zero?}.map {|p| [TopicPartition.new(t.name, p.partition_index), p.error_code]}
+          end
+          raise_partition_errors(failed, context, hint_codes: NOT_EMPTY_CODES,
+            hint: "the group has members: stop its consumers first, offsets of an active group cannot be altered")
+          missing = offsets.keys - response.topics.flat_map {|t| t.partitions.map {|p| TopicPartition.new(t.name, p.partition_index)}}
+          raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "#{context}: no answer for #{missing.join(", ")}") unless missing.empty?
+        end
+        nil
+      end
+
+      # Deletes the committed offsets of a group for `partitions` (TopicPartitions or ["topic", n] Arrays) and returns
+      # nil; the group then starts those partitions from its auto.offset.reset. Offsets of a topic the group is
+      # actively subscribed to cannot be deleted: its partitions fail with Errors::GroupSubscribedToTopic (the other
+      # partitions are deleted; the message names every partition that failed). Raises Errors::GroupIdNotFound for
+      # an unknown group, Errors::NonEmptyGroup when the group has members and no subscription to the topic can be
+      # told apart, and the broker's error for a partition (Errors::UnknownTopicOrPartition, ...).
+      def delete_group_offsets(group_id, partitions)
+        check_open!
+        validate_group!(group_id)
+        wanted = group_partitions!(partitions, :partitions)
+        raise ConfigError, "partitions must not be empty" if wanted.empty?
+        context = "OffsetDelete #{group_id.inspect}"
+        with_group_coordinator(group_id) do |coordinator|
+          version = coordinator.version_for(Protocol::Messages::OffsetDeleteRequest)
+          topics = wanted.group_by(&:topic).map do |name, list|
+            Protocol::Messages::OffsetDeleteRequest::OffsetDeleteRequestTopic.new(name: name,
+              partitions: list.map {|tp| Protocol::Messages::OffsetDeleteRequest::OffsetDeleteRequestPartition.new(partition_index: tp.partition)})
+          end
+          response = coordinator.request(Protocol::Messages::OffsetDeleteRequest.new(group_id: group_id, topics: topics),
+            version: version, timeout: @request_timeout)
+          Errors.raise_for(response.error_code, context)
+          failed = response.topics.flat_map do |t|
+            t.partitions.reject {|p| p.error_code.zero?}.map {|p| [TopicPartition.new(t.name, p.partition_index), p.error_code]}
+          end
+          raise_partition_errors(failed, context)
+          answered = response.topics.flat_map {|t| t.partitions.map {|p| TopicPartition.new(t.name, p.partition_index)}}
+          missing = wanted - answered
+          raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "#{context}: no answer for #{missing.join(", ")}") unless missing.empty?
+        end
+        nil
+      end
+
+      # Moves the committed offsets of a group on `topic` (every partition) to the start (`to: :earliest`), the end
+      # (`to: :latest`) or the first record at or after a Time (`to: Time`; the end for a partition without such a
+      # record). The group must be empty (see #alter_group_offsets). Returns the new offsets as
+      # {TopicPartition => offset}.
+      def reset_group_offsets(group_id, topic, to:)
+        check_open!
+        validate_group!(group_id)
+        validate_name!(topic)
+        timestamp = case to
+        when :earliest then Consumer::Offsets::EARLIEST
+        when :latest then Consumer::Offsets::LATEST
+        when Time then (to.to_r * 1000).floor
+        else raise ConfigError, "to must be :earliest, :latest or a Time (got #{to.inspect})"
+        end
+        info = @cluster.refresh_metadata!(topics: [topic], force: true).topics[topic]
+        Errors.raise_for(info.error_code, "topic #{topic.inspect}") if info
+        raise Errors.exception_for(Errors::Code::UNKNOWN_TOPIC_OR_PARTITION, "topic #{topic.inspect} does not exist") unless info
+        tps = info.partitions.map {|p| TopicPartition.new(topic, p.partition)}.sort
+        offsets = Consumer::Offsets.new(@cluster, isolation_level: 0, request_timeout: @request_timeout,
+          retry_backoff: @coordinator_settings.retry_backoff, retry_backoff_max: @coordinator_settings.retry_backoff_max,
+          api_timeout: @request_timeout, clock: @coordinator_settings.clock, random: @coordinator_settings.random)
+        begin
+          found = offsets.lookup(tps.to_h {|tp| [tp, timestamp]})
+          if timestamp >= 0
+            ends = (missing = tps.select {|tp| found[tp].offset < 0}).empty? ? {} : offsets.lookup(missing.to_h {|tp| [tp, Consumer::Offsets::LATEST]})
+            found = found.merge(ends)
+          end
+        ensure
+          offsets.close
+        end
+        target = tps.to_h {|tp| [tp, found.fetch(tp).offset]}
+        alter_group_offsets(group_id, target)
+        target
+      end
+
       def close
         return self if @closed
         @closed = true
@@ -324,6 +459,60 @@ module Async
             raise ConfigError, "a broker is named by its node id (got #{resource_name.inspect})"
           [node, node.to_s]
         end
+      end
+
+      # Group errors a commit with generation -1 gets from a group that has members.
+      NOT_EMPTY_CODES = [Errors::Code::UNKNOWN_MEMBER_ID, Errors::Code::ILLEGAL_GENERATION].freeze
+
+      def group_partitions!(partitions, name)
+        raise ConfigError, "#{name} must be an Array of TopicPartitions or [topic, partition] pairs (got #{partitions.inspect})" unless partitions.is_a?(Array)
+        partitions.map {|tp| TopicPartition.wrap(tp)}.uniq
+      rescue ArgumentError => e
+        raise ConfigError, e.message
+      end
+
+      def group_offsets!(offsets)
+        raise ConfigError, "offsets must be a non-empty Hash of TopicPartition => offset (got #{offsets.inspect})" unless offsets.is_a?(Hash) && !offsets.empty?
+        offsets.to_h do |tp, offset|
+          raise ConfigError, "the offset of #{tp.inspect} must be a non-negative Integer (got #{offset.inspect})" unless offset.is_a?(Integer) && offset >= 0
+          [group_partitions!([tp], :offsets).first, offset]
+        end
+      end
+
+      def offset_fetch_request(group_id, partitions, version)
+        topics = partitions&.group_by(&:topic)
+        if version >= 8
+          list = topics&.map {|name, tps| Protocol::Messages::OffsetFetchRequest::OffsetFetchRequestTopics.new(name: name, partition_indexes: tps.map(&:partition))}
+          group = Protocol::Messages::OffsetFetchRequest::OffsetFetchRequestGroup.new(group_id: group_id, topics: list)
+          Protocol::Messages::OffsetFetchRequest.new(groups: [group])
+        else
+          list = topics&.map {|name, tps| Protocol::Messages::OffsetFetchRequest::OffsetFetchRequestTopic.new(name: name, partition_indexes: tps.map(&:partition))}
+          raise UnsupportedVersionError, "the broker cannot list every committed offset of a group (needs OffsetFetch v2)" if list.nil? && version < 2
+          Protocol::Messages::OffsetFetchRequest.new(group_id: group_id, topics: list)
+        end
+      end
+
+      def offset_commit_request(group_id, offsets)
+        topics = offsets.group_by {|tp, _| tp.topic}.map do |name, entries|
+          partitions = entries.map do |tp, offset|
+            Protocol::Messages::OffsetCommitRequest::OffsetCommitRequestPartition.new(partition_index: tp.partition,
+              committed_offset: offset, committed_leader_epoch: -1, committed_metadata: nil)
+          end
+          Protocol::Messages::OffsetCommitRequest::OffsetCommitRequestTopic.new(name: name, partitions: partitions)
+        end
+        Protocol::Messages::OffsetCommitRequest.new(group_id: group_id, generation_id_or_member_epoch: -1, member_id: "",
+          group_instance_id: nil, topics: topics)
+      end
+
+      # Raises for [[tp, code], ...]: a coordinator error as it is (the caller looks the coordinator up again),
+      # else the first error with every failed partition named in the message.
+      def raise_partition_errors(failed, context, hint_codes: [], hint: nil)
+        return if failed.empty?
+        first = failed.find {|_, code| COORDINATOR_TROUBLE.include?(code)} || failed.first
+        names = failed.map {|tp, code| "#{tp} (#{Errors.for_code(code).name})"}.join(", ")
+        reason = "#{context}: failed for #{names}"
+        reason += ": #{hint}" if hint && hint_codes.include?(first[1])
+        raise Errors.exception_for(first[1], reason)
       end
 
       def validate_group!(group_id)

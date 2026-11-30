@@ -53,6 +53,12 @@ The processing tests (`test/integration/processing.rb`, same `KAFKA_CONTAINER` n
 last part) compare committed offsets with `kafka-consumer-groups.sh`, kill a consuming Ruby process with SIGKILL and
 run the real `async-runner` executable (`--forked` and `--threaded`, SIGTERM, exit codes); they take a few minutes.
 
+The compression tests (`test/integration/compression.rb`, `KAFKA_CONTAINER` required, the snappy, extlz4 and zstd-ruby
+gems installed) write snappy, lz4 and zstd batches with our producer and read them with `kafka-console-consumer.sh`,
+write them with `kafka-console-producer.sh` and `kafka-producer-perf-test.sh` (Java client, batches of several hundred
+KB) and read them with our consumer, and check the stored codec with `kafka-dump-log.sh`; they take a few minutes
+(each Java tool starts a JVM).
+
 The producer integration tests (`test/integration/producer.rb`) read records back with the broker's own
 `kafka-console-consumer.sh` and `kafka-dump-log.sh`, which run inside its Docker container. Name the container
 to enable those checks (without it only the client-side checks run):
