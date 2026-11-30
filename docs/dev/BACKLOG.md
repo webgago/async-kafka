@@ -1,8 +1,8 @@
 # Backlog
 
-One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`). It records facts, not priorities:
+One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`) plus the changes merged since (PRs #37 to #42, `ef88fbb`). It records facts, not priorities:
 the order is by area, the ids are stable (`B-01`, ...), and nothing here says what to do first. Flaky tests are not
-listed: the test suite is treated as stable.
+listed unless one was seen failing in CI (B-47): the test suite is otherwise treated as stable.
 
 Status values: **DONE** (was open, now built or fixed; the entry stays so that its id and history do not move),
 **NOT BUILT** (a feature that does not exist), **PARTIAL** (exists, with a stated gap), **KNOWN LIMIT**
@@ -54,13 +54,14 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-37 | Admin: everything beyond create/list/delete topic | PARTIAL | Admin |
 | B-38 | Admin is outside `ClientLifecycle`, `Options` and `KAFKA_BOOTSTRAP_SERVERS` | DONE | Admin |
 | B-39 | Java option-name accuracy notes in the option schemas | PARTIAL | Docs |
-| B-40 | Examples, security suite and restart suite are not run by CI | PARTIAL | Tooling/Environment |
+| B-40 | Examples, security suite and restart suite are not run by CI | DONE | Tooling/Environment |
 | B-41 | async-runner 0.2.0 is GitHub-only; no `--commit` CLI flag | KNOWN LIMIT | Tooling/Environment |
 | B-42 | The examples broker is unsuitable for the group integration tests | PARTIAL | Tooling/Environment |
 | B-43 | Kafka 3.x was never exercised | UNVERIFIED | Compatibility |
 | B-44 | Snappy Xerial framing and the lz4 gem choice | UNVERIFIED | Compatibility |
 | B-45 | Default `group.version` for KIP-848 on 4.0 brokers | UNVERIFIED | Compatibility |
 | B-46 | Research sources not read in full | UNVERIFIED | Compatibility |
+| B-47 | A SASL re-authentication ordering test failed once in CI | UNVERIFIED | Security |
 
 ## Protocol/Fetch
 
@@ -507,7 +508,9 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
   `test/async/kafka/admin.rb` (against the in-process fake broker only).
 - **Origin:** RECOMMENDATIONS A-H2; PLAN milestone 10b.
 - **Known / not known:** Group requests go to the coordinator found with `Consumer::Group::Coordinator` (FindCoordinator,
-  looked up again on NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE or COORDINATOR_LOAD_IN_PROGRESS, 3 attempts). A group
+  looked up again on NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE or COORDINATOR_LOAD_IN_PROGRESS, 3 attempts). The
+  coordinator is created for each call and its connections are dropped when the call ends (a coordinator cached per group
+  kept one socket per inspected group until `close`), so every call pays a FindCoordinator; the cost was not measured. A group
   the coordinator reports as `Dead` raises `Errors::GroupIdNotFound`; `delete_group` of a group with members raises
   `Errors::NonEmptyGroup`. `list_groups` fails with the first broker's error instead of returning a partial list.
   `DescribeGroups` v6 (group-level error message), v5 `include_authorized_operations` and ListGroups v5 (`types_filter`,
@@ -572,20 +575,26 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-40. Examples, security suite and restart suite are not run by CI
 
-- **Status:** PARTIAL
-- **What:** CI runs `bundle exec sus` for every push and pull request, and `rake test:integration` on pushes to `main`
-  (Ruby 3.3 and 3.4). It does not run `rake test:integration:security`, `rake test:integration:restart` or any script in
-  `examples/` (eight numbered scripts, `consume.rb`, `consume_standalone.rb`); the examples were never run against a
-  broker as part of an automated check.
-- **Update:** branch `ci-suites` adds the jobs `examples` (new `rake test:integration:examples`, the examples compose
-  file), `security` (`security/up.sh`, `rake test:integration:security`) and `restart` (`rake test:integration:restart`)
-  to `.github/workflows/test.yaml`, on pushes to `main` and manual dispatch, one runner each. Status PARTIAL until they
-  have run green once in CI: they were written and checked by reading only (the YAML parses; nothing was executed).
-- **Evidence:** `.github/workflows/test.yaml:10-21,23-61`; `Rakefile:13,30,39`; `examples/README.md:23-34`.
+- **Status:** DONE
+- **What:** CI used to run `bundle exec sus` for every push and pull request and `rake test:integration` on pushes to
+  `main` (Ruby 3.3 and 3.4), and nothing else: the security suite, the restart suite and the scripts in `examples/`
+  (eight numbered scripts, `consume.rb`, `consume_standalone.rb`) were never run against a broker automatically.
+- **Update:** since PR #37 `.github/workflows/test.yaml` has the jobs `examples` (`rake test:integration:examples`
+  against the examples compose file, with `EXAMPLES_RUNNER=1`), `security` (`security/up.sh`,
+  `rake test:integration:security`) and `restart` (`rake test:integration:restart`), on pushes to `main` and manual
+  dispatch, one runner each. First runs on `main`: `security`, `restart` and both `integration` jobs were green at
+  `7c96da5`; `examples` failed because `consume_standalone.rb` ended with an `Interrupt` backtrace and a SIGINT exit
+  status when stopped with SIGTERM (it lacked the `rescue Interrupt` that `Async::Kafka.consume` has), fixed in PR #42,
+  after which `examples` and `security` were green at `ef88fbb`. DONE means the suites now run in CI; a job can still
+  fail for its own reasons (see B-47 for one flaky unit test).
+- **Evidence:** `.github/workflows/test.yaml`; `Rakefile` (`test:integration:examples`, `:security`, `:restart`);
+  `examples/README.md:23-34`; `examples/consume_standalone.rb`.
 - **Origin:** the 2026-11 handoff (sections 5.2 and 5.6).
-- **Known / not known:** Not known: whether all examples still run against 4.0.0 after PRs #20 to #34 (they use `Admin`,
-  `TopicPartition`, the one-argument handler contract).
-- **Repro:** n/a.
+- **Known / not known:** Known: all eight numbered examples and `consume_standalone.rb` run against a 4.0.0 broker.
+  Not known: results of the `integration` and `restart` jobs at `ef88fbb` (still running when this was written). The
+  jobs run only on pushes to `main` and manual dispatch, not on pull requests, so a broken example is found after the
+  merge (as happened with PR #37).
+- **Repro:** `bundle exec rake test:integration:examples` against `docker compose -f examples/docker-compose.yml up -d`.
 
 ### B-41. async-runner 0.2.0 is GitHub-only; no `--commit` CLI flag
 
@@ -683,3 +692,21 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 - **Origin:** PLAN section 7.
 - **Known / not known:** n/a.
 - **Repro:** n/a.
+
+### B-47. A SASL re-authentication ordering test failed once in CI
+
+- **Status:** UNVERIFIED
+- **What:** In the CI run of PR #40 (head `e6a8280`, Ruby 3.4) the test "keeps arrival order for requests that arrive
+  while the replay is running" (`test/async/kafka/security_reauth.rb:189`) errored with
+  `Async::Kafka::ConnectionClosedError: 127.0.0.1:<port> closed the connection before a response frame`
+  (`connection.rb:394`, `read_frame`, from `read_loop`). The re-run passed, and the test passed 5 of 5 times locally on
+  the same code. The PR changed nothing in `connection.rb` or the security code. The failure came while five PRs ran
+  their suites at the same time; the cause (a slow runner in the fake SASL server or the test, or a real race in the
+  replay path of B-35) was not found.
+- **Evidence:** the CI log of that run only; `test/async/kafka/security_reauth.rb:189`, `connection.rb:394`.
+- **Origin:** PR #40 CI, 2026-11-30.
+- **Known / not known:** Known: one failure, not reproduced. Not known: whether it is a test timing problem or a bug.
+  A second flaky test seen in the same hour, `test/async/kafka/group_basic.rb:49` (a fixed `sleep 0.2` before reading
+  the recorded OffsetFetch request; failed on Ruby 3.3 for PR #38 and on 3.4 for PR #41), was fixed in PR #41 by waiting
+  for the requests.
+- **Repro:** none; `bundle exec sus test/async/kafka/security_reauth.rb` repeatedly, ideally under CPU load.
