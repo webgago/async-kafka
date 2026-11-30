@@ -164,23 +164,47 @@ describe "known limit: a commit already on the wire is not recalled" do
   end
 end
 
-describe "known limit: a failing coordinator lookup after the consumer closed" do
-  it "keeps redialling FindCoordinator until api_timeout" do
+describe "known limit: a failing coordinator lookup after the consumer closed (fixed)" do
+  it "stops redialling FindCoordinator once the consumer closed, instead of running to api_timeout" do
     gt_run do |broker, coordinator, _events, task|
       cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 1)
-      consumer = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "c1", api_timeout: 1.0, close_timeout: 0.3,
+      consumer = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "c1", api_timeout: 1.5, close_timeout: 0.3,
         retry_backoff: 0.02, retry_backoff_max: 0.05))
       begin
         consumer.assign([KL_TP["t", 0]])
         coordinator.fail(10, 15, times: 100_000) # COORDINATOR_NOT_AVAILABLE for every lookup
         outcome = nil
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         reader = task.async {outcome = ct_outcome {consumer.committed([KL_TP["t", 0]])}}
         expect(ct_until {broker.requests_for(10).size >= 3}).to be == true
         consumer.close
         at_close = broker.requests_for(10).size
         reader.wait
-        puts "  lookups at close: #{at_close}, total: #{broker.requests_for(10).size}, outcome: #{outcome.class}"
-        expect(broker.requests_for(10).size).to be > at_close + 3
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.8 # api_timeout is 1.5 s
+        expect(broker.requests_for(10).size).to be <= at_close + 2
+        expect(outcome).to be_a(CK::ConsumerClosedError)
+      ensure
+        cluster.close
+      end
+    end
+  end
+
+  it "stops a failing lookup of a synchronous commit as well" do
+    gt_run do |broker, coordinator, _events, task|
+      cluster = CK::Cluster.new(bootstrap_servers: broker.address, request_timeout_overhead: 1)
+      consumer = CK::Consumer.new(cluster: cluster, **gt_options(client_id: "c1", api_timeout: 1.5, close_timeout: 0.3,
+        retry_backoff: 0.02, retry_backoff_max: 0.05))
+      begin
+        consumer.assign([KL_TP["t", 0]])
+        coordinator.fail(10, 15, times: 100_000)
+        outcome = nil
+        committer = task.async {outcome = ct_outcome {consumer.commit({KL_TP["t", 0] => 1})}}
+        expect(ct_until {broker.requests_for(10).size >= 3}).to be == true
+        consumer.close
+        at_close = broker.requests_for(10).size
+        committer.wait
+        expect(broker.requests_for(10).size).to be <= at_close + 2
+        expect(outcome).to be_a(CK::ConsumerClosedError)
       ensure
         cluster.close
       end

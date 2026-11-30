@@ -128,7 +128,7 @@ module Async
                 next stored if pending.empty?
               end
               check_open!
-              @coordinator.ensure!(deadline: [left.call, 0].max)
+              @coordinator.ensure!(deadline: [left.call, 0].max, abandon: @closed)
               check_open!
               # The lookup (or joining another fiber's lookup) can suspend this fiber for a long time, long enough
               # for a newer commit of the same partition to complete: check again right before every send,
@@ -152,7 +152,7 @@ module Async
             closed = "the consumer was closed before the read of the committed offsets finished"
             Retry.until_deadline(started + timeout, backoff: @backoff, classify: Retry::TRANSIENT, clock: clock) do
               check_open!(closed)
-              @coordinator.ensure!(deadline: [left.call, 0].max)
+              @coordinator.ensure!(deadline: [left.call, 0].max, abandon: @closed)
               check_open!(closed)
               attempt_fetch(tps, left.call) # the lookup used part of the budget
             end
