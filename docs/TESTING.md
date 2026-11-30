@@ -283,3 +283,48 @@ that stay below the deadline because a request carries what accumulated in a few
 connections through the proxy, several brokers (the cluster suite covers leader changes), a proxy that corrupts bytes
 (`TLS`/CRC would catch it, but nothing here injects it), DNS failures, the transactional producer under faults, and
 the KIP-848 consumer protocol.
+
+## The soak
+
+The unit tests check that internal tables shrink and buffers stay bounded; `soak/run.rb` measures it against a real
+broker over time. It is not part of `bundle exec sus` (it lives outside `test/`; only its trend arithmetic,
+`soak/analysis.rb`, has a unit test, `test/soak_analysis.rb`).
+
+```sh
+docker compose up -d
+SOAK_DURATION=300 bundle exec rake soak          # ~5 minutes; KAFKA_BOOTSTRAP defaults to localhost:9092
+```
+
+One reactor runs: an idempotent producer (`SOAK_RATE` records/s over 8 topics of 3 partitions, plus the newest churn
+topic), topics created every `SOAK_CHURN_EVERY` seconds and deleted two generations later (the producer's per-topic
+state and the pattern-subscribed processor's metadata must forget them; `metadata_max_idle` is 30 s), a `Processor`
+with a topic pattern, a consumer group whose members join and leave (a rebalance each time), an `Admin` making
+periodic calls (and opening a short-lived second one), and a connection storm every `SOAK_STORM_EVERY` seconds (a
+`socket_factory` that remembers the sockets and shuts them all down). In CI the workflow also restarts the broker's
+container every few minutes.
+
+Every `SOAK_INTERVAL` seconds (10) after a full `GC.start` it samples RSS, `GC.stat` (live slots, old objects,
+allocated and freed totals), open file descriptors, the number of live instances of `Connection`, `Async::Task`,
+`Fiber`, `Thread`, `IO` (and, as `live_tasks`, only the unfinished tasks), producer `Batch`, consumer `PartitionBuffer`, `Producer` and `Consumer` (one
+`ObjectSpace.each_object` pass), and the workload counters (produced, delivered, processed, errors, storms, ...). The
+samples go to `SOAK_CSV` (`soak-samples.csv`).
+
+Pass/fail looks only at the samples after the warm-up (`SOAK_WARMUP`, 20 % of the run, at most 3 minutes). For each
+series it compares the median of the first quarter of those samples with the median of the last quarter (medians,
+because members joining and leaving put a sawtooth on every count) and fails the run when the last exceeds the first by
+more than the series' slack: memory-like series (`heap_live_slots`, `old_objects`: 10 %, `rss_kb`: 20 % plus 16 MB, because a broker outage leaves a malloc high-water mark of buffered batches behind, a step per restart and flat in between) by a
+percentage, counts that must return to a baseline (`fds`, `connections`, `tasks`, `live_tasks`, `fibers`, `threads`, `ios`, `batches`,
+`buffers`, `producers`, `consumers`) by a few units (the `LIMITS` table in `soak/run.rb`; `SOAK_SLACK_<COLUMN>` overrides
+one). The report also prints the least-squares slope per minute and the fitted growth of every series, and the 15
+largest object-count changes by class between the first and the last post-warm-up sample, which is where to start
+looking when a series fails, together with the live tasks by annotation and the finished-but-still-referenced tasks (with the classes referencing a few of them) printed at the end (then add `ObjectSpace.trace_object_allocations` around the suspect class). A run in which
+nothing was delivered or processed fails too. `SOAK_NO_FAIL=1` reports without failing.
+
+CI: `.github/workflows/soak.yaml`, on `schedule` (nightly, 30 minutes) and `workflow_dispatch` (inputs
+`duration_minutes`, default 10, and `restart_every_minutes`, default 4; 0 never restarts), never on pull requests, one
+Kafka 4.0.0 broker from `docker-compose.yml`. The samples and the log are uploaded as the `soak-samples` artifact. A new
+dispatch on the same ref cancels the running one.
+
+Not covered: a multi-broker cluster (leader changes under load, see the cluster suite), TLS/SASL connections (and
+re-authentication), transactions, the KIP-848 consumer protocol, compression codecs, and runs longer than the
+nightly 30 minutes (a leak slower than the slack over that window would not show).
