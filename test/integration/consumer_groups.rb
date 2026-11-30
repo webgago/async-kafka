@@ -72,14 +72,33 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
       "--members", "--verbose", allow_failure: true)
     lines = out.lines(chomp: true).reject(&:empty?)
     header = lines.shift&.split || []
+    # Kafka 4.0 prints CURRENT-ASSIGNMENT ("topic:0,1;..."); 3.x prints ASSIGNMENT without topic names ("(0,1)"),
+    # so there the partitions come from the per-partition rows of the plain --describe.
+    by_member = header.include?("CURRENT-ASSIGNMENT") ? nil : ig_assignments_by_member(group)
     lines.map do |line|
       row = header.zip(line.split).to_h
-      assignment = row["CURRENT-ASSIGNMENT"].to_s.split(";").flat_map do |entry|
-        topic, parts = entry.split(":")
-        parts.to_s.split(",").map {|p| IT::TopicPartition[topic, p.to_i]}
+      assignment = if by_member
+        by_member.fetch(row["CONSUMER-ID"], [])
+      else
+        row["CURRENT-ASSIGNMENT"].to_s.split(";").flat_map do |entry|
+          topic, parts = entry.split(":")
+          parts.to_s.split(",").map {|p| IT::TopicPartition[topic, p.to_i]}
+        end
       end
       {consumer_id: row["CONSUMER-ID"], instance: row["GROUP-INSTANCE-ID"], client: row["CLIENT-ID"],
        assignment: assignment}
+    end
+  end
+
+  def ig_assignments_by_member(group)
+    out = ig_cli("kafka-consumer-groups.sh", "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
+      allow_failure: true)
+    lines = out.lines(chomp: true).reject(&:empty?)
+    header = lines.shift&.split || []
+    lines.each_with_object({}) do |line, by_member|
+      row = header.zip(line.split).to_h
+      next unless row["CONSUMER-ID"] && row["PARTITION"]
+      (by_member[row["CONSUMER-ID"]] ||= []) << IT::TopicPartition[row["TOPIC"], row["PARTITION"].to_i]
     end
   end
 
@@ -99,9 +118,11 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
   def ig_state(group)
     out = ig_cli("kafka-consumer-groups.sh", "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
       "--state", allow_failure: true)
-    lines = out.lines(chomp: true).reject(&:empty?)
-    header = lines.shift&.split(/\s{2,}/) || []
-    header.zip((lines.first || "").split(/\s{2,}/)).to_h
+    # The last three columns are ASSIGNMENT-STRATEGY, STATE and #MEMBERS. The first ones run together when the group
+    # name fills its column ("name host:port  (id)"), so only the end of the row is parsed.
+    row = out.lines(chomp: true).reject(&:empty?).last.to_s
+    match = row.match(/(\S+)\s+(\S+)\s+(\d+)\s*\z/) or return {}
+    {"ASSIGNMENT-STRATEGY" => match[1], "STATE" => match[2], "#MEMBERS" => match[3]}
   end
 
   def ig_consumer(group, client, **options)

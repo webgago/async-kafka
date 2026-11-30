@@ -28,9 +28,16 @@ jobs:
       fail-fast: false
       matrix:
         ruby: ["3.3", "3.4"]
+        kafka: ["4.0.0"]
+        include:
+          # One Kafka 3.x broker, on one Ruby, to catch 4.0-only assumptions.
+          - ruby: "3.4"
+            kafka: "3.9.2"
+    name: integration (ruby ${{ matrix.ruby }}, kafka ${{ matrix.kafka }})
     env:
       BUNDLE_WITH: runner
       LANG: C.UTF-8
+      KAFKA_VERSION: ${{ matrix.kafka }}
     steps:
       - uses: actions/checkout@v6
       - uses: ruby/setup-ruby@v1
