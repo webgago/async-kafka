@@ -81,11 +81,11 @@ namespace :test do
       end
     end
 
-    desc "Multi-broker tests (leader change, fetch sessions across a leader change, topic ids across delete and recreate, follower fetching, KIP-320 truncation, transaction coordinator failover); start the cluster with docker compose -f test/integration/cluster/docker-compose.yml up -d --wait, they stop and start its containers"
+    desc "Multi-broker tests (leader change, fetch sessions across a leader change, topic ids across delete and recreate, follower fetching, KIP-320 truncation, transaction coordinator failover, group coordinator kill); start the cluster with docker compose -f test/integration/cluster/docker-compose.yml up -d --wait, they stop and start its containers"
     task :cluster do
       ENV["KAFKA_CLUSTER"] = "1"
       # Each file leaves all three brokers running; separate processes keep one from leaking state into the next.
-      %w[producer_leader_change fetch_session_leader_change topic_id_recreate follower_fetching log_truncation transaction_coordinator_failover].each {|file| sh "bundle exec sus test/integration/cluster/#{file}.rb"}
+      %w[producer_leader_change fetch_session_leader_change topic_id_recreate follower_fetching log_truncation transaction_coordinator_failover group_coordinator_kill].each {|file| sh "bundle exec sus test/integration/cluster/#{file}.rb"}
     end
 
     desc "Integration tests including the ones that restart the broker's container (KAFKA_CONTAINER required), one file per process"

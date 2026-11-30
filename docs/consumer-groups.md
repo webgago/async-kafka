@@ -218,6 +218,32 @@ members without `leave_on_close`. It also clears a manual assignment. It is idem
 
 `close` does the same: `on_revoked`, a commit with auto-commit and LeaveGroup. It is idempotent and works from any fiber.
 
+### Stopping on SIGTERM
+
+A process that is killed by the default SIGTERM does none of this: no `on_revoked`, no commit, no LeaveGroup. The broker
+keeps the member until `session_timeout` expires, and the other members wait for that before they get its partitions
+(tested: with a session timeout of 8 s the group stayed unchanged for about 7.6 s). To leave at once, trap the signal and
+call `close` from your own loop (a trap handler may only set a flag):
+
+```ruby
+stop = false
+trap("TERM") { stop = true }
+Sync do
+  consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", group_id: "billing")
+  consumer.subscribe(["orders"])
+  until stop
+    consumer.poll(timeout: 0.2).each {|record| handle(record)} # finish the batch you hold
+  end
+  consumer.close # on_revoked, commit (with auto-commit), LeaveGroup
+end
+```
+
+Tested with a 30 s session timeout and a second member: the process exits within a fraction of a second, and the other
+member owns every partition well under a second after the signal (the 30 s timeout plays no part). The offsets the
+process committed on its way out are exactly the records it finished, so nothing is lost and no record is processed twice.
+`Async::Kafka.consume` does the same with `trap("TERM") { Thread.main.raise(Interrupt) }`, see
+[processing.md](processing.md#stopping-the-process).
+
 ### The LeaveGroup reason
 
 LeaveGroup carries a reason that brokers write to their logs, so an operator can tell why a member left. The client

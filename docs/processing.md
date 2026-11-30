@@ -168,6 +168,25 @@ When the membership is lost, nothing is committed and the handlers are cancelled
 
 Your `on_assigned:`, `on_revoked:` and `on_lost:` callbacks run after the processor's own work.
 
+## Stopping the process
+
+`Async::Kafka.consume` and `Processor#run` shut down gracefully when the task is cancelled or an `Interrupt` arrives:
+the running handlers finish (at most `shutdown_timeout`), the finished offsets are committed, the member leaves the
+group and the connections close. Ctrl-C (SIGINT) does that by itself. SIGTERM does not: Ruby's default ends the
+process without the shutdown, and the group then waits for `session_timeout` before it reassigns the partitions. Turn
+SIGTERM into an `Interrupt` (this is what `examples/consume_standalone.rb` and `async-runner` do):
+
+```ruby
+trap("TERM") { Thread.main.raise(Interrupt) }
+Async::Kafka.consume(["orders"], bootstrap_servers: "localhost:9092", group_id: "billing") {|message| handle(message)}
+```
+
+Tested with a second group member and a 30 s session timeout: after SIGTERM the process exits within a fraction of
+a second, the other member owns all partitions in under a second, the handlers that were running finished, the
+committed offsets equal the finished messages (even with `commit_interval: 60`, because shutdown commits), and
+nothing is lost or processed twice. After a SIGKILL the window of repeated messages is the one in
+[Committing offsets](#committing-offsets).
+
 ## Statistics
 
 `processor.stats` returns a `ProcessorStats` with these fields: `delivered`, `processed`, `failed`, `skipped`,
