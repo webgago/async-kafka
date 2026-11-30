@@ -14,13 +14,19 @@ module Async
             @config = config
           end
 
-          # n,,\x01auth=Bearer <token>\x01[key=value\x01...]\x01
+          # n,[a=<authzid>],\x01auth=Bearer <token>\x01[key=value\x01...]\x01
           def initial_response
             token = @config.token
-            message = +"n,,\x01auth=Bearer #{token.value}\x01"
+            @token = token
+            message = +"#{gs2_header}\x01auth=Bearer #{token.value}\x01"
             token.extensions.each {|key, value| message << "#{key}=#{value}\x01"}
             message << "\x01"
             message.b
+          end
+
+          # The broker rejected the token this exchange sent: let a caching token provider drop it.
+          def rejected!
+            @config.token_rejected(@token.value) if @token
           end
 
           # An empty answer means success. A non-empty one is the error challenge: the client acknowledges it with a
@@ -29,6 +35,16 @@ module Async
             return nil if challenge.nil? || challenge.empty?
             @server_error = challenge.dup.force_encoding(Encoding::UTF_8).scrub
             "\x01".b
+          end
+
+          private
+
+          # RFC 7628 uses the GS2 header of RFC 5801: no channel binding, an optional authorization identity in which
+          # '=' and ',' are written =3D and =2C.
+          def gs2_header
+            authzid = @config.authzid
+            return "n,," if authzid.nil? || authzid.empty?
+            "n,a=#{authzid.gsub("=", "=3D").gsub(",", "=2C")},"
           end
         end
       end
