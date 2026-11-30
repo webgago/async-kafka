@@ -201,7 +201,39 @@ jobs:
       - name: Start the three-broker cluster
         run: docker compose -f test/integration/cluster/docker-compose.yml up -d --wait
       - name: Cluster integration tests
-        run: bundle exec rake test:integration:cluster
+        run: bundle exec rake test:integration:cluster:basic
+      - name: Broker logs
+        if: failure()
+        run: docker compose -f test/integration/cluster/docker-compose.yml logs --tail 200
+      - name: Stop the cluster
+        if: always()
+        run: docker compose -f test/integration/cluster/docker-compose.yml down -v
+
+  # The chaos tests on the same three-broker cluster (frozen broker, rolling restart, full outage, broker on a new IP), a job of its own
+  # because they take about 20 minutes: the producer and the consumer group run through every disturbance. One of them runs its
+  # client in a ruby container on the compose network.
+  cluster-chaos:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.0.0", "4.4.0"]
+    name: cluster-chaos (kafka ${{ matrix.kafka }})
+    env:
+      KAFKA_VERSION: ${{ matrix.kafka }}
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Start the three-broker cluster
+        run: docker compose -f test/integration/cluster/docker-compose.yml up -d --wait
+      - name: Cluster chaos tests
+        run: bundle exec rake test:integration:cluster:chaos
       - name: Broker logs
         if: failure()
         run: docker compose -f test/integration/cluster/docker-compose.yml logs --tail 200

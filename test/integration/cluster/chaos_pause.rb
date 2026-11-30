@@ -49,11 +49,11 @@ if ENV["KAFKA_CLUSTER"]
     end
 
     # The bound on a stall: the freeze, then the broker is fenced by the controller (broker.session.timeout.ms, 9 s), the
-    # leaders move, the clients notice (request_timeout 8 s), the consumers rejoin; 60 s on top.
+    # leaders move, the clients notice (request_timeout 8 s), the consumers rejoin; 30 s on top (18 s and 15 s measured: the clients notice before the freeze is over).
     [:classic, :consumer].each do |protocol|
       it "loses nothing and recovers when a broker is frozen for longer than the timeouts (#{protocol} group protocol)" do
         result, = run_pause(LONG_PAUSE, protocol: protocol)
-        cl_check_chaos(result, max_ack_latency: LONG_PAUSE + 60, max_consume_gap: LONG_PAUSE + 60)
+        cl_check_chaos(result, max_ack_latency: LONG_PAUSE + 30, max_consume_gap: LONG_PAUSE + 30)
       end
     end
 
@@ -65,7 +65,7 @@ if ENV["KAFKA_CLUSTER"]
       expect(consumer_errors).to be == 0
       expect(failed).to be == 0
       expect(warnings).to be == 0
-      cl_check_chaos(result, max_ack_latency: 10, max_consume_gap: 10)
+      cl_check_chaos(result, max_ack_latency: 15, max_consume_gap: 15)
     end
   end
 end

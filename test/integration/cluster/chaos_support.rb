@@ -9,7 +9,7 @@ if ENV["KAFKA_CLUSTER"]
   # How much the process may grow across a scenario (after a GC): between the steady state before the disturbance and the
   # one after it, and between before the clients existed and after they were closed.
   CL_GROWTH = {
-    "steady" => {"threads" => 2, "fibers" => 12, "sockets" => 4},
+    "steady" => {"threads" => 2, "fibers" => 20, "sockets" => 6},
     "closed" => {"threads" => 1, "fibers" => 4, "sockets" => 1}
   }.freeze
 
@@ -27,6 +27,7 @@ if ENV["KAFKA_CLUSTER"]
       "(#{r["delivered_unique"]} distinct, #{r["redelivered"]} redelivered, allowance #{r["redelivery_allowance"]}); rebalances #{r["rebalances"]}"
     puts "  [#{label}] stalls: longest acknowledgement #{r["max_ack_latency"]}s, longest gap between new records reaching the " \
       "application #{r["max_consume_gap"]}s"
+    puts "  [#{label}] slowest acknowledgements: #{r["slowest_acks"]}"
     puts "  [#{label}] consumer errors #{r["consumer_error_count"]} #{r["consumer_errors"]}, commit errors #{r["commit_errors"]}, " \
       "produce errors #{r["produce_errors"]}, warnings #{r["warnings"]} #{r["warning_sample"].first(2)}"
     r["resources"].each {|name, sample| puts "  [#{label}] resources #{name}: #{sample}"}

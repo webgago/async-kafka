@@ -97,6 +97,7 @@ if ENV["KAFKA_CLUSTER"]
     # Takes the baseline (before anything is created), creates the clients and starts the loops. Inside a reactor.
     def start
       @root = Async::Task.current
+      @t0 = clock
       @resources["baseline"] = ClResources.sample
       @producer = Async::Kafka::Producer.new(bootstrap_servers: @bootstrap, acks: :all, idempotent: true, linger: 0.005,
         delivery_timeout: 120, request_timeout: 8, retry_backoff_max: 1.0, metadata_wait: 90, logger: @log, **@net,
@@ -136,6 +137,7 @@ if ENV["KAFKA_CLUSTER"]
       deadline = clock + settle
       @recs.each {|rec| rec.handle.wait_settled([deadline - clock, 0].max)}
       @producer.close
+      sleep 0.2 # the callbacks of the last handles run in fibers of their own
       acked_values = @recs.select {|rec| rec.handle.succeeded?}.to_set(&:value)
       drain_deadline = clock + drain
       sleep 0.1 until clock > drain_deadline || acked_values.all? {|value| delivered?(value)}
@@ -166,19 +168,8 @@ if ENV["KAFKA_CLUSTER"]
     def produce_loop
       i = 0
       until @stop_producing
-        partition = i % @partitions
-        seq = i / @partitions
-        value = "#{partition}:#{seq}"
-        rec = Rec.new(value, partition, seq, clock)
         begin
-          rec.handle = @producer.produce(@topic, value, partition: partition) do |handle|
-            if handle.succeeded?
-              rec.acked_at = clock
-              @acked += 1
-            else
-              @failed += 1
-            end
-          end
+          send_record(i)
         rescue Async::Kafka::ProducerClosedError
           break
         rescue Async::Kafka::Error => e
@@ -186,10 +177,26 @@ if ENV["KAFKA_CLUSTER"]
           sleep 0.2
           next
         end
-        @recs << rec
         i += 1
         sleep @pause_between
       end
+    end
+
+    # A method of its own: the delivery callback must close over this record, not over a loop variable.
+    def send_record(i)
+      partition = i % @partitions
+      seq = i / @partitions
+      value = "#{partition}:#{seq}"
+      rec = Rec.new(value, partition, seq, clock)
+      rec.handle = @producer.produce(@topic, value, partition: partition) do |handle|
+        if handle.succeeded?
+          rec.acked_at = clock
+          @acked += 1
+        else
+          @failed += 1
+        end
+      end
+      @recs << rec
     end
 
     def consume_loop(member)
@@ -289,8 +296,12 @@ if ENV["KAFKA_CLUSTER"]
         "wrong_place" => wrong_place.first(10),
         "unacked_delivered" => unacked.size,
         "disordered" => disordered,
-        "max_ack_latency" => acked.map {|rec| rec.acked_at - rec.produced_at}.max.to_f.round(2),
+        "max_ack_latency" => acked.map {|rec| (rec.acked_at || clock) - rec.produced_at}.max.to_f.round(2),
         "max_consume_gap" => gap.round(2),
+        "slowest_acks" => acked.sort_by {|rec| -((rec.acked_at || clock) - rec.produced_at)}.first(3).map do |rec|
+          "#{rec.value} produced at +#{(rec.produced_at - @t0).round(1)}s took #{((rec.acked_at || clock) - rec.produced_at).round(1)}s" \
+            "#{" (callback did not run)" unless rec.acked_at}"
+        end,
         "rebalances" => @events.group_by {|_, _, kind, _| kind.to_s}.transform_values(&:size),
         "consumer_errors" => @consumer_errors.tally.first(10).to_h,
         "consumer_error_count" => @consumer_errors.size,

@@ -25,13 +25,13 @@ the repo's `docker-compose.yml`, with `KAFKA_CONTAINER` set and the `runner` bun
 (so the brokers do not clash on port 9092): `examples` (`rake test:integration:examples` against
 `examples/docker-compose.yml`; locally `EXAMPLES_RUNNER=1` also runs `examples/consume.rb` with async-runner),
 `security` (`security/up.sh` and `rake test:integration:security`), `restart` (`rake test:integration:restart`) and
-`cluster` (`rake test:integration:cluster`, see "The cluster suite" below).
+`cluster` (`rake test:integration:cluster:basic`) and `cluster-chaos` (`rake test:integration:cluster:chaos`), see "The cluster suite" below.
 
 To run against another broker version, set `KAFKA_VERSION` (an `apache/kafka` image tag; default `4.0.0`), for
 example `KAFKA_VERSION=3.9.2 docker compose up -d`, then run the tests as above with `KAFKA_VERSION` still exported
 (tests that depend on the broker version read it). CI's `integration` job runs 4.0.0 on Ruby 3.3 and 3.4, and 3.9.2, 4.1.2, 4.2.2, 4.3.2 and 4.4.0 (the
 newest 3.x release and the latest patch of each newer 4.x line) on Ruby 3.4, through the same variable. The `security`,
-`restart` and `cluster` jobs run on 4.0.0 and 4.4.0 (`test/integration/security/up.sh` also reads `KAFKA_VERSION`).
+`restart`, `cluster` and `cluster-chaos` jobs run on 4.0.0 and 4.4.0 (`test/integration/security/up.sh` also reads `KAFKA_VERSION`).
 The jobs run in parallel, so the extra versions add runners, not wall-clock time.
 
 Any broker works (`KAFKA_BOOTSTRAP=host:port`); the tests create the 3-partition topic `async-kafka-it`
@@ -103,8 +103,9 @@ docker compose -f test/integration/cluster/docker-compose.yml down -v
 ```
 
 The tests stop and start the broker containers with `docker stop` / `docker start` and leave all three running (each
-test restores them and waits for the full ISR in `ensure`). CI runs them in the `cluster` job, with the same triggers as
-the other integration jobs. The files are inert unless `KAFKA_CLUSTER` is set.
+test restores them and waits for the full ISR in `ensure`). CI runs them in the `cluster` job (`rake test:integration:cluster:basic`)
+and the chaos tests (below) in the `cluster-chaos` job (`:chaos`), with the same triggers as the other integration jobs;
+`rake test:integration:cluster` runs both. The files are inert unless `KAFKA_CLUSTER` is set.
 
 * `producer_leader_change.rb`: an idempotent `acks: :all` producer writes about 900 records to a 3-partition,
   3-replica topic at roughly 200 records/s while the container of partition 0's leader is stopped. Every record
@@ -122,3 +123,53 @@ the other integration jobs. The files are inert unless `KAFKA_CLUSTER` is set.
   `:earliest` logs the truncation warning and reads the new records from offset 20. The recipe is deterministic because
   the ISR is checked at each step (the test waits for the ISR to be exactly the leader before producing and for the
   election before reading).
+
+### The chaos tests
+
+`chaos_pause.rb`, `chaos_rolling_restart.rb`, `chaos_full_outage.rb` and `chaos_new_ip.rb` (`rake test:integration:cluster:chaos`,
+about 17 minutes on a laptop, the CI job `cluster-chaos` runs them on Kafka 4.0.0 and 4.4.0) disturb the cluster while
+clients are working, and check what the clients did. `chaos_workload.rb` is the traffic: an idempotent `acks: :all` producer
+writing about 200 records/s, each to an explicit partition of a 3-partition, 3-replica topic (`min.insync.replicas=2`), and a
+consumer group of two members (committing after every batch) reading them. The same producer and consumers stay in use for the
+whole scenario: they are never recreated. In `finish` the workload compares the acknowledgements with what the consumers got
+and `chaos_support.rb` asserts, for every scenario:
+
+* every handle settled (none hangs) and, where the scenario is sized so, none failed (otherwise it fails with an `...Error`);
+* every acknowledged record was read, at the partition (and, when the report has it, the offset) it was acknowledged at;
+  no gap in the offsets the consumers saw, no value twice in the log (the producer's idempotence), no value that was never
+  produced, values in produce order per partition;
+* a record may reach the application again only after the group took or lost a partition (at most one uncommitted batch of 100
+  per revoke or lost callback), and not at all without one;
+* stalls are bounded: the longest time from `produce` to the acknowledgement, and the longest gap between two records new to
+  the application, each stated per scenario;
+* no growth: threads, live fibers and open sockets (after a GC) between the steady state before the disturbance and after the
+  recovery (small slack, the clients reconnect), and, tightly (one socket, four fibers), between before the clients existed
+  and after they were closed;
+* nothing logged at `error` level. Every run prints the measured stalls, the slowest acknowledgements, the rebalances,
+  warnings and resource samples.
+
+Each scenario runs with both group protocols (`:classic` and `:consumer`, KIP-848; the compose file lowers the broker's
+timings for the latter, `group.consumer.session.timeout.ms=6000`) except where noted.
+
+* `chaos_pause.rb`: `docker pause` on the leader of partition 0 (every process frozen, sockets open, nothing answers: a long
+  GC pause or a network black hole). A freeze of 25 s, longer than `request_timeout` (8) and the session timeout (6), must
+  end with the zombie fenced and nothing lost (measured on a laptop: longest acknowledgement 18 s, longest gap for the
+  consumers 11 to 15 s; bound: freeze + 30 s). A freeze of 2 s (classic protocol only) must cause no error at all: no
+  rebalance, no consumer error, no warning, no failed record.
+* `chaos_rolling_restart.rb`: `docker restart` of broker 1, 2 and 3 one by one, each after every partition has its full ISR
+  again and 200 more records got through (about 20 s per broker). Measured: acknowledgements 1.2 to 1.5 s, consumer gap 2.4 to
+  3 s; bound 20 s. It moves the leaders and the group coordinator at least once.
+* `chaos_full_outage.rb`: all three brokers stopped (`docker stop -t 15`, in parallel), 20 s without a broker (the producer
+  buffers about 3800 records meanwhile), then all started. Everything accepted must be delivered within `delivery_timeout`
+  (120 s, a bound of about a minute is needed) and the group must resume from its committed positions. Measured: stall 40 to
+  46 s; bound outage + 60 s. A few records are redelivered (the commits that failed while the coordinator was gone).
+* `chaos_new_ip.rb`: a broker returns on a new IP, as a rescheduled Kubernetes pod does. The test process runs on the host,
+  where the brokers are reached through mapped ports and an IP never changes, so the client runs in a `ruby:3.4` container
+  on the compose network (`CHAOS_CLIENT_IMAGE` to change it; it installs the `async` gem at start, so it needs network
+  access) with bootstrap `broker1:9094,broker2:9094,broker3:9094`, the INTERNAL listener whose advertised names are the
+  service names. `chaos_client.rb` runs the same workload there and reports in JSON lines. The host stops the leader of
+  partition 0, takes the container off the network (its name stops resolving), connects it again with
+  `docker network connect --ip` to a different address, waits 10 s and starts it. The client's socket factory records every
+  address each name was dialled at; the test asserts it reached both the old and the new address of that broker, plus the
+  shared checks above. The library resolves the host name on every connect (`TCPSocket.new(host, port)` in
+  `Connection::DEFAULT_SOCKET_FACTORY`); neither `Cluster` nor the metadata code keeps a resolved address.
