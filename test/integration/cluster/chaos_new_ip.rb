@@ -9,7 +9,7 @@
 # different address (docker network connect --ip) and started 10 seconds later; the partition is then handed back to it
 # (preferred leader election), so the clients have to go to it. The client must dial the name again,
 # reach the new address (it reports every address a name led to) and go on with the same producer and consumers.
-# Needs docker to run the `ruby` image (CHAOS_CLIENT_IMAGE, default ruby:3.4; the async gem is installed in it at start).
+# Needs docker to run the `ruby` image (CHAOS_CLIENT_IMAGE, default ruby:3.4; async and its dependencies are installed in it at start, at the versions of the lock file).
 # Inert unless KAFKA_CLUSTER is set; needs test/integration/cluster/docker-compose.yml.
 require "json"
 require "ipaddr"
@@ -19,6 +19,19 @@ if ENV["KAFKA_CLUSTER"]
   describe "Clients when a broker comes back on a new IP address" do
     ROOT = File.expand_path("../../..", __dir__)
     CLIENT_IMAGE = ENV.fetch("CHAOS_CLIENT_IMAGE", "ruby:3.4")
+    # The runtime dependencies of the gem (async and what it needs), at the exact versions this process runs with (the lock
+    # file's), so that the container's client is the host's.
+    CLIENT_GEMS = begin
+      pending = Gem.loaded_specs.fetch("async-kafka").runtime_dependencies.map(&:name)
+      found = {}
+      until pending.empty?
+        spec = Gem.loaded_specs.fetch(pending.shift)
+        next if found.key?(spec.name)
+        found[spec.name] = spec.version.to_s
+        pending.concat(spec.runtime_dependencies.map(&:name))
+      end
+      found.map {|name, version| "#{name}:#{version}"}.join(" ")
+    end
     DOWN_FOR = 10 # seconds the broker stays off the network and stopped, with its name unresolvable
 
     def cl_network
@@ -46,7 +59,8 @@ if ENV["KAFKA_CLUSTER"]
         @errors = []
         @mutex = Mutex.new
         args = env.flat_map {|key, value| ["-e", "#{key}=#{value}"]}
-        script = "gem install async --no-document --quiet >&2 && exec ruby -I/src/lib /src/test/integration/cluster/chaos_client.rb"
+        script = "gem install #{CLIENT_GEMS} --ignore-dependencies --no-document --quiet >&2 && " \
+          "exec ruby -I/src/lib /src/test/integration/cluster/chaos_client.rb"
         @stdin, stdout, stderr, @wait = Open3.popen3("docker", "run", "--rm", "-i", "--name", name, "--network", network,
           *args, "-v", "#{ROOT}:/src:ro", CLIENT_IMAGE, "sh", "-c", script)
         @readers = [

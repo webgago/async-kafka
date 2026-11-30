@@ -240,3 +240,33 @@ jobs:
       - name: Stop the cluster
         if: always()
         run: docker compose -f test/integration/cluster/docker-compose.yml down -v
+
+  # One broker behind a Toxiproxy fault proxy (the broker advertises the proxy's address); ports 9094, 29092 and 8474.
+  network:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.0.0", "4.4.0"]
+    name: network (kafka ${{ matrix.kafka }})
+    env:
+      KAFKA_VERSION: ${{ matrix.kafka }}
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Start the broker and Toxiproxy
+        run: docker compose -f test/integration/network/docker-compose.yml up -d --wait
+      - name: Network fault tests
+        run: bundle exec rake test:integration:network
+      - name: Broker and proxy logs
+        if: failure()
+        run: docker compose -f test/integration/network/docker-compose.yml logs --tail 200
+      - name: Stop the broker and the proxy
+        if: always()
+        run: docker compose -f test/integration/network/docker-compose.yml down -v
