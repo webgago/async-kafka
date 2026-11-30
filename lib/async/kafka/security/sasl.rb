@@ -2,6 +2,7 @@
 
 require_relative "../errors"
 require_relative "secret"
+require_relative "sasl/saslprep"
 require_relative "sasl/plain"
 require_relative "sasl/scram"
 require_relative "sasl/oauthbearer"
@@ -30,6 +31,13 @@ module Async
           raise ConfigError, "sasl: the #{what} is not valid UTF-8 text"
         rescue EncodingError
           raise ConfigError, "sasl: the #{what} is not valid #{value.encoding} text"
+        end
+
+        # SASLprep for SCRAM; the ConfigError names the field, never its value.
+        def self.saslprep(text, what)
+          Saslprep.call(text)
+        rescue Saslprep::Prohibited => e
+          raise ConfigError, "sasl: the #{what} #{e.message} (SCRAM applies SASLprep)"
         end
 
         # A bearer token and its optional KIP-342 extensions (RFC 7628 key/value pairs).
@@ -66,6 +74,7 @@ module Async
             @scram_min_iterations = scram_min_iterations
             @scram_max_iterations = scram_max_iterations
             validate
+            prepare_scram_credentials
             freeze
           end
 
@@ -74,7 +83,11 @@ module Async
           def oauthbearer? = @mechanism == :oauthbearer
 
           # The current password as UTF-8; resolved from the callable if there is one. Used by the mechanisms only.
-          def password = Sasl.utf8(@password.reveal, "password")
+          # For SCRAM it has been through SASLprep (RFC 4013); text SASLprep prohibits raises ConfigError (never quoting it).
+          def password
+            text = Sasl.utf8(@password.reveal, "password")
+            scram? ? Sasl.saslprep(text, "password") : text
+          end
 
           # The current token as a Token (the callable is invoked every time; nothing is cached).
           def token
@@ -107,6 +120,15 @@ module Async
             return key if MECHANISMS.key?(key)
             raise ConfigError, "unknown SASL mechanism #{value.inspect}; supported: " \
               "#{MECHANISMS.values.join(", ")} (GSSAPI is not supported)"
+          end
+
+          # SCRAM user names and passwords are SASLprepped; a configured (not callable) password is checked now, a callable's
+          # result when it is called on (re)authentication.
+          def prepare_scram_credentials
+            return unless scram?
+            @username = Sasl.saslprep(@username, "username").freeze
+            raise ConfigError, "sasl: #{mechanism_name} needs username:" if @username.empty?
+            password unless @password.dynamic?
           end
 
           def validate_extensions(extensions)

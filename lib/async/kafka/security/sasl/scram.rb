@@ -13,8 +13,8 @@ module Async
         #   receive(server_first)       -> client-final  "c=biws,r=<nonce+server>,p=<proof>"
         #   receive(server_final)       -> nil (the server signature was verified)
         #
-        # Passwords are used as UTF-8 bytes (no SASLprep normalisation: a non-ASCII password that the broker stored
-        # in another normalisation form will not match).
+        # User names and passwords are prepared with SASLprep (RFC 4013, see Saslprep) by the configuration, so non-ASCII
+        # credentials match what a broker stored in normalised form; ASCII ones are sent byte for byte.
         class Scram
           DIGESTS = {scram_sha_256: "SHA256", scram_sha_512: "SHA512", sha1: "SHA1"}.freeze
 

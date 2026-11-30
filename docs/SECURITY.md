@@ -96,8 +96,17 @@ Advertised listeners must therefore carry names your certificates cover. A failu
 `code`, the broker's `server_message`; never the secret). It is not retriable: `produce`/`poll`/`commit` raise it, a
 producer batch fails with it. A mechanism the broker did not enable lists the ones it did. SCRAM verifies the server
 signature (a server that does not know the password is refused) and refuses fewer than `scram_min_iterations`.
-Non-ASCII passwords and user names are sent as UTF-8 without SASLprep: a String in another encoding (say ISO-8859-1)
-is transcoded, a binary String is taken to hold UTF-8 bytes, and text that is invalid in its encoding is refused. OAUTHBEARER never caches: `token:` is called on every
+Credentials are sent as UTF-8: a String in another encoding (say ISO-8859-1) is transcoded, a binary String is taken
+to hold UTF-8 bytes, and text that is invalid in its encoding is refused. SCRAM user names and passwords also go
+through SASLprep (RFC 4013, the stringprep profile of RFC 3454), as Kafka's own clients do: non-ASCII spaces become
+U+0020, soft hyphens and other "mapped to nothing" characters vanish, and the text is normalised to NFKC, so a
+password stored by the broker in normalised form matches however you type it. Control characters, private-use and
+non-character code points, tagging and display-changing characters, and strings that break the bidirectional rule
+(RFC 3454 section 6) raise `ConfigError` when the configuration is built (or, for a callable `password:`, when it is
+called on (re)authentication); the message names the field, never the value. Unassigned code points are allowed (the
+RFC's "query string" rule, used by most clients for passwords). ASCII credentials without control characters are
+sent byte for byte as before. PLAIN is not prepared (RFC 4616 does not require it). The right-to-left and
+left-to-right tables follow a recent Unicode version (Bidi_Class), not the Unicode 3.2 lists of the RFC. OAUTHBEARER never caches: `token:` is called on every
 (re)authentication, which is how you refresh; getting the token (OIDC, client credentials) is the application's job.
 Authorization failures (`TOPIC_/GROUP_/CLUSTER_/TRANSACTIONAL_ID_AUTHORIZATION_FAILED`) are non-retriable
 `Async::Kafka::Errors::*` errors from `produce`, `poll`, `commit` and the Processor.
