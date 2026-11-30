@@ -78,7 +78,7 @@ module Async
         schema.option :client_id, default: "async-kafka-admin", unit: "string", java: "client.id",
           doc: "sent to the brokers in every request"
         schema.import Options::COMMON, :request_timeout, :retry_backoff, :retry_backoff_max, :metadata_wait, :clock,
-          :random, :logger
+          :random, :logger, :instrumentation
         schema.amend :request_timeout, doc: "how long the broker may take to carry out one request"
         schema.amend :retry_backoff, doc: "first delay before the coordinator of a group is looked up again " \
           "(jittered, exponential up to retry_backoff_max)"
@@ -102,7 +102,7 @@ module Async
       #                    (default 30); the call fails with the topic's own error when it does not
       def initialize(bootstrap_servers: nil, cluster: nil, **options)
         resolved = setup_cluster!("Admin", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
-          options: options, forward: %i[client_id clock random logger])
+          options: options, forward: %i[client_id clock random logger instrumentation])
         @request_timeout = resolved[:request_timeout]
         @request_timeout_ms = (@request_timeout * 1000).to_i
         @metadata_wait = resolved[:metadata_wait]

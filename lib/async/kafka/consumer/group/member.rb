@@ -6,6 +6,7 @@ require_relative "../../errors"
 require_relative "../../retry"
 require_relative "../../deadline"
 require_relative "../../wakeup"
+require_relative "../../instrumentation"
 require_relative "../../protocol"
 require_relative "../assignors"
 require_relative "settings"
@@ -114,6 +115,7 @@ module Async
             @coordinator = coordinator
             @committer = committer
             @settings = settings
+            @instrumenter = settings.runtime.instrumenter if settings.respond_to?(:runtime)
             @backoff = Retry::Backoff.from(settings)
             @group = group
             @parent = parent
@@ -458,9 +460,22 @@ module Async
             @rejoin_reason = nil
             transition!(:rebalancing)
             lost = reason == :lost
+            instrumenter = @instrumenter
+            started = instrumenter && @clock.call
+            revoked = instrumenter ? @fetcher.positions.assignment.size : 0
             give_up_assignment(callback: lost ? :on_lost : :on_revoked, commit: !lost && @group.enable_auto_commit)
+            instrument_rebalance(:revoked, reason, started, revoked: revoked) if instrumenter
             reset_identity if lost
             join_and_sync
+            instrument_rebalance(:assigned, reason, started, assigned: @owned.size) if instrumenter
+          end
+
+          # `consumer.rebalance` at the end of each phase: `duration` is the time since the rebalance began.
+          def instrument_rebalance(phase, reason, started, revoked: 0, assigned: 0)
+            @instrumenter.call(Instrumentation::Events::CONSUMER_REBALANCE, {
+              group_id: @group.group_id, phase: phase, reason: reason, generation: @generation, member_id: @member_id,
+              leader: @leader, revoked: revoked, assigned: assigned, duration: @clock.call - started
+            })
           end
 
           # Gives the assigned partitions up: stops fetching them, runs `callback` (:on_revoked, :on_lost or nil),

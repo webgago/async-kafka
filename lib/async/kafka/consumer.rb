@@ -136,7 +136,7 @@ module Async
       #                             connections by itself (a group member without LeaveGroup)
       def initialize(bootstrap_servers: nil, cluster: nil, **options)
         resolved = setup_cluster!("Consumer", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
-          options: options, forward: %i[client_id clock random logger], unchecked: options[:group_id].nil? ? GROUP_ONLY : [])
+          options: options, forward: %i[client_id clock random logger instrumentation], unchecked: options[:group_id].nil? ? GROUP_ONLY : [])
         @key_deserializer = resolved[:key_deserializer]
         @value_deserializer = resolved[:value_deserializer]
         @settings = Config.settings(resolved)
@@ -382,7 +382,9 @@ module Async
           max_records.is_a?(Integer) && max_records.positive?
         check_open!
         @member&.polled!
+        started = @runtime.instrumenter && @runtime.now
         records = @fetcher.poll(timeout, max_records)
+        instrument_poll(started, timeout, records) if started
         @key_deserializer || @value_deserializer ? deserialize_records(records) : records
       end
 
@@ -501,6 +503,12 @@ module Async
       end
 
       private
+
+      def instrument_poll(started, timeout, records)
+        @runtime.instrumenter.call(Instrumentation::Events::CONSUMER_POLL, {
+          duration: @runtime.now - started, timeout: timeout, records: records.size, empty: records.empty?
+        })
+      end
 
       def check_reason!(reason)
         raise ArgumentError, "reason must be a String or nil, got #{reason.class}" unless reason.nil? || reason.is_a?(String)

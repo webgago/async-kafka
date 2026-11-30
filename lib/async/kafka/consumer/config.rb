@@ -120,7 +120,7 @@ module Async
         schema.option :close_timeout, default: 10, check: Validate::POSITIVE, unit: "seconds",
           java: "close(Duration)", section: "Groups", doc: "how long `close` may spend on callbacks, the final commit and LeaveGroup"
         schema.import Options::COMMON, :request_timeout, :retry_backoff, :retry_backoff_max, :metadata_wait,
-          :owner_check_interval, :clock, :random, :logger
+          :owner_check_interval, :clock, :random, :logger, :instrumentation
         schema.amend :request_timeout, doc: "seconds for non-fetch requests (ListOffsets)"
         schema.amend :metadata_wait, doc: "seconds a partition may stay without a leader (or its topic be unknown) before poll raises UnknownTopicOrPartition / LeaderNotAvailable for it"
         schema.amend :owner_check_interval, doc: "seconds between checks that the task that created the consumer is still alive; when it was stopped without `close` the consumer stops all its fibers and connections by itself (test hook)"

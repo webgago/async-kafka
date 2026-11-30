@@ -5,6 +5,7 @@ require "async"
 
 require_relative "../errors"
 require_relative "../retry"
+require_relative "../instrumentation"
 require_relative "../wakeup"
 require_relative "positions"
 require_relative "fetch_parser"
@@ -49,6 +50,7 @@ module Async
           @backoff = Retry::Backoff.from(settings)
           @clock = settings.clock
           @logger = settings.logger
+          @instrumenter = settings.runtime.instrumenter
           @positions = Positions.new(fetch_size: settings.max_partition_fetch_bytes,
             default_reset: settings.auto_offset_reset)
           @offsets = Offsets.new(cluster, isolation_level: settings.isolation_level,
@@ -280,10 +282,33 @@ module Async
             by_partition = (index[topic.topic] ||= {})
             topic.partitions.each {|data| by_partition[data.partition_index] = data}
           end
+          tally = @fetch_tally = [0, 0, 0] if @instrumenter # partitions with records, records, bytes (see #accept)
           entries.each do |entry|
             data = index.dig(entry.state.topic, entry.state.partition) or next
             partition_completed(node_id, entry, data, sent_at)
           end
+          return unless tally
+          @fetch_tally = nil
+          instrument_fetch(node_id, entries, tally, sent_at, response.throttle_time_ms)
+        end
+
+        # A fetch event for the answered Fetch request, and the lag of the partitions it covered (the high watermark
+        # each answer reported minus the position `poll` has reached, like `fetched_lag`).
+        def instrument_fetch(node_id, entries, tally, sent_at, throttle_ms)
+          now = clock
+          @instrumenter.call(Instrumentation::Events::CONSUMER_FETCH, {
+            node_id: node_id, partitions: entries.size, partitions_with_records: tally[0], records: tally[1],
+            bytes: tally[2], latency: now - sent_at, throttle_time: throttle_ms / 1000.0
+          })
+          lag = {}
+          total = 0
+          entries.each do |entry|
+            state = entry.state
+            next unless state.position && state.high_watermark
+            lag[state.tp] = behind = [state.high_watermark - state.position, 0].max
+            total += behind
+          end
+          @instrumenter.call(Instrumentation::Events::CONSUMER_LAG, {node_id: node_id, lag: lag, total: total}) unless lag.empty?
         end
 
         def wake_brokers = @brokers.each_value(&:wake)
@@ -411,6 +436,11 @@ module Async
             data: data.records, read_committed: @settings.read_committed, aborted: data.aborted_transactions,
             registry: @settings.compression_registry)
           state.high_watermark = data.high_watermark
+          if @fetch_tally && !parsed.records.empty?
+            @fetch_tally[0] += 1
+            @fetch_tally[1] += parsed.records.size
+            @fetch_tally[2] += data.records.bytesize
+          end
           if parsed.batches.zero? && parsed.partial
             return grow_fetch_size(state, entry, parsed)
           end

@@ -12,6 +12,7 @@ require_relative "protocol"
 require_relative "versions"
 require_relative "security"
 require_relative "runtime"
+require_relative "instrumentation"
 require_relative "deadline"
 require_relative "connection/reauth_gate"
 
@@ -48,7 +49,8 @@ module Async
       class DeadlineExceeded < StandardError; end
       private_constant :DeadlineExceeded
 
-      Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot, :write_started, :on_write)
+      Pending = Struct.new(:correlation_id, :api_key, :version, :response_class, :header_version, :slot, :write_started, :on_write,
+        :bytes_in)
       private_constant :Pending
 
       # Re-authenticate after this fraction of the session lifetime (a random point in the range, as franz-go does).
@@ -75,6 +77,7 @@ module Async
         @authenticator = security&.sasl? ? Security::Sasl::Authenticator.new(security.sasl, host: host, port: port) : nil
         @logger = security&.logger || runtime.logger
         @random = runtime.random
+        @runtime = runtime
         @connect_timeout = connect_timeout
         @request_timeout_overhead = request_timeout_overhead
         @max_frame_size = max_frame_size
@@ -111,6 +114,7 @@ module Async
         @connect_mutex.synchronize do
           return self if @ready && !@closed
           raise_closed! if @closed
+          connect_started = @runtime.instrumenter && @runtime.now
           begin
             socket = open_socket
             if @closed # close ran while the dial was suspended: nothing may stay open
@@ -122,9 +126,12 @@ module Async
             @versions = negotiate_versions_checked
             authenticate if @authenticator
             @ready = true
+            @connected_at = connect_started && @runtime.now
             start_reauth_timer
+            instrument_connect(connect_started, nil)
           rescue Exception => error # rubocop:disable Lint/RescueException
             failure = setup_error(error)
+            instrument_connect(connect_started, failure)
             # What every other caller of this attempt (queued on the mutex, or arriving later) must see: the
             # setup failure itself, not a bare "closed" (an AuthenticationError or TlsError is not retriable).
             # The reader or the writer may have closed the connection first (a TLS 1.3 client-certificate alert
@@ -215,11 +222,29 @@ module Async
       end
 
       def authenticate
+        started = @runtime.instrumenter && @runtime.now
         @session_lifetime_ms = @authenticator.authenticate(@versions) do |message, version|
           perform(message, version, nil, nil, gated: false)
         end
         schedule_reauthentication
+        instrument_auth(started, false)
         @logger.debug("kafka #{address}") {"authenticated with SASL #{@authenticator.mechanism_name}"}
+      end
+
+      def instrument_disconnect(error)
+        return unless @runtime.instrumenter && @ready
+        @runtime.instrumenter.call(Instrumentation::Events::CONNECTION_DISCONNECT, {
+          node_id: @node_id, host: @host, port: @port, duration: @connected_at && @runtime.now - @connected_at,
+          client_closed: @client_closed, error: error.class.name, message: error.message
+        })
+      end
+
+      def instrument_auth(started, reauthentication)
+        return unless started
+        @runtime.instrumenter.call(Instrumentation::Events::CONNECTION_AUTH, {
+          node_id: @node_id, host: @host, port: @port, mechanism: @authenticator.mechanism_name,
+          duration: @runtime.now - started, reauthentication: reauthentication
+        })
       end
 
       def negotiate_versions
@@ -256,7 +281,7 @@ module Async
             pending = Pending.new(nil, api_key, version, Protocol::Messages::REGISTRY.fetch(api_key)[:response],
               Protocol::ResponseHeader.version_for(api_key, version), Thread::Queue.new, false, on_write)
             deadline = deadline_for(message, timeout, limit, exceeded, "before it was sent")
-            exchange(pending, api_key, version, body, deadline, ticket)
+            timed_exchange(pending, api_key, version, body, deadline, ticket)
           ensure
             @semaphore.release
           end
@@ -274,11 +299,20 @@ module Async
         pending = Pending.new(nil, api_key, version, nil, nil, nil, false, on_write)
         deadline = nil
         begin_reauth_if_due
-        @gate.admit(limit, exceeded, "parked behind a re-authentication") do |ticket|
-          deadline = deadline_for(message, timeout, limit, exceeded, "before it was sent")
-          Async::Task.current.with_timeout(deadline, DeadlineExceeded) do
-            write_request(pending, body, track: false, ticket: ticket)
+        started = @runtime.instrumenter && @runtime.now
+        failure = nil
+        begin
+          @gate.admit(limit, exceeded, "parked behind a re-authentication") do |ticket|
+            deadline = deadline_for(message, timeout, limit, exceeded, "before it was sent")
+            Async::Task.current.with_timeout(deadline, DeadlineExceeded) do
+              write_request(pending, body, track: false, ticket: ticket)
+            end
           end
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          failure = e
+          raise
+        ensure
+          instrument_request(pending, started, body, nil, failure) if started
         end
         nil
       rescue DeadlineExceeded
@@ -290,6 +324,42 @@ module Async
         )
         terminate(error)
         raise error
+      end
+
+      # `exchange`, reported as a request event when the client is instrumented (the time spent waiting for an
+      # in-flight slot is not part of it).
+      def timed_exchange(pending, api_key, version, body, deadline, ticket)
+        return exchange(pending, api_key, version, body, deadline, ticket) unless @runtime.instrumenter
+        started = @runtime.now
+        response = nil
+        failure = nil
+        begin
+          response = exchange(pending, api_key, version, body, deadline, ticket)
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          failure = e
+          raise
+        ensure
+          instrument_request(pending, started, body, response, failure)
+        end
+      end
+
+      def instrument_request(pending, started, body, response, failure)
+        code = response.error_code if response.respond_to?(:error_code)
+        code ||= failure.code if failure.respond_to?(:code)
+        @runtime.instrumenter.call(Instrumentation::Events::REQUEST, {
+          api: ClientVersions.api_name(pending.api_key), api_key: pending.api_key, version: pending.version,
+          node_id: @node_id, host: @host, port: @port, duration: @runtime.now - started,
+          bytes_out: body.bytesize, bytes_in: pending.bytes_in || 0, error_code: code,
+          error: failure&.class&.name
+        })
+      end
+
+      def instrument_connect(started, failure)
+        return unless started
+        @runtime.instrumenter.call(Instrumentation::Events::CONNECTION_CONNECT, {
+          node_id: @node_id, host: @host, port: @port, duration: @runtime.now - started,
+          security_protocol: @security&.protocol, error: failure&.class&.name
+        })
       end
 
       def exchange(pending, api_key, version, body, deadline, ticket)
@@ -440,6 +510,7 @@ module Async
       def dispatch(payload)
         id = payload.unpack1("l>")
         pending = @in_flight.delete(id)
+        pending.bytes_in = payload.bytesize if pending
         if pending.nil?
           raise UnexpectedCorrelationIdError.new(
             "#{address} answered with correlation id #{id}, which matches no request in flight " \
@@ -470,6 +541,7 @@ module Async
         return false if @closed
         @closed = true
         @close_error = error
+        instrument_disconnect(error)
         pendings = @in_flight.values
         @in_flight.clear
         # Each request's copy states whether *that* request may have reached the broker, not the originator's flag
@@ -529,10 +601,12 @@ module Async
         @gate.begin_reauth
         loop do
           return unless @gate.drain
+          reauth_started = @runtime.instrumenter && @runtime.now
           @session_lifetime_ms = @authenticator.authenticate(@versions) do |message, version|
             perform(message, version, nil, nil, gated: false)
           end
           schedule_reauthentication # before the replay: a slow replay must not push the next one past the session
+          instrument_auth(reauth_started, true)
           @reauthentications += 1
           @logger.debug("kafka #{address}") {"re-authenticated with SASL #{@authenticator.mechanism_name}"}
           break if @gate.replay {reauth_due?}
