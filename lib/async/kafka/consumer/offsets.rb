@@ -130,7 +130,7 @@ module Async
                 next
               end
               begin
-                answers = request(node_id, targets.to_h {|tp| [tp, [pending.fetch(tp), nil]]}, budget: remaining)
+                answers = request(node_id, targets.to_h {|tp| [tp, [pending.fetch(tp), cached_leader_epoch(tp)]]}, budget: remaining)
               rescue Error => e
                 raise unless e.transient?
                 last_error = e unless e.is_a?(Deadline::Exceeded) && last_error
@@ -156,6 +156,14 @@ module Async
         end
 
         private
+
+        # The leader epoch the cached metadata has for `tp` (nil when unknown), sent as current_leader_epoch (KIP-320) so
+        # that a broker that is behind answers UNKNOWN_LEADER_EPOCH and one that is ahead FENCED_LEADER_EPOCH, instead of
+        # answering a client whose idea of the leader is stale as if it were current.
+        def cached_leader_epoch(tp)
+          epoch = @cluster.cached_metadata&.topics&.[](tp.topic)&.partition(tp.partition)&.leader_epoch
+          epoch if epoch && epoch >= 0
+        end
 
         # Yields (node_id, [tp, ...], nil) per leader, or (nil, nil, error) for partitions without a known leader.
         def group_by_leader(pending, deadline)

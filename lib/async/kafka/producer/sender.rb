@@ -23,7 +23,7 @@ module Async
         STALE_METADATA_CODES = [
           Code::UNKNOWN_TOPIC_OR_PARTITION, Code::LEADER_NOT_AVAILABLE, Code::NOT_LEADER_OR_FOLLOWER,
           Code::BROKER_NOT_AVAILABLE, Code::REPLICA_NOT_AVAILABLE, Code::FENCED_LEADER_EPOCH,
-          Code::UNKNOWN_LEADER_EPOCH, Code::UNKNOWN_TOPIC_ID
+          Code::UNKNOWN_LEADER_EPOCH, Code::UNKNOWN_TOPIC_ID, Code::KAFKA_STORAGE_ERROR
         ].freeze
         # Retriable errors the broker answers after it may already have appended the batch, so resending without
         # idempotence can duplicate it.

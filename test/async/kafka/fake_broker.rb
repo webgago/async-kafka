@@ -759,6 +759,8 @@ class FakeBroker
         timestamp = -1
         code = if leader.nil? then 3
         elsif leader != @node_id then 6
+        elsif p.current_leader_epoch >= 0 && p.current_leader_epoch < log.leader_epoch then 74
+        elsif p.current_leader_epoch > log.leader_epoch then 75
         else 0
         end
         if code.zero?

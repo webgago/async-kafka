@@ -273,6 +273,8 @@ module Async
         begin
           update = ClusterMetadata.from_response(fetch_metadata(topics), fetched_at: @clock.call)
           previous = @metadata
+          # a broker that lags behind must not take the cache back to an older leader (KIP-320)
+          update = update.without_epoch_regressions(previous)
           if topics.nil? || @metadata.nil?
             @metadata = update
             @full = topics.nil?
