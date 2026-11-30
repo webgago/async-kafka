@@ -165,6 +165,7 @@ module Async
             on_membership_error: ->(code, identity) {@member&.membership_error(code, identity)},
             closed: -> {@closed}, consumer_protocol: @group.consumer_protocol?)
         end
+        Teardown.watch(self, @parent)
       end
 
       # True from the moment `close` starts.

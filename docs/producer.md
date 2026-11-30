@@ -327,28 +327,51 @@ If the creating task is stopped or ends without `close`, the producer notices wi
 What happens to records when the process around the producer is signalled or killed. Every statement here is tested
 with child processes (`test/integration/process_kills.rb`, see [TESTING.md](TESTING.md)).
 
-**SIGTERM and SIGINT with a handler.** Ruby's default SIGTERM raises `SignalException` in the main thread, and the
-default SIGINT raises `Interrupt`; the Async reactor shuts down while that exception unwinds, and a producer cannot flush
-from inside a reactor that is going down. A bare `Producer.new` loses its buffered records on either signal.
-`Producer.open` loses them on SIGTERM too and flushes on SIGINT, which is luck, not a contract. To flush on a signal, trap it,
-leave your loop and call `close` yourself:
+**SIGTERM and SIGINT, no trap needed.** Kubernetes stops a pod with SIGTERM, and Ruby's default handling of it needs
+no code of yours: whatever `produce` accepted before the signal is delivered (or its handle fails with its error),
+and the process still ends with the signal's own status. This holds for `Producer.open`, for `Producer.new` with
+`close` in an `ensure`, and also for a producer your code never closes:
+
+```ruby
+Sync do
+  Async::Kafka::Producer.open(bootstrap_servers: "localhost:9092", acks: :all) do |producer|
+    loop {producer.produce("events", next_event)} # SIGTERM or Ctrl-C: the ensure of `open` flushes, then the signal goes on
+  end
+end
+```
+
+Tested: 200 records buffered behind a 30 s `linger:` are all delivered a few milliseconds after the signal, with
+`Producer.open`, with `Producer.new` plus `close` in an `ensure`, and with a producer that is never closed, on SIGTERM and
+on SIGINT. The flush is bounded by the budgets of any `close`: the records' `delivery_timeout` (default 120 s) and, for an explicit
+`close(timeout:)`, that timeout. With the broker out of reach the handles fail with `DeliveryTimeoutError` when the
+budget is spent; they are never left pending (tested with a broker that never answers: `delivery_timeout: 1` ends the
+process about a second after the signal). Keep `delivery_timeout` below your pod's termination grace period, since
+a pod is killed with SIGKILL when the grace period ends. A second signal ends the process at once and cuts the flush short.
+
+How it works: SIGTERM raises `SignalException` in the main thread, and the Async reactor used to answer it by cancelling
+every task, the producer's own fibers included, before your `ensure` could flush. The library now makes the reactor
+treat SIGTERM (and SIGHUP and the other signals Ruby raises as `SignalException`) like Ctrl-C: the application's tasks
+are cancelled once, the library's fibers keep running until the clients are closed, and a client still open when its
+task is gone is closed (and flushed) by the library. This is a hook on the scheduler of the reactor that holds a client,
+not a trap: the library never installs a signal handler, and an application that does trap keeps working the same way.
+It applies to a reactor in which a client was created; the reactor ends with the original signal afterwards.
+
+If you prefer to stop on your own terms, trapping still works: trap the signal, leave your loop and call `close`
+yourself (a trap handler may only set a flag):
 
 ```ruby
 stop = false
-%w[TERM INT].each {|name| trap(name) { stop = true }} # a trap handler may only set a flag
+%w[TERM INT].each {|name| trap(name) { stop = true }}
 Sync do
   producer = Async::Kafka::Producer.new(bootstrap_servers: "localhost:9092", acks: :all)
   until stop
-    producer.produce("events", next_event) # whatever produce accepted before the signal is delivered
+    producer.produce("events", next_event)
   end
   producer.close(timeout: 10) # flushes: every accepted record is acknowledged or failed with its error
 end
 ```
 
-Tested: 200 records buffered behind a 30 s `linger:` are all delivered in a few milliseconds after the signal;
-`close` is bounded by `timeout:` (the records still in flight then fail with `ProducerClosedError`). The same
-works with `trap(...) { Thread.main.raise(Interrupt) }` around `Producer.open`, as in `examples/consume_standalone.rb`,
-only for a consumer: for a producer prefer the flag, so that `close` is called from your own code.
+Tested the same way: all 200 records delivered, `close` bounded by `timeout:`.
 
 **SIGKILL (or a crash) of an idempotent producer.** A record that was acknowledged (its delivery callback or `wait`
 reported an offset) is in the log, at that offset, exactly once. The records of one producer session that reached the

@@ -220,10 +220,27 @@ members without `leave_on_close`. It also clears a manual assignment. It is idem
 
 ### Stopping on SIGTERM
 
-A process that is killed by the default SIGTERM does none of this: no `on_revoked`, no commit, no LeaveGroup. The broker
-keeps the member until `session_timeout` expires, and the other members wait for that before they get its partitions
-(tested: with a session timeout of 8 s the group stayed unchanged for about 7.6 s). To leave at once, trap the signal and
-call `close` from your own loop (a trap handler may only set a flag):
+SIGTERM (what Kubernetes sends) and Ctrl-C need no trap. With Ruby's default signal handling a consumer that is closed
+by your own `ensure` (`Consumer.open`, or `close` in an `ensure`) runs `on_revoked`, commits (with auto-commit) and sends
+LeaveGroup, and a consumer your code never closes is closed by the library when the signal ends the reactor: the same
+commit and the same LeaveGroup, bounded by `close_timeout`, and the process still ends with the signal's own status. The
+other members get the partitions at once and do not wait for `session_timeout`.
+
+```ruby
+Sync do
+  Async::Kafka::Consumer.open(bootstrap_servers: "localhost:9092", group_id: "billing") do |consumer|
+    consumer.subscribe(["orders"])
+    loop {consumer.poll(timeout: 1).each {|record| handle(record)}} # SIGTERM: close in the ensure, then the signal goes on
+  end
+end
+```
+
+Tested with a 30 s session timeout and a second member: the process exits in a fraction of a second after the signal and
+the other member owns every partition well under a second later. A signal does not wait for the batch you hold: the
+task is cancelled where it is, and with auto-commit the final commit is the position of what `poll` handed out (the
+usual at-most-once edge of auto-commit). For no loss at all, commit yourself, or use `Async::Kafka.consume`, whose
+shutdown commits exactly the finished messages ([processing.md](processing.md#stopping-the-process)). To finish your
+batch first, trap the signal instead, set a flag and call `close` from your own loop (a trap handler may only set a flag):
 
 ```ruby
 stop = false
@@ -238,11 +255,9 @@ Sync do
 end
 ```
 
-Tested with a 30 s session timeout and a second member: the process exits within a fraction of a second, and the other
-member owns every partition well under a second after the signal (the 30 s timeout plays no part). The offsets the
-process committed on its way out are exactly the records it finished, so nothing is lost and no record is processed twice.
-`Async::Kafka.consume` does the same with `trap("TERM") { Thread.main.raise(Interrupt) }`, see
-[processing.md](processing.md#stopping-the-process).
+With that the offsets committed on the way out are exactly the records it finished, so nothing is lost and no record is
+processed twice. An application that already traps SIGTERM keeps its behaviour: the library adds nothing to a trap.
+A second signal during the shutdown ends the process at once, without LeaveGroup.
 
 ### The LeaveGroup reason
 

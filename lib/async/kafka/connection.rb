@@ -200,8 +200,15 @@ module Async
         raise ConnectFailedError.new("could not connect to #{address}: #{e.message}", host: @host, port: @port)
       end
 
+      # The task whose children the connection's fibers are: the one that created the cluster, while it still runs
+      # (a connection opened later, say by the flush of a client that was left open when its task ended, hangs its
+      # fibers off the task that opens it: async refuses a child of a finished task).
+      def owner_task
+        @parent&.alive? ? @parent : Async::Task.current
+      end
+
       def start_reader
-        parent = @parent || Async::Task.current
+        parent = owner_task
         @reader = parent.async(transient: true, annotation: "kafka reader #{address}") {read_loop}
       end
 
@@ -571,7 +578,7 @@ module Async
       # The re-authentication timer: one fiber owned by the connection (stopped by `terminate`).
       def start_reauth_timer
         return unless @authenticator && @session_lifetime_ms.positive?
-        parent = @parent || Async::Task.current
+        parent = owner_task
         @reauth_task = parent.async(transient: true, annotation: "kafka reauth #{address}") {reauth_loop}
       end
 

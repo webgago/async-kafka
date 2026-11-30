@@ -7,6 +7,7 @@ require_relative "errors"
 require_relative "options"
 require_relative "owner_watch"
 require_relative "cluster"
+require_relative "teardown"
 
 module Async
   module Kafka

@@ -170,19 +170,21 @@ Your `on_assigned:`, `on_revoked:` and `on_lost:` callbacks run after the proces
 
 ## Stopping the process
 
-`Async::Kafka.consume` and `Processor#run` shut down gracefully when the task is cancelled or an `Interrupt` arrives:
+`Async::Kafka.consume` and `Processor#run` shut down gracefully when the task is cancelled or a signal arrives:
 the running handlers finish (at most `shutdown_timeout`), the finished offsets are committed, the member leaves the
-group and the connections close. Ctrl-C (SIGINT) does that by itself. SIGTERM does not: Ruby's default ends the
-process without the shutdown, and the group then waits for `session_timeout` before it reassigns the partitions. Turn
-SIGTERM into an `Interrupt` (this is what `examples/consume_standalone.rb` and `async-runner` do):
+group and the connections close. Ctrl-C (SIGINT) and SIGTERM (what Kubernetes sends) both do that with Ruby's default
+handling, no `trap` needed: the library makes the reactor treat SIGTERM like Ctrl-C (see
+[Signals and process death](producer.md#signals-and-process-death)). `consume` returns nil on Ctrl-C; on SIGTERM it
+re-raises the `SignalException` after the shutdown, so the process still ends with the signal's own status (143 in a
+shell, "terminated by signal 15" for a supervisor). A second signal during the shutdown ends the process at once.
 
 ```ruby
-trap("TERM") { Thread.main.raise(Interrupt) }
 Async::Kafka.consume(["orders"], bootstrap_servers: "localhost:9092", group_id: "billing") {|message| handle(message)}
 ```
 
-Tested with a second group member and a 30 s session timeout: after SIGTERM the process exits within a fraction of
-a second, the other member owns all partitions in under a second, the handlers that were running finished, the
+Tested with a second group member and a 30 s session timeout, with and without `trap("TERM") { Thread.main.raise(Interrupt) }`
+(what `examples/consume_standalone.rb` and `async-runner` do; it still works): after SIGTERM the process exits within a
+fraction of a second, the other member owns all partitions in under a second, the handlers that were running finished, the
 committed offsets equal the finished messages (even with `commit_interval: 60`, because shutdown commits), and
 nothing is lost or processed twice. After a SIGKILL the window of repeated messages is the one in
 [Committing offsets](#committing-offsets).

@@ -78,10 +78,11 @@ transaction: aborted by the new owner of the id within about a second and invisi
 old producer fenced with `ProducerFencedError`; around `commit_transaction`: all or nothing, acknowledged commits
 visible), of a consume-transform-produce loop (before and after `send_offsets_to_transaction`, and at arbitrary moments,
 twice in a row: every input in the output exactly once, group offsets equal the input end offsets), SIGTERM and SIGINT
-of a producer application (with a trap and `close`: all records flushed; with Ruby's default handling: what is lost),
-and SIGTERM of a group member (a plain `Consumer` and `Async::Kafka.consume`, with a 30 s session timeout and a second
-member: LeaveGroup is sent, the other member owns all partitions in under 10 s, committed offsets equal the finished
-records, none lost or repeated; without a handler the group waits for the session timeout). They take about 80 s.
+of a producer application (with a trap and `close`, and with Ruby's default handling: `Producer.open`, `close` in an
+`ensure` and no close at all all flush every record; a second signal ends the process at once), and SIGTERM of a group
+member (a plain `Consumer` and `Async::Kafka.consume`, with and without a trap, with a 30 s session timeout and a second
+member: LeaveGroup is sent, the other member owns all partitions in under 10 s, `consume` commits exactly the finished
+records, none lost or repeated). They take about 80 s.
 
 The compression tests (`test/integration/compression.rb`, `KAFKA_CONTAINER` required, the snappy, extlz4 and zstd-ruby
 gems installed) write snappy, lz4 and zstd batches with our producer and read them with `kafka-console-consumer.sh`,
