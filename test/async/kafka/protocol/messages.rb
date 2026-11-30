@@ -205,7 +205,7 @@ describe "Generated message golden bytes" do
     it "maps api keys to classes" do
       expect(M::REGISTRY.fetch(18)).to be == {name: "ApiVersions", request: M::ApiVersionsRequest, response: M::ApiVersionsResponse}
       expect(M::REGISTRY.fetch(0)[:request]).to be == M::ProduceRequest
-      expect(M::REGISTRY.keys).to be == [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 32, 36, 37, 42, 44, 47, 68, 69]
+      expect(M::REGISTRY.keys).to be == [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 28, 32, 36, 37, 42, 44, 47, 68, 69]
     end
   end
 end

@@ -202,7 +202,11 @@ fail with `ConsumerClosedError`.
 consumer.generation
 consumer.member_id
 consumer.group_state   # :stable, :rebalancing, ...
+consumer.group_metadata # group id, generation, member id and group instance id, as one value
 ```
+
+`group_metadata` is what `Producer#send_offsets_to_transaction` takes to commit consumed offsets inside a transaction (see
+[Transactions](producer.md#read-process-write)).
 
 ## Leaving the group
 

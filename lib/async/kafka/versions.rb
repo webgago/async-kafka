@@ -22,6 +22,10 @@ module Async
         "CreatePartitions" => 3, "IncrementalAlterConfigs" => 1,
         # Group offsets: OffsetDelete has one version.
         "OffsetDelete" => 0,
+        # Transactions: the newest versions of the classic protocol (KIP-98 / KIP-890 part 1). AddPartitionsToTxn
+        # v4+ is for brokers only; EndTxn v5 and TxnOffsetCommit v5 belong to transaction protocol v2 (KIP-890
+        # part 2), which bumps the epoch on every transaction and is not implemented.
+        "AddPartitionsToTxn" => 3, "AddOffsetsToTxn" => 4, "EndTxn" => 4, "TxnOffsetCommit" => 4,
         # The next-generation consumer group protocol (KIP-848): ConsumerGroupHeartbeat v1 adds the regex
         # subscription (not used yet); ConsumerGroupDescribe v1 is the newest generated.
         "ConsumerGroupHeartbeat" => 1, "ConsumerGroupDescribe" => 1

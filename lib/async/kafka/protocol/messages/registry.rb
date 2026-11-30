@@ -45,6 +45,14 @@ require_relative "init_producer_id_request"
 require_relative "init_producer_id_response"
 require_relative "offset_for_leader_epoch_request"
 require_relative "offset_for_leader_epoch_response"
+require_relative "add_partitions_to_txn_request"
+require_relative "add_partitions_to_txn_response"
+require_relative "add_offsets_to_txn_request"
+require_relative "add_offsets_to_txn_response"
+require_relative "end_txn_request"
+require_relative "end_txn_response"
+require_relative "txn_offset_commit_request"
+require_relative "txn_offset_commit_response"
 require_relative "describe_configs_request"
 require_relative "describe_configs_response"
 require_relative "sasl_authenticate_request"
@@ -87,6 +95,10 @@ module Async
           20 => {name: "DeleteTopics", request: DeleteTopicsRequest, response: DeleteTopicsResponse}.freeze,
           22 => {name: "InitProducerId", request: InitProducerIdRequest, response: InitProducerIdResponse}.freeze,
           23 => {name: "OffsetForLeaderEpoch", request: OffsetForLeaderEpochRequest, response: OffsetForLeaderEpochResponse}.freeze,
+          24 => {name: "AddPartitionsToTxn", request: AddPartitionsToTxnRequest, response: AddPartitionsToTxnResponse}.freeze,
+          25 => {name: "AddOffsetsToTxn", request: AddOffsetsToTxnRequest, response: AddOffsetsToTxnResponse}.freeze,
+          26 => {name: "EndTxn", request: EndTxnRequest, response: EndTxnResponse}.freeze,
+          28 => {name: "TxnOffsetCommit", request: TxnOffsetCommitRequest, response: TxnOffsetCommitResponse}.freeze,
           32 => {name: "DescribeConfigs", request: DescribeConfigsRequest, response: DescribeConfigsResponse}.freeze,
           36 => {name: "SaslAuthenticate", request: SaslAuthenticateRequest, response: SaslAuthenticateResponse}.freeze,
           37 => {name: "CreatePartitions", request: CreatePartitionsRequest, response: CreatePartitionsResponse}.freeze,

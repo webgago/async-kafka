@@ -8,7 +8,8 @@ protocol itself and runs all I/O on fibers, so there is no librdkafka and no nat
 
 ## Features
 
-- A producer with batching, compression, Java-compatible partitioning and idempotence.
+- A producer with batching, compression, Java-compatible partitioning, idempotence and transactions (including
+  `send_offsets_to_transaction`, so read-process-write loops can be exactly-once).
 - A consumer with manual assignment or consumer groups, rebalance callbacks and static membership.
 - A processor that runs your block for every message, with ordering, a concurrency limit and offset commits.
 - TLS and SASL (PLAIN, SCRAM, OAUTHBEARER).

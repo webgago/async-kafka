@@ -77,6 +77,7 @@ handle has settled, then raises the error of the first failed one. If time runs 
 |---|---|
 | `acks:` | `:all` (default), `1` or `0`: how many replicas must acknowledge a write |
 | `idempotent:` | `true` by default; see [Idempotence](#idempotence) |
+| `transactional_id:` | makes the producer transactional; see [Transactions](#transactions) |
 | `linger:` | seconds a batch may wait for more records (default 0.01) |
 | `compression:` | `:none` (default), `:gzip`, `:snappy`, `:lz4`, `:zstd` (each needs its gem, see [Compression](#compression)), or a codec you registered |
 
@@ -176,6 +177,92 @@ bumps its epoch (KIP-360), the same way it renews the producer id after `UNKNOWN
   outcome can be stored a second time.
 - A broker that only speaks `InitProducerId` v0 to v2 cannot bump an epoch, so the producer asks for a new producer id.
 - After five renewals in a row without an acknowledged batch the producer fails with `ProducerFatalError`.
+
+## Transactions
+
+A producer with a `transactional_id:` writes to several partitions and topics atomically: the records of a transaction
+become visible to `isolation_level: :read_committed` consumers all at once when it commits, and never when it aborts.
+This is the Java client's transactional producer (transaction protocol v1). It implies idempotence, so `idempotent: false`,
+`acks:` other than `:all`, `retries: 0` and `max_in_flight` above 5 raise `ConfigError`.
+
+```ruby
+producer = Async::Kafka::Producer.new(bootstrap_servers: "localhost:9092", transactional_id: "orders-1")
+producer.init_transactions               # optional; begin_transaction calls it when needed
+
+producer.transaction do                  # commit when the block returns, abort when it raises
+  producer.produce("orders", "o-1", key: "1")
+  producer.produce("audit", "created o-1")
+end
+```
+
+Or step by step: `begin_transaction`, `commit_transaction`, `abort_transaction`. Every record has to be produced inside a
+transaction: `produce` outside one raises `StateError`. `transaction_state` tells where the producer is
+(`:uninitialized`, `:initializing`, `:ready`, `:in_transaction`, `:committing`, `:aborting`, `:abortable_error`,
+`:fatal_error`).
+
+- **`init_transactions`** asks the transaction coordinator (found with FindCoordinator, key type 1) for a producer id. That
+  fences every older producer with the same `transactional_id` and aborts the transaction it left open. Give every
+  producer instance its own stable id; two live producers with one id fence each other.
+- **Partitions** are registered with the coordinator (AddPartitionsToTxn, one batched request for all the partitions that
+  records went to) before the first record is sent to them. This happens in the background; `produce` does not wait for it.
+- **`commit_transaction`** flushes the buffer, waits for every record, then ends the transaction (EndTxn). If a record
+  failed it raises `TransactionAbortableError` and commits nothing. A transaction that wrote nothing sends no EndTxn.
+- **`abort_transaction`** fails the records that were not sent yet with `TransactionAbortedError`, waits for the ones in
+  flight and ends the transaction. When the sequence numbers of the producer are unclear afterwards (an unknown outcome, a
+  forgotten producer id) it bumps the producer epoch with a new InitProducerId (KIP-360).
+- **`timeout:`** on `init_transactions`, `commit_transaction`, `abort_transaction` and `send_offsets_to_transaction` bounds
+  the call (seconds, default none). `WaitTimeoutError` leaves the state as it was (`:initializing`, `:committing`,
+  `:aborting`): call again to finish. `CONCURRENT_TRANSACTIONS`, a moved coordinator and the other retriable answers are
+  retried inside the call.
+- **`transaction_timeout:`** (default 60 s, Java `transaction.timeout.ms`) is how long the coordinator waits before it
+  aborts a transaction that was neither committed nor aborted. The broker's `transaction.max.timeout.ms` caps it
+  (a larger value fails `init_transactions` with `INVALID_TRANSACTION_TIMEOUT`).
+- **`close`** does not flush an open transaction and never commits it; the coordinator aborts it after
+  `transaction_timeout`. Commit or abort first.
+
+### Errors
+
+| Error | Meaning | What to do |
+|---|---|---|
+| `ProducerFencedError` (a `ProducerFatalError`) | another producer with the same `transactional_id` started (`PRODUCER_FENCED`, `INVALID_PRODUCER_EPOCH`) | close this producer; it cannot write again |
+| `ProducerFatalError` | an authorization failure of the transactional id or cluster, `INVALID_TRANSACTION_TIMEOUT`, or any answer the protocol does not allow | close the producer |
+| `TransactionAbortableError` | a record of the transaction failed (delivery timeout, topic authorization, a forgotten producer id, ...), or the group coordinator refused the offsets | `abort_transaction`, then begin a new transaction; `cause` is the original error |
+| `StateError` | the call does not fit the state: `produce` outside a transaction, `begin_transaction` inside one, ... | fix the calling code |
+
+`producer.transaction { ... }` aborts for you when the block (or the commit) raises, and raises the original error again.
+
+### Read-process-write
+
+`send_offsets_to_transaction(offsets, group_metadata)` adds the consumed positions of a consumer group to the open
+transaction (AddOffsetsToTxn to the transaction coordinator, then TxnOffsetCommit to the group coordinator). They are
+committed with the records and become visible only if the transaction commits, so a consume-transform-produce loop can
+be exactly-once between topics:
+
+```ruby
+consumer = Async::Kafka::Consumer.new(bootstrap_servers: servers, group_id: "etl", enable_auto_commit: false,
+  isolation_level: :read_committed)
+consumer.subscribe(["in"])
+
+loop do
+  records = consumer.poll(timeout: 1.0)
+  next if records.empty?
+  producer.transaction do
+    records.each {|record| producer.produce("out", transform(record.value), key: record.key)}
+    offsets = records.group_by(&:topic_partition).transform_values {|rs| rs.last.offset + 1}
+    producer.send_offsets_to_transaction(offsets, consumer.group_metadata)
+  end
+end
+```
+
+`offsets` maps a `TopicPartition` (or `["topic", partition]`) to the offset of the next record to read, as for
+`Consumer#commit`. `consumer.group_metadata` is a snapshot of the member (group id, generation, member id, static
+instance id); take it right before the call. If a rebalance moved the generation meanwhile the group coordinator refuses the offsets and the transaction becomes
+abortable: `producer.transaction` aborts it and raises. The consumer's position has moved past the discarded records, so
+after an abort seek each assigned partition back to its committed offset (`consumer.committed`, `consumer.seek`) before
+polling again, as in Java; the loop above leaves that out for brevity.
+
+Not implemented: transaction protocol v2 (KIP-890 part 2, brokers 4.0+ with `transaction.version=2`), which bumps the epoch on
+every transaction. This producer uses protocol v1, which every broker from 0.11 on speaks.
 
 ## Buffer and backpressure
 

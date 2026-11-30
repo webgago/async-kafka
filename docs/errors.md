@@ -39,6 +39,8 @@ Async::Kafka::Error
  |- FetchError                     RecordDecodeError, RecordTooLargeError: one partition's records are unusable
  |- CommitFailedError, NoOffsetError, ReactorRequiredError
  |- MessageTooLargeError, BufferFullError, ProducerFatalError, ConsumerFatalError
+ |   `- ProducerFencedError        a newer producer took over the transactional_id
+ |- TransactionAbortableError      the transaction must be aborted; TransactionAbortedError: a record discarded by an abort
  |- WaitTimeoutError, DeliveryTimeoutError    (and RequestTimeoutError above)
  `- Protocol::Error                DecodeError, EncodeError, UnsupportedVersionError, ...
 ```

@@ -4,6 +4,7 @@ require "set"
 require "async"
 
 require_relative "errors"
+require_relative "group_metadata"
 require_relative "topic_partition"
 require_relative "owner_watch"
 require_relative "client_lifecycle"
@@ -315,6 +316,17 @@ module Async
       def member_id
         id = @member&.member_id
         id.nil? || id.empty? ? nil : id
+      end
+
+      # A snapshot of the consumer's group membership (group id, generation, member id, group instance id) for
+      # `Producer#send_offsets_to_transaction`. Take it right before the call: it goes stale when a rebalance moves
+      # the generation, and the group coordinator then rejects the transactional offset commit (the transaction can
+      # only be aborted). Raises ConfigError without a group_id.
+      def group_metadata
+        require_group!("group_metadata")
+        check_open!
+        GroupMetadata.new(group_id: @group.group_id, generation_id: generation, member_id: member_id.to_s,
+          group_instance_id: @group.group_instance_id)
       end
 
       # :unjoined, :joining, :syncing, :stable, :rebalancing, :failed or :closed; nil without a group_id.

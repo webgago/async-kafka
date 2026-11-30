@@ -20,6 +20,7 @@ require_relative "producer/accumulator"
 require_relative "producer/config"
 require_relative "producer/record_input"
 require_relative "producer/idempotence"
+require_relative "producer/transaction"
 require_relative "producer/lifecycle"
 require_relative "producer/sender"
 require_relative "producer/dispatcher"
@@ -94,16 +95,22 @@ module Async
         @lifecycle = Lifecycle.new(close_latch)
         @known_topics = {} # topic => when this producer first needed it (it is watched in the tracker until forgotten)
         @partition_cache = {}
+        @transaction = @config.transactional_id && Transaction.new(@config)
         @accumulator = Accumulator.new(max_batch_bytes: @config.max_batch_bytes, linger: @config.linger,
           max_records: @config.max_buffered_records, max_bytes: @config.max_buffered_bytes,
           delivery_timeout: @config.delivery_timeout, compression: @config.compression, clock: @config.clock, wake: -> {@dispatcher.wake}, leader_lookup: method(:leader_of),
-          on_settled: method(:entry_settled), instrumenter: @runtime.instrumenter)
+          on_settled: method(:entry_settled), on_batch_failed: @transaction&.method(:batch_failed),
+          transactional: !@transaction.nil?, instrumenter: @runtime.instrumenter)
         @idempotence = Idempotence.new(@config.idempotent).bind(accumulator: @accumulator, cluster: @cluster,
           owner: self, backoff: @config.backoff, on_refresh: ->(topics) {@dispatcher.stale_metadata(topics)},
-          known_topics: -> {@known_topics.keys}, on_fatal: method(:fatal!), wake: -> {@dispatcher.wake})
+          known_topics: -> {@known_topics.keys}, on_fatal: method(:fatal!), wake: -> {@dispatcher.wake},
+          transaction: @transaction)
+        @transaction&.bind(accumulator: @accumulator, idempotence: @idempotence, cluster: @cluster, owner: self,
+          on_fatal: method(:fatal!), wake: -> {@dispatcher.wake})
         @dispatcher = Dispatcher.new(config: @config, cluster: @cluster, tracker: @tracker,
           accumulator: @accumulator, idempotence: @idempotence, owner: self, fatal: -> {@lifecycle.error},
-          on_fatal: method(:fatal!), on_stop: method(:stopped_from_outside), on_idle: method(:forget_idle))
+          on_fatal: method(:fatal!), on_stop: method(:stopped_from_outside), on_idle: method(:forget_idle),
+          transaction: @transaction)
         @callbacks = Async::Queue.new
         @callback_task = @parent.async(transient: true, annotation: "kafka producer callbacks") {run_callbacks}
         @dispatcher.start(@parent)
@@ -115,6 +122,7 @@ module Async
       end
 
       def idempotent? = @config.idempotent
+      def transactional? = !@transaction.nil?
       def closed? = @lifecycle.closed?
       def buffered_records = @accumulator.buffered_records
       def buffered_bytes = @accumulator.buffered_bytes
@@ -180,6 +188,84 @@ module Async
         produce(topic, value, **options).wait(timeout: timeout)
       end
 
+      # ---- transactions (a producer with `transactional_id:`) ----
+      #
+      #   producer = Async::Kafka::Producer.new(bootstrap_servers: "localhost:9092", transactional_id: "orders-1")
+      #   producer.init_transactions                      # optional: begin_transaction does it when needed
+      #   producer.transaction do
+      #     producer.produce("a", "1")
+      #     producer.produce("b", "2")
+      #   end                                             # committed here; aborted when the block raises
+      #
+      # Every record of a transactional producer has to be produced inside a transaction. Records of a committed
+      # transaction become visible to `isolation_level: :read_committed` consumers all at once, those of an aborted one
+      # never do. Errors: ProducerFencedError (another producer with the same transactional_id took over) and the other
+      # ProducerFatalErrors end the producer; TransactionAbortableError ends the transaction only (abort it and begin
+      # another); StateError is a call that does not fit the state (`transaction_state`).
+      # `timeout:` (seconds, default none) bounds the whole call and raises WaitTimeoutError; the call can be repeated.
+
+      # Registers the transactional id with the transaction coordinator: fences every older producer with the same id
+      # and aborts the transaction it left open. Idempotent. `begin_transaction` calls it when it was not called.
+      def init_transactions(timeout: nil)
+        transaction_manager!("init_transactions")
+        check_open!
+        @transaction.init_transactions(timeout: timeout)
+        self
+      end
+
+      # Starts a transaction; records produced from now on belong to it until commit_transaction or abort_transaction.
+      def begin_transaction
+        transaction_manager!("begin_transaction")
+        check_open!
+        @transaction.begin_transaction
+        self
+      end
+
+      # Flushes the buffered records and commits the transaction. Raises TransactionAbortableError instead when a record
+      # failed (nothing is committed; call abort_transaction).
+      def commit_transaction(timeout: nil)
+        transaction_manager!("commit_transaction")
+        check_open!
+        @transaction.commit_transaction(timeout: timeout)
+        self
+      end
+
+      # Discards the records that were not sent yet, waits for those in flight and aborts the transaction.
+      def abort_transaction(timeout: nil)
+        transaction_manager!("abort_transaction")
+        check_open!
+        @transaction.abort_transaction(timeout: timeout)
+        self
+      end
+
+      # begin_transaction, the block, commit_transaction; an exception from the block (or from the commit) aborts the
+      # transaction and is raised again. Returns the block's value. Not for use from several fibers at once.
+      def transaction(timeout: nil)
+        begin_transaction
+        begin
+          result = yield self
+          commit_transaction(timeout: timeout)
+          result
+        rescue Exception # rubocop:disable Lint/RescueException
+          abort_after_failure(timeout)
+          raise
+        end
+      end
+
+      # Commits the consumed `offsets` ({TopicPartition or ["topic", partition] => next offset to read}) of the
+      # consumer group `group_metadata` (`consumer.group_metadata`) as part of the open transaction, so that records
+      # and the consumed position become visible together or not at all (read-process-write, exactly once).
+      def send_offsets_to_transaction(offsets, group_metadata, timeout: nil)
+        transaction_manager!("send_offsets_to_transaction")
+        check_open!
+        @transaction.send_offsets(offsets, group_metadata, timeout: timeout)
+        self
+      end
+
+      # :uninitialized, :initializing, :ready, :in_transaction, :committing, :aborting, :abortable_error or :fatal_error;
+      # nil for a producer without a transactional_id.
+      def transaction_state = @transaction&.state
+
       # Sends everything buffered so far and waits until each of those records is delivered or failed (failed
       # records do not raise here: look at their handles). Raises WaitTimeoutError after `timeout` seconds;
       # the records stay in flight.
@@ -202,7 +288,7 @@ module Async
           @watch&.stop unless @watch&.equal?(Async::Task.current?)
           @accumulator.wake_waiters
           begin
-            if flush && Async::Task.current? && !@lifecycle.error
+            if flush && Async::Task.current? && !@lifecycle.error && !transaction_open?
               begin
                 self.flush(timeout: timeout)
               rescue WaitTimeoutError
@@ -225,6 +311,23 @@ module Async
       end
 
       private
+
+      def transaction_manager!(what)
+        raise StateError, "#{what} needs a transactional producer (Producer.new(transactional_id: ...))" unless @transaction
+      end
+
+      # An open transaction is not flushed by close: it is never committed, so the coordinator aborts it after
+      # transaction_timeout.
+      def transaction_open?
+        %i[in_transaction committing abortable_error aborting].include?(@transaction&.state)
+      end
+
+      def abort_after_failure(timeout)
+        return if %i[ready fatal_error uninitialized].include?(@transaction.state) || @lifecycle.shutting_down?
+        abort_transaction(timeout: timeout)
+      rescue StandardError => e
+        @runtime.logger.warn(self, "aborting the transaction failed", e)
+      end
 
       # An unrecoverable failure: everything pending fails, the producer refuses new records.
       def fatal!(error)
@@ -257,6 +360,7 @@ module Async
 
       # Reserves buffer room (waiting while it is full), picks the partition and appends; returns the handle.
       def enqueue(input, callback)
+        @transaction&.check_can_produce!
         topic = input.topic
         size = input.size
         info = topic_info(topic)
@@ -266,6 +370,8 @@ module Async
           # A partitioner may suspend this fiber while the producer is closed and its buffer failed: appending
           # now would leave a handle that never settles. Nothing suspends between this check and the append.
           check_open!
+          @transaction&.check_can_produce!
+          @transaction&.add_partition(topic, partition)
           handle = DeliveryHandle.new(topic, partition)
           record = Record.new(key: input.key, value: input.value, headers: input.headers, timestamp: input.timestamp)
           @accumulator.append(Entry.new(nil, topic, partition, record, size, handle, callback))
@@ -444,6 +550,7 @@ module Async
         @tracker.unwatch(@known_topics.keys) # one release per watch: other clients of the cluster keep theirs
         @known_topics.clear
         @dispatcher.stop
+        @transaction&.close
         @accumulator.fail_all(@lifecycle.error || ProducerClosedError.new("the producer was closed before the record was delivered"))
         @callbacks.close
         unless @callback_task.equal?(Async::Task.current?)
