@@ -37,7 +37,7 @@ module Async
           - Options marked "test hook" (`clock:`, `random:`, `owner_check_interval:`, `logger:`, `parent:`) are
             `@api private`: they exist for the test suite, are not listed in the tables and may change without notice.
             They are listed under each table.
-          - A client builds one runtime (`logger:`, `clock:`, `random:`) and passes it to everything it creates, the `Cluster` it
+          - A client builds one runtime (`logger:`, `clock:`, `random:`, `instrumentation:`) and passes it to everything it creates, the `Cluster` it
             builds included. With a shared `cluster:`, the client's own runtime serves the client's components (accumulator,
             fetcher, group member, ...), while the connections, metadata tracker and metadata ages of that cluster keep the
             runtime the cluster was created with.

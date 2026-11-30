@@ -71,7 +71,7 @@ module Async
         schema.option :client_id, default: "async-kafka-producer", unit: "string", java: "client.id",
           doc: "sent to the brokers in every request"
         schema.import Options::COMMON, :request_timeout, :retry_backoff, :retry_backoff_max, :metadata_wait,
-          :owner_check_interval, :clock, :random, :logger
+          :owner_check_interval, :clock, :random, :logger, :instrumentation
         schema.amend :metadata_wait, java: "max.block.ms (Java also uses it for the metadata wait)", doc: "how long `produce` waits for the metadata of a topic it has not seen yet " \
           "(the first attempt always runs, so 0 means a single attempt)"
       end
@@ -107,7 +107,8 @@ module Async
             raise ConfigError, "delivery_timeout (#{delivery_timeout}) must be at least linger + request_timeout " \
               "(#{linger + request_timeout})"
           end
-          runtime = Runtime.new(logger: logger, clock: clock, random: random)
+          runtime = Runtime.new(logger: logger, clock: clock, random: random,
+            instrumenter: Instrumentation.build(options[:instrumentation], logger))
           idempotent = resolve_idempotence(idempotent, retries, max_in_flight, acks_given, wire_acks, runtime.logger)
           partitioner = options[:partitioner] || Partitioner::Default.new
 

@@ -4,6 +4,7 @@ require "async"
 
 require_relative "../../errors"
 require_relative "../../retry"
+require_relative "../../instrumentation"
 require_relative "../../deadline"
 require_relative "coordinator"
 
@@ -46,6 +47,7 @@ module Async
             @consumer_protocol = consumer_protocol
             @coordinator = coordinator
             @settings = settings
+            @instrumenter = settings.runtime.instrumenter if settings.respond_to?(:runtime) # (a test double may lack one)
             @backoff = Retry::Backoff.from(settings)
             @identity = identity
             @on_membership_error = on_membership_error
@@ -78,6 +80,26 @@ module Async
           # failures (coordinator moving, loading) are retried for up to `timeout` seconds; a membership error raises
           # CommitFailedError; anything else raises the broker's error.
           def commit(offsets, timeout: @settings.api_timeout)
+            instrumenter = @instrumenter
+            return perform_commit(offsets, timeout) if instrumenter.nil? || changed(offsets).empty? # (nothing to store: no request, no event)
+            started = @settings.clock.call
+            stored = nil
+            failure = nil
+            begin
+              stored = perform_commit(offsets, timeout)
+            rescue Exception => e # rubocop:disable Lint/RescueException
+              failure = e
+              raise
+            ensure
+              instrumenter.call(Instrumentation::Events::CONSUMER_COMMIT, {
+                group_id: group_id, duration: @settings.clock.call - started, offsets: (stored || offsets).dup,
+                partitions: (stored || offsets).size, committed: !failure && !stored.nil? && !stored.empty?,
+                error: failure&.class&.name, error_code: failure.respond_to?(:code) ? failure.code : nil
+              })
+            end
+          end
+
+          def perform_commit(offsets, timeout)
             pending = changed(offsets)
             return {} if pending.empty?
             issued_over = pending.keys.to_h {|tp| [tp, @revisions[tp]]}

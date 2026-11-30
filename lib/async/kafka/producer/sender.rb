@@ -3,6 +3,7 @@
 require "async"
 
 require_relative "../errors"
+require_relative "../instrumentation"
 require_relative "../retry"
 require_relative "delivery"
 require_relative "../wakeup"
@@ -50,6 +51,7 @@ module Async
         def initialize(context, node_id)
           @context = context
           @config = context.config
+          @runtime = @config.runtime
           @accumulator = context.accumulator
           @idempotence = context.idempotence
           @node_id = node_id
@@ -109,17 +111,21 @@ module Async
           connection, version = connect_for(batches)
           return unless connection
           request = build_request(batches)
+          started = @runtime.instrumenter && clock
           written = false # set once the connection starts writing the frame: from then on the broker may have it
-          on_write = -> {written = true; batches.each {|batch| batch.written = true}}
+          on_write = -> {written = true; batches.each {|batch| batch.written = true; batch.sends += 1}}
           if @config.acks.zero?
             within_delivery_budget(batches) do
               connection.request(request, version: version, response: false, on_write: on_write)
             end
+            instrument_sent(batches, node_id, started) if started
             acknowledge_unconfirmed(batches)
           else
-            handle_response(batches, within_delivery_budget(batches) do
+            response = within_delivery_budget(batches) do
               connection.request(request, version: version, on_write: on_write)
-            end)
+            end
+            instrument_sent(batches, node_id, started) if started
+            handle_response(batches, response)
           end
         rescue DeliveryBudgetExceeded
           budget_exhausted(batches, sent: written)
@@ -135,6 +141,21 @@ module Async
           end
         rescue StandardError => e
           @context.on_fatal.call(e)
+        end
+
+        # One batch_sent event per batch of a Produce request that was answered (or, with acks=0, written).
+        # `compression_ratio` is the encoded size over the estimated size of the records (an upper bound), so it is a
+        # little pessimistic; 1.0 and above means compression did not help.
+        def instrument_sent(batches, node_id, started)
+          duration = clock - started
+          batches.each do |batch|
+            bytes = batch.encoded.bytesize
+            @runtime.instrumenter.call(Instrumentation::Events::PRODUCER_BATCH_SENT, {
+              topic: batch.topic, partition: batch.partition, node_id: node_id, records: batch.size, bytes: bytes,
+              uncompressed_bytes: batch.bytes, compression_ratio: bytes.fdiv(batch.bytes),
+              compression: @config.compression, attempt: batch.sends, acks: @config.acks, duration: duration
+            })
+          end
         end
 
         # The leader connection (dial, API versions, SASL), within the delivery budget of the batches. Nothing
@@ -350,7 +371,13 @@ module Async
             fail_batch(batch, error, applied: :unknown)
             return
           end
-          batch.retry_at = clock + @config.backoff.delay(batch.attempts)
+          delay = @config.backoff.delay(batch.attempts)
+          batch.retry_at = clock + delay
+          @runtime.instrument(Instrumentation::Events::PRODUCER_RETRY) do
+            {topic: batch.topic, partition: batch.partition, node_id: @node_id, attempt: batch.attempts,
+             reason: error.class.name, error_code: error.respond_to?(:code) ? error.code : nil, backoff: delay,
+             refresh: refresh}
+          end
           @accumulator.requeue(batch)
           if refresh
             # Hold the batch until the metadata round it asked for has completed: sent sooner, it would reach the old
