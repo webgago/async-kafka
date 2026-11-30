@@ -158,6 +158,25 @@ The producer follows the rules of the Java client:
 - With `idempotent: true`, the same settings raise `ConfigError`.
 - `max_in_flight` above 5 raises `ConfigError` whenever idempotence is not explicitly `false`.
 
+### Recovering from OUT_OF_ORDER_SEQUENCE_NUMBER
+
+When the broker answers a batch with `OUT_OF_ORDER_SEQUENCE_NUMBER`, the producer first checks whether an earlier batch
+of the same partition is still unacknowledged. If so, the batch only arrived too early and is retried unchanged. If not,
+the broker's sequence state for the partition is lost and resending the same bytes could never succeed. The producer then
+bumps its epoch (KIP-360), the same way it renews the producer id after `UNKNOWN_PRODUCER_ID`:
+
+- Nothing new is sent until the requests in flight have ended. Then `InitProducerId` (v3 or later) is sent with the
+  current producer id and epoch, and whatever the broker returns (a higher epoch, or a new id) is installed.
+- Every partition restarts at sequence 0, and the batches still queued are resent in their old order. Other partitions
+  lose no records and get none twice because of this.
+- The batch that got the error is resent when no earlier attempt of it started to write it: the broker rejected it
+  before appending anything. If an earlier attempt did start to write it, that attempt may have stored it, so the
+  batch fails with the broker's error instead of being sent again and stored twice.
+- Other queued batches follow the rule of every producer id renewal: a batch whose earlier attempt has an unknown
+  outcome can be stored a second time.
+- A broker that only speaks `InitProducerId` v0 to v2 cannot bump an epoch, so the producer asks for a new producer id.
+- After five renewals in a row without an acknowledged batch the producer fails with `ProducerFatalError`.
+
 ## Buffer and backpressure
 
 `produce` waits when `max_buffered_records` or `max_buffered_bytes` is reached. Only the calling fiber waits, never the

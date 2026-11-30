@@ -318,7 +318,7 @@ describe "Async::Kafka::Consumer groups: membership" do
       bad = [{group_id: ""}, {group_id: 1}, {group_instance_id: "i"}, {group_id: "g", group_instance_id: ""},
              {group_id: "g", session_timeout: 0}, {group_id: "g", heartbeat_interval: 50, session_timeout: 45},
              {group_id: "g", rebalance_timeout: -1}, {group_id: "g", partition_assignors: []},
-             {group_id: "g", partition_assignors: [:"cooperative-sticky"]}, {group_id: "g", partition_assignors: %i[range range]},
+             {group_id: "g", partition_assignors: [:"cooperative-range"]}, {group_id: "g", partition_assignors: %i[range range]},
              {group_id: "g", enable_auto_commit: "yes"}, {group_id: "g", auto_commit_interval: 0},
              {group_id: "g", max_poll_interval: 0}]
       bad.each do |options|

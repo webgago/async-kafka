@@ -86,9 +86,8 @@ Reference:
 ## Status
 
 This is work in progress; the internal notes (current status, backlog, design plan) are indexed in
-[`docs/dev/`](docs/dev/README.md). Not supported yet: the cooperative-sticky
-assignor and GSSAPI/Kerberos. The new group protocol (KIP-848) is an experiment (`group_protocol: :consumer`, see
-[Consumer groups](docs/consumer-groups.md)).
+[`docs/dev/`](docs/dev/README.md). Not supported yet: GSSAPI/Kerberos. The new group protocol
+(KIP-848) is an experiment (`group_protocol: :consumer`, see [Consumer groups](docs/consumer-groups.md)).
 
 ## Contributing
 
