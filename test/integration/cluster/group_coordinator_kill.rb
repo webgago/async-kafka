@@ -163,6 +163,7 @@ if ENV["KAFKA_CLUSTER"]
           acked_total = 0
           acked_after_kill = 0
           errors = Hash.new(0)
+          slowest = 0.0
           seen = Hash.new(0)
           killer = nil
           killed_at = nil
@@ -173,6 +174,7 @@ if ENV["KAFKA_CLUSTER"]
             records = consumer.poll(timeout: 0.5, max_records: 10)
             next if records.empty?
             records.each {|r| seen[[r.partition, r.offset]] += 1}
+            started = cl_clock
             begin
               consumer.commit(records).each {|tp, next_offset| acked[tp] = [acked[tp], next_offset].max}
               acked_total += 1
@@ -180,6 +182,7 @@ if ENV["KAFKA_CLUSTER"]
             rescue IT::Error => e
               errors[e.class.name] += 1
             end
+            slowest = [slowest, cl_clock - started].max
             if killer.nil? && acked_total >= 20
               finds_at_kill = ClRequestLog.count("FindCoordinatorRequest")
               killed_at = cl_clock
@@ -199,8 +202,10 @@ if ENV["KAFKA_CLUSTER"]
             expect(committed[tp]).to be >= offset # nothing acknowledged is lost
           end
           expect(consumer.group_state).to be == :stable
+          # the failover was felt by the commit path: some commit had to wait for the new coordinator
+          expect(slowest).to be > 0.3
           duplicates = seen.values.count {|n| n > 1}
-          puts "  #{acked_total} commits acknowledged (#{acked_after_kill} after the kill, commit errors #{errors.inspect}), " \
+          puts "  #{acked_total} commits acknowledged (#{acked_after_kill} after the kill, commit errors #{errors.inspect}, slowest commit #{slowest.round(2)} s), " \
             "#{duplicates} records delivered twice (after a commit failed with a rebalance), new coordinator node #{coordinator}, " \
             "#{recovered.round(1)} s from the kill to the end of the run; committed #{committed.transform_keys(&:to_s).inspect}"
           expect(committed.values.sum).to be >= acked.values.sum
