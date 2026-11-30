@@ -112,10 +112,13 @@ module Async
         # (like the Java client, which treats a throttled node as not ready). Only this broker's fiber sleeps, and
         # stopping the task (close) interrupts the sleep.
         def wait_out_throttle
-          return unless @throttled_until
-          remaining = @throttled_until - @fetcher.clock
-          @throttled_until = nil
-          Async::Task.current.sleep(remaining) if remaining.positive?
+          while @throttled_until
+            remaining = @throttled_until - @fetcher.clock
+            @throttled_until = nil
+            return unless remaining.positive?
+            Async::Task.current.sleep(remaining)
+            # an answer of the other lane may have extended the throttle meanwhile: look again
+          end
         end
 
         # No fetch sessions (session_id 0 / epoch -1): every request lists its partitions in full.
