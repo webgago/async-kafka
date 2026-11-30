@@ -14,6 +14,7 @@
 require "async"
 require "async/kafka"
 require "json"
+require "objspace"
 require "securerandom"
 require_relative "analysis"
 
@@ -34,7 +35,7 @@ CHURN_PREFIX = "soak-#{RUN}-churn-"
 # member's fetchers and connections are alive while it is in the group, so the sawtooth is a few units wide.
 LIMITS = {
   "heap_live_slots" => [0, 10], "old_objects" => [0, 10], "rss_kb" => [16384, 20],
-  "fds" => [8, 0], "connections" => [6, 0], "tasks" => [40, 0], "fibers" => [40, 0], "threads" => [2, 0],
+  "fds" => [8, 0], "connections" => [6, 0], "tasks" => [40, 0], "live_tasks" => [30, 0], "fibers" => [40, 0], "threads" => [2, 0],
   "ios" => [10, 0], "batches" => [20, 0], "buffers" => [20, 0], "producers" => [0, 0], "consumers" => [3, 0]
 }.freeze
 
@@ -82,6 +83,27 @@ def task_tally
   tally
 end
 
+# Async::Task objects that finished but are still reachable (a growing Async::Task count with a flat Fiber count means
+# these pile up): by annotation, and the classes of the objects that still reference a few of them.
+def finished_task_report
+  by_annotation = Hash.new(0)
+  samples = []
+  ObjectSpace.each_object(Async::Task) do |task|
+    next unless task.finished?
+    by_annotation[task.annotation.to_s.gsub(/\d+(\.\d+)?/, "N")[0, 60]] += 1
+    samples << task if samples.size < 3
+  end
+  referrers = samples.map do |task|
+    holders = []
+    ObjectSpace.each_object do |object|
+      next if object.equal?(task) || object.equal?(samples)
+      holders << Kernel.instance_method(:class).bind_call(object).name.to_s if ObjectSpace.reachable_objects_from(object)&.any? {|ref| ref.equal?(task)}
+    end
+    holders.tally.sort_by {|_, n| -n}.first(4).map {|name, n| "#{name} x#{n}"}.join(", ")
+  end
+  [by_annotation, referrers]
+end
+
 def sample(at, counters)
   GC.start(full_mark: true, immediate_sweep: true)
   stat = GC.stat
@@ -91,8 +113,10 @@ def sample(at, counters)
     "allocated" => stat[:total_allocated_objects], "freed" => stat[:total_freed_objects], "fds" => fd_count
   }
   KEY_CLASSES.each {|column, name| row[column] = tally[name]}
+  live = task_tally
+  row["live_tasks"] = live.values.sum # tasks - live_tasks: finished ones that are still referenced
   row.merge!(counters.transform_keys(&:to_s))
-  [row, tally, task_tally]
+  [row, tally, live]
 end
 
 # ---- connection cutting -----------------------------------------------------------------------------------------
@@ -257,7 +281,7 @@ end
 # ---- run ---------------------------------------------------------------------------------------------------------
 
 samples = []
-first_tally = last_tally = first_tasks = last_tasks = nil
+first_tally = last_tally = first_tasks = last_tasks = finished = referrers = nil
 
 Sync do |task|
   admin = Async::Kafka::Admin.new(**client_options)
@@ -285,7 +309,10 @@ Sync do |task|
     last_tasks = tasks
     log row.slice("t", "rss_kb", "heap_live_slots", "fds", "connections", "tasks", "batches", "buffers").map {|k, v| "#{k}=#{v}"}.join(" ") +
       " produced=#{COUNTERS[:produced]} delivered=#{COUNTERS[:delivered]} processed=#{COUNTERS[:processed]} errors=#{COUNTERS[:errors]}"
-    break if elapsed >= DURATION
+    if elapsed >= DURATION # still running: look at what is retained before anything is shut down
+      finished, referrers = finished_task_report
+      break
+    end
     sleep INTERVAL
   end
   workers.each(&:stop)
@@ -331,6 +358,10 @@ if first_tasks && last_tasks
   puts "live Async::Task by annotation, first -> last post-warm-up sample: " +
     (task_diff.empty? ? "no change" : task_diff.sort_by {|_, d| -d.abs}.first(10).map {|n, d| "#{n.inspect} #{format("%+d", d)}"}.join(", "))
 end
+
+puts "finished but still reachable Async::Task by annotation: " +
+  (finished.empty? ? "none" : finished.sort_by {|_, n| -n}.first(8).map {|name, n| "#{name.inspect} #{n}"}.join(", "))
+referrers.each_with_index {|holders, i| puts "  referenced by (sample #{i + 1}): #{holders}"}
 
 failed = verdicts.reject(&:ok)
 # The workload must keep making progress through the measured window (a stalled client would look leak-free):
