@@ -287,7 +287,7 @@ module Async
           tally = @fetch_tally = [0, 0, 0] if @instrumenter # partitions with records, records, bytes (see #accept)
           entries.each do |entry|
             data = index.dig(entry.state.topic, entry.state.partition) or next
-            partition_completed(node_id, entry, data, sent_at)
+            partition_completed(node_id, entry, data, sent_at, response)
           end
           return unless tally
           @fetch_tally = nil
@@ -365,7 +365,7 @@ module Async
 
         # ---- responses ----
 
-        def partition_completed(node_id, entry, data, sent_at)
+        def partition_completed(node_id, entry, data, sent_at, response = nil)
           state = entry.state
           return unless state.current?(entry.token) && state.fetch_offset == entry.offset
           code = data.error_code
@@ -387,11 +387,38 @@ module Async
             else
               out_of_range(state, data)
             end
+          elsif LEADER_HINT_CODES.include?(code) && leader_hinted?(state, data.current_leader, response)
+            nil # rerouted from the hint (see #leader_hinted?)
           else
             error = Errors.exception_for(code,
               "fetching #{state} at offset #{entry.offset} from node #{node_id}")
             fail_partition(state, entry.token, error, sent_at, node_id: node_id)
           end
+        end
+
+        # ---- leader hints (KIP-951) ----
+
+        # Answers that may carry `current_leader` (Fetch v12+; the endpoints of brokers it names come with v16+).
+        LEADER_HINT_CODES = [Errors::Code::NOT_LEADER_OR_FOLLOWER, Errors::Code::FENCED_LEADER_EPOCH].freeze
+
+        # The broker named the partition's current leader and epoch. When that is newer than the cached leader (and the
+        # leader is a known broker or among the answer's endpoints) the cache is updated at once and the partition is
+        # routed to the new leader's fetcher without a Metadata round; the position is validated against the new epoch
+        # (KIP-320) by `route` like for any epoch change, and a preferred read replica is dropped with the old leader.
+        # Returns whether it did; otherwise the caller takes the usual path (refresh, or back to the leader when the
+        # failed request went to a preferred replica).
+        def leader_hinted?(state, hint, response)
+          return false if hint.nil? || hint.leader_id.negative? || hint.leader_epoch.negative?
+          endpoints = (response&.node_endpoints || []).map do |node|
+            Broker.new(node_id: node.node_id, host: node.host, port: node.port, rack: node.rack)
+          end
+          return false unless @cluster.apply_leader_hint(state.topic, state.partition,
+            leader_id: hint.leader_id, leader_epoch: hint.leader_epoch, endpoints: endpoints)
+          state.leader = nil
+          state.invalidate!
+          @logger.debug(self, "#{state}: leader #{hint.leader_id} at epoch #{hint.leader_epoch} from the broker's hint")
+          @wakeup.set
+          true
         end
 
         # ---- follower fetching (KIP-392) ----

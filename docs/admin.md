@@ -67,12 +67,37 @@ otherwise it raises `UnsupportedVersionError`.
 `assignment`: an Array of `TopicPartition` for a consumer group (empty while the member has none), `nil` for another
 protocol type. A group that does not exist raises `Errors::GroupIdNotFound` (the broker reports it as state `Dead`).
 
+A group on the consumer protocol of KIP-848 (`group_protocol: :consumer`) is described with ConsumerGroupDescribe.
+Kafka 4.0 reports such a group as `Dead` to DescribeGroups, so `describe_group` asks DescribeGroups first (a classic
+group costs no extra request) and, for a group that is `Dead` there, ConsumerGroupDescribe; a group neither knows still
+raises `Errors::GroupIdNotFound`, as does a broker without API 69. The result has the same shape; the fields below are
+`nil` for a classic group (`group_protocol` is `:classic` there):
+
+| On | Field | For a group on the new protocol |
+|---|---|---|
+| `GroupDescription` | `group_protocol` | `:consumer` (`:classic` for classic groups) |
+| | `state` | the broker's state: `Empty`, `Assigning`, `Reconciling`, `Stable` or `Dead` |
+| | `protocol` | the broker-side assignor (`"uniform"` or `"range"`) |
+| | `group_epoch`, `assignment_epoch` | the group epoch, and the epoch of the target assignment (equal once every member has the latest target) |
+| `GroupMember` | `assignment` | the partitions the member owns now (sorted `TopicPartition`s) |
+| | `target_assignment` | the partitions the broker wants it to own; it differs from `assignment` while a rebalance is in progress |
+| | `member_epoch`, `rack_id` | the member's epoch and rack |
+| | `subscribed_topics` | the sorted topic names it subscribed to (a regex subscription lists only the explicit names) |
+| | `subscribed_topic_regex` | the regex it sent (nil without one; see [regex subscriptions](consumer-groups.md#regex-subscriptions-on-the-consumer-protocol)) |
+| | `classic_member` | true for a member that joined with the classic protocol (a converting group can have both kinds), false for the new protocol, nil when the broker does not say (ConsumerGroupDescribe v0) |
+
+```ruby
+group = admin.describe_group("billing")   # a :consumer group
+group.group_protocol                      # => :consumer
+group.members.map {|m| [m.member_id, m.member_epoch, m.assignment.size, m.target_assignment.size]}
+```
+
 `delete_group` raises `Errors::NonEmptyGroup` while the group still has members (stop the consumers first), and
 `Errors::GroupIdNotFound` when the group does not exist.
 
 `describe_group` and `delete_group` go to the coordinator of the group, which the admin finds with FindCoordinator. When
 that broker answers NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE or COORDINATOR_LOAD_IN_PROGRESS the admin looks the
-coordinator up again and retries (3 attempts, with `retry_backoff`), so a group that moves does not fail the call.
+coordinator up again and retries (see [Retries](#retries-and-timeouts)), so a group that moves does not fail the call.
 
 ## Group offsets
 
@@ -150,6 +175,31 @@ grow, never shrink) and returns `nil` once the metadata shows the new count (`me
 `Errors::UnknownTopicOrPartition`. Adding partitions changes which partition a key hashes to, so keyed producers see
 their keys move. The new partitions get replicas chosen by the broker.
 
+## Delegation tokens
+
+```ruby
+token = admin.create_delegation_token(renewers: ["User:app"], max_lifetime: 7 * 24 * 3600)
+token.token_id; token.password          # the SCRAM user name and password, see below
+admin.renew_delegation_token(token, 3600)   # => the new expiry Time
+admin.expire_delegation_token(token)        # expire right away (a period in seconds expires it later)
+admin.describe_delegation_tokens(owners: ["User:alice"])   # owners: nil = every token the principal may see
+```
+
+`create_delegation_token(renewers: [], max_lifetime: nil)` returns a `DelegationToken` (`token_id`, `hmac`, `owner`,
+`requester`, `issue_time`, `expiry_time`, `max_time`, `renewers`). Principals are `"Type:name"` Strings or
+`[type, name]` pairs; `max_lifetime` is in seconds (nil: the broker's `delegation.token.max.lifetime.ms`).
+`renew_delegation_token(hmac, period = nil)` and `expire_delegation_token(hmac, period = nil)` take a `DelegationToken`
+or its `hmac` bytes and a period in seconds (nil: the broker's default for renewing, right now for expiring) and return
+the new expiry `Time`. `describe_delegation_tokens(owners: nil)` returns an Array of `DelegationToken`. The broker's
+errors are raised as `Errors::DelegationTokenAuthDisabled` (no `delegation.token.secret.key`),
+`Errors::DelegationTokenNotFound`, `Errors::DelegationTokenOwnerMismatch` and
+`Errors::DelegationTokenRequestNotAllowed` (PLAINTEXT, one-way TLS, or a token-authenticated connection).
+
+The `hmac` is a secret: `inspect` and `to_s` hide it. To sign in with the token, use SCRAM with `tokenauth: true`, see
+[Security](SECURITY.md#delegation-tokens). The requests go to any broker and take `timeout:` like the other calls.
+`create_delegation_token` and `expire_delegation_token` are not repeated when the request may already have been applied
+(a repeated create would leave a second token); `describe_delegation_tokens` and `renew_delegation_token` are.
+
 ## Options
 
 Pass either `bootstrap_servers:` (`"host:port,host:port"` or an Array) or an existing `cluster:`. With neither, the
@@ -161,7 +211,9 @@ The options, with their defaults and units, are in the [options reference](OPTIO
 - `request_timeout:` is how many seconds the broker may take to carry out one request (default 30).
 - `metadata_wait:` is how many seconds `create_topic`, `delete_topic` and `create_partitions` wait for the change to show in the metadata
   (default 30). The call then fails with the topic's own error.
-- `retry_backoff:` and `retry_backoff_max:` pace the coordinator lookups of the group calls.
+- `api_timeout:` is how many seconds one call keeps retrying (default 60, Java's `default.api.timeout.ms`); every call
+  also takes `timeout:` to override it. See [Retries and timeouts](#retries-and-timeouts).
+- `retry_backoff:` and `retry_backoff_max:` pace the retries (default 0.1 s, doubling up to 1 s, jittered).
 - `client_id:` defaults to `"async-kafka-admin"`.
 
 Other options, such as `security_protocol:`, go to the `Cluster` the admin creates (they are ignored with `cluster:`, which logs a warning naming them).
@@ -171,6 +223,39 @@ A misspelled option raises `ConfigError` with a "did you mean" hint. See [Securi
 
 `Admin` closes the `Cluster` it created itself with `bootstrap_servers:`, but not one you gave it with `cluster:`.
 
-Requests go to the controller of the cluster. When a broker answers NOT_CONTROLLER, the admin refreshes the metadata and
-sends the request again, up to five attempts with a growing pause (also when the controller cannot be reached and
-nothing was sent).
+Requests go to the controller of the cluster (topic calls) or to the coordinator of the group (group calls).
+
+## Retries and timeouts
+
+Like the Java `AdminClient`, every call retries what may go away on its own, until a deadline: `api_timeout` seconds (60
+by default), or the `timeout:` you pass to the call.
+
+```ruby
+admin.create_topic("orders", timeout: 10)   # give up after 10 seconds, retries included
+```
+
+Retried, with `retry_backoff` growing to `retry_backoff_max` between the attempts:
+
+- the broker's retriable errors (the `retriable` flag of the error table): NOT_CONTROLLER, NOT_COORDINATOR,
+  COORDINATOR_NOT_AVAILABLE, COORDINATOR_LOAD_IN_PROGRESS, REQUEST_TIMED_OUT, LEADER_NOT_AVAILABLE and so on, except
+  UNKNOWN_TOPIC_OR_PARTITION, which is an answer ("no such topic") and raised at once;
+- a cluster or broker that cannot be reached, and a connection that failed.
+
+Between attempts the admin refreshes the metadata (so a moved controller is found) or looks the group's coordinator up
+again. A request that may already have been applied (it was sent and then the connection failed) is repeated only by
+calls that are safe to repeat: the reads (`topics`, `list_groups`, `describe_group`, `describe_configs`,
+`list_group_offsets`, `describe_delegation_tokens`) and `renew_delegation_token`, `alter_configs`, `alter_group_offsets`, `delete_group_offsets`, `reset_group_offsets`. For
+`create_topic`, `delete_topic`, `create_partitions`, `delete_group`, `create_delegation_token` and `expire_delegation_token` such a failure raises `ConnectionError` (its
+`maybe_delivered?` is true) instead, because a second attempt could fail with a misleading TOPIC_ALREADY_EXISTS or similar.
+
+Any other error is raised at once: a non-retriable broker answer for the resource (TOPIC_ALREADY_EXISTS,
+INVALID_CONFIG, GROUP_ID_NOT_FOUND, authorization errors, ...), `UnsupportedVersionError`, `ConfigError`.
+
+The budget is a hard limit: an attempt that is still waiting for a broker when it ends is cut off, so a call never
+runs much longer than `timeout:`. When the budget runs out the call raises `Deadline::Exceeded` (a `ConnectionError` and `TimeoutError`) whose message
+names the call and whose `cause` is the last error, so `error.cause` tells you why it kept failing.
+
+The requests that cover several partitions (`alter_group_offsets`, `delete_group_offsets`) are answered per partition.
+If any failed partition's error is not retriable, the call raises that error at once (the other partitions were
+applied, and the message names every partition that failed). If all of them are retriable, the whole request is sent
+again, which is harmless because these requests can be repeated.

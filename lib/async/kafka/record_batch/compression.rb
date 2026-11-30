@@ -74,9 +74,23 @@ module Async
 
         def self.compress(data) = Zlib.gzip(data)
 
-        # Streams the output so a decompression bomb is rejected as soon as `max_size` is exceeded.
+        MAGIC = "\x1f\x8b".b.freeze
+
+        # Streams the output so a decompression bomb is rejected as soon as `max_size` is exceeded (the limit covers all
+        # members together). Every gzip member is decoded, in order (RFC 1952 allows concatenation); bytes after the
+        # last member that do not start a gzip header are ignored.
         def self.decompress(data, max_size = DEFAULT_MAX_DECOMPRESSED_SIZE)
           out = String.new(encoding: Encoding::BINARY)
+          rest = data
+          loop do
+            rest = inflate_member(rest, out, max_size)
+            break unless rest.bytesize >= MAGIC.bytesize && rest.byteslice(0, 2).b == MAGIC
+          end
+          out
+        end
+
+        # Inflates the first member of `data` into `out`; returns the bytes after it.
+        def self.inflate_member(data, out, max_size)
           inflater = Zlib::Inflate.new(WBITS)
           begin
             pos = 0
@@ -88,14 +102,15 @@ module Async
                 end
               end
               pos += CHUNK
+              break if inflater.finished?
             end
             raise Protocol::DecodeError, "truncated gzip stream" unless inflater.finished?
+            data.byteslice(inflater.total_in, data.bytesize) || "".b # total_in: what this member consumed
           rescue Zlib::Error => e
             raise Protocol::DecodeError, "invalid gzip data: #{e.message}"
           ensure
             inflater.close
           end
-          out
         end
       end
 

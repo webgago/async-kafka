@@ -19,7 +19,8 @@ module Async
           TLS1_2: OpenSSL::SSL::TLS1_2_VERSION, TLS1_3: OpenSSL::SSL::TLS1_3_VERSION
         }.freeze
         KEYS = %i[ca_file ca_path cert_file key_file key_password verify hostname_verification min_version ciphers
-          ssl_context].freeze
+          ssl_context reload_interval].freeze
+        DEFAULT_RELOAD_INTERVAL = 10
         PEM_CERTIFICATE = /-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----/m
 
         # What a handshake that ends in EOF or one of these OpenSSL messages means: the peer does not speak TLS.
@@ -34,16 +35,27 @@ module Async
         # hostname_verification::  check the certificate against the host name used to connect (default true)
         # min_version::            :TLS1_2 (default) or :TLS1_3
         # ciphers::                OpenSSL cipher list (TLS 1.2 and below), nil = OpenSSL defaults
-        # ssl_context::            a ready OpenSSL::SSL::SSLContext; it replaces every option above except
+        # reload_interval::        seconds (default 10): how often the files named by ca_file, ca_path, cert_file and
+        #                          key_file are checked for a change (a cheap stat; the files' modification time, size
+        #                          and inode), or how often a callable `ssl_context:` is called. When one changed the
+        #                          context is built again and the NEXT connection uses it; open connections keep their
+        #                          session (and re-authenticate over it as before). A rebuild that fails (a certificate
+        #                          replaced before its key, an unreadable file) logs a warning and keeps the previous
+        #                          context; it is tried again when a file changes again. 0 checks on every new connection; nil or false turns reloading off.
+        #                          Applies only when files are given (or `ssl_context:` is a callable).
+        # ssl_context::            a ready OpenSSL::SSL::SSLContext, or a callable returning one (called when the
+        #                          config is built, and again at most every reload_interval seconds when a new
+        #                          connection is opened: cache inside it if building is expensive; an error it raises
+        #                          keeps the previous context). It replaces every option above except
         #                          hostname_verification (its own verify_mode decides whether the peer is verified;
         #                          hostname_verification: false also applies when it has verify_hostname set: the
         #                          handshake then skips OpenSSL's own host name check; the context is never changed).
         #                          The context stays yours: it is used as given (not copied or frozen), `verify?`
         #                          reads its live mode, and changing it after the connections were opened is up to you
         class Config
-          attr_reader :context, :hostname_verification
+          attr_reader :hostname_verification
 
-          def initialize(logger: nil, **options)
+          def initialize(logger: nil, clock: nil, **options)
             unknown = options.keys - KEYS
             raise ConfigError, "unknown ssl: option(s) #{unknown.map(&:inspect).join(", ")}" unless unknown.empty?
             @hostname_verification = options.fetch(:hostname_verification, true)
@@ -55,15 +67,23 @@ module Async
               raise ConfigError, "ssl: verify must be true or false (got #{@verify.inspect}); only an explicit false " \
                 "turns certificate verification off"
             end
-            @context = options[:ssl_context] || build_context(options)
+            logger ||= Runtime::LOGGER
+            @reloader = build_reloader(options, logger, clock)
             @summary = summarize(options)
-            warn_insecure(logger || Runtime::LOGGER)
+            warn_insecure(logger)
             freeze
           end
 
+          # The context in use now (the one the last new connection got). Does not check for a reload.
+          def context = @reloader.current
+
+          # The context for a NEW connection: checks the files (or calls the `ssl_context:` callable) when
+          # `reload_interval` seconds have passed since the last check, and rebuilds the context if they changed.
+          def connection_context = @reloader.fetch
+
           # Whether the broker certificate is verified: read from the context in use, so a supplied `ssl_context:`
           # (which stays the caller's object, never frozen or copied here) that is switched later is not misreported.
-          def verify? = @context.verify_mode != OpenSSL::SSL::VERIFY_NONE
+          def verify? = context.verify_mode != OpenSSL::SSL::VERIFY_NONE
 
           def socket_factory
             config = self
@@ -76,6 +96,47 @@ module Async
           def inspect = "#<#{self.class.name} #{@summary} verify=#{verify?} hostname_verification=#{@hostname_verification}>"
 
           private
+
+          def build_reloader(options, logger, clock)
+            source = options[:ssl_context]
+            dynamic = source.respond_to?(:call)
+            files = source ? [] : watched_files(options)
+            interval = options.fetch(:reload_interval, DEFAULT_RELOAD_INTERVAL)
+            reloadable = dynamic || !files.empty?
+            unless interval.nil? || interval == false || (interval.is_a?(Numeric) && interval >= 0)
+              raise ConfigError, "ssl: reload_interval must be a number of seconds >= 0, or nil/false (got #{interval.inspect})"
+            end
+            if options.key?(:reload_interval) && !reloadable
+              raise ConfigError, "ssl: reload_interval needs ca_file/cert_file/key_file/ca_path or a callable ssl_context"
+            end
+            interval = nil unless reloadable
+            builder = if dynamic
+              # an error of the provider is reported by class only: its message might hold what it was fetching
+              -> {checked_context(call_provider(source))}
+            elsif source
+              -> {checked_context(source)}
+            else
+              -> {build_context(options)}
+            end
+            initial = builder.call
+            Reloader.new(initial: initial, builder: builder, files: files, interval: interval || nil, logger: logger,
+              clock: clock || Runtime::CLOCK)
+          end
+
+          def call_provider(source)
+            source.call
+          rescue StandardError => e
+            raise ConfigError.new("ssl: the ssl_context callable failed (#{e.class})"), cause: nil
+          end
+
+          def watched_files(options)
+            %i[ca_file ca_path cert_file key_file].filter_map {|key| options[key]}
+          end
+
+          def checked_context(context)
+            return context if context.is_a?(OpenSSL::SSL::SSLContext)
+            raise ConfigError, "ssl: ssl_context must be (or return) an OpenSSL::SSL::SSLContext, got #{context.class}"
+          end
 
           def build_context(options)
             context = OpenSSL::SSL::SSLContext.new
@@ -145,7 +206,7 @@ module Async
 
           def summarize(options)
             parts = []
-            parts << (options[:ssl_context] ? "ssl_context=custom" : "ca=#{options[:ca_file] || options[:ca_path] || "system"}")
+            parts << (options[:ssl_context] ? "ssl_context=#{options[:ssl_context].respond_to?(:call) ? "callable" : "custom"}" : "ca=#{options[:ca_file] || options[:ca_path] || "system"}")
             parts << "client_cert=#{options[:cert_file]}" if options[:cert_file]
             parts << "key_password=#{Secret::MASK}" if options[:key_password]
             parts.join(" ")
@@ -161,26 +222,86 @@ module Async
           end
         end
 
+        # Holds the SSLContext a Config hands to new connections and replaces it when the TLS files changed (or the
+        # ssl_context callable returns another). The Config is frozen; this object is its one mutable part.
+        class Reloader
+          def initialize(initial:, builder:, files:, interval:, logger:, clock:)
+            @context = initial
+            @builder = builder
+            @files = files.freeze
+            @interval = interval
+            @logger = logger
+            @clock = clock
+            @mutex = Mutex.new
+            @signature = signature
+            @failed_signature = nil
+            @next_check = @clock.call + @interval.to_f
+          end
+
+          def current = @context
+
+          def inspect = "#<#{self.class.name}>"
+
+          def fetch
+            return @context if @interval.nil?
+            now = @clock.call
+            return @context if now < @next_check
+            @mutex.synchronize do
+              return @context if now < @next_check
+              @next_check = now + @interval
+              reload
+            end
+            @context
+          end
+
+          private
+
+          def reload
+            current = signature
+            return if @files.any? && (current == @signature || current == @failed_signature)
+            context = @builder.call
+            @context = context
+            @signature = current
+            @failed_signature = nil
+            @logger.info(self) {"TLS context reloaded#{" (changed: #{@files.join(", ")})" if @files.any?}"} if current != :none
+          rescue StandardError => e
+            @failed_signature = current
+            @logger.warn(self) {"TLS context reload failed, keeping the previous one (#{e.class}: #{e.message})"}
+          end
+
+          def signature
+            return :none if @files.empty?
+            @files.map do |path|
+              stat = File.stat(path)
+              [stat.mtime, stat.size, stat.ino]
+            rescue SystemCallError
+              nil
+            end
+          end
+
+        end
+
         # Dials host:port and returns a handshaken SSLSocket. Raises TlsError for certificate and protocol
         # failures, SecurityProtocolMismatchError when the peer does not speak TLS, and the usual socket errors
         # (SystemCallError, SocketError) for connect problems.
         def self.connect(config, host, port, connect_timeout:, tcp: nil)
+          context = config.connection_context # (checks for rotated files; before dialing, so a failure leaks no socket)
           tcp ||= plain_socket(host, port, connect_timeout)
           ssl = nil
           begin
             # Building the SSLSocket can fail too (a supplied ssl_context whose certificate and key do not match):
             # that is a TlsError, and the TCP socket is closed like after a failed handshake.
-            ssl = OpenSSL::SSL::SSLSocket.new(tcp, config.context)
+            ssl = OpenSSL::SSL::SSLSocket.new(tcp, context)
             ssl.sync = true
             ssl.sync_close = true
             # SNI must not carry an IP literal (RFC 6066).
             ssl.hostname = host unless ip_literal?(host)
-            if config.hostname_verification || !config.context.verify_hostname || ssl.hostname.nil?
+            if config.hostname_verification || !context.verify_hostname || ssl.hostname.nil?
               ssl.connect
             else
               handshake_without_host_name_check(ssl, tcp)
             end
-            ssl.post_connection_check(host) if config.verify? && config.hostname_verification
+            ssl.post_connection_check(host) if context.verify_mode != OpenSSL::SSL::VERIFY_NONE && config.hostname_verification
           rescue Exception => e # rubocop:disable Lint/RescueException
             [ssl, tcp].each do |io|
               io&.close

@@ -65,6 +65,19 @@ module Async
         schema.option :partitioner, nullable: true, default_label: "Partitioner::Default.new", unit: "callable",
           java: "partitioner.class (Java takes a class name, here a callable)", doc: "chooses a record's partition (see Async::Kafka::Partitioner)",
           check: ->(_name, value) {raise ConfigError, "partitioner must respond to call" unless value.respond_to?(:call)}
+        schema.option :partitioner_adaptive_partitioning, default: true, check: Validate::BOOLEAN, unit: "true/false",
+          java: "partitioner.adaptive.partitioning.enable",
+          doc: "KIP-794: the built-in partitioner moves keyless records to the partition with the fewest batches queued " \
+            "more often (it draws the next partition at random, weighted by the queue sizes) instead of rotating evenly. " \
+            "No effect on keyed records, on a custom `partitioner:`, or while all queues are equally long"
+        schema.option :partitioner_availability_timeout, default: 0, check: Validate::NON_NEGATIVE, unit: "seconds",
+          java: "partitioner.availability.timeout.ms",
+          doc: "KIP-794: a broker that has taken no batch for this long while batches wait for it is treated as unavailable: the " \
+            "built-in partitioner does not choose its partitions for new keyless records. 0 turns this off. " \
+            "Only with partitioner_adaptive_partitioning"
+        schema.option :partitioner_ignore_keys, default: false, check: Validate::BOOLEAN, unit: "true/false",
+          java: "partitioner.ignore.keys",
+          doc: "the built-in partitioner treats every record as keyless (the key is still sent); no effect on a custom `partitioner:`"
         schema.option :max_in_flight, default: 5, check: Validate::POSITIVE_INTEGER, unit: "requests",
           java: "max.in.flight.requests.per.connection", doc: "requests in flight per broker (and, with idempotence, batches per partition)"
         schema.option :retry_ambiguous, default: true, unit: "true/false",
@@ -91,7 +104,8 @@ module Async
         :max_buffered_bytes, :max_request_bytes, :retries, :delivery_timeout, :request_timeout, :compression,
         :partitioner, :max_in_flight, :partition_limit, :retry_backoff, :retry_backoff_max, :retry_ambiguous,
         :max_block, :metadata_wait, :runtime, :backoff, :owner_check_interval, :value_serializer,
-        :key_serializer, :metadata_max_idle) do
+        :key_serializer, :metadata_max_idle, :partitioner_adaptive_partitioning, :partitioner_availability_timeout,
+        :partitioner_ignore_keys) do
         # The clock and the random source of the Runtime.
         def clock = runtime.clock
         def random = runtime.random
@@ -105,7 +119,8 @@ module Async
           options => {acks:, idempotent:, transactional_id:, transaction_timeout:, linger:, max_batch_bytes:, max_buffered_records:, max_buffered_bytes:,
             max_request_bytes:, retries:, delivery_timeout:, request_timeout:, compression:, max_in_flight:,
             retry_backoff:, retry_backoff_max:, retry_ambiguous:, max_block:, metadata_wait:, clock:, random:,
-            owner_check_interval:, value_serializer:, key_serializer:, logger:, metadata_max_idle:}
+            owner_check_interval:, value_serializer:, key_serializer:, logger:, metadata_max_idle:,
+            partitioner_adaptive_partitioning:, partitioner_availability_timeout:, partitioner_ignore_keys:}
           acks_given = !ACKS_UNSET.equal?(acks)
           acks = :all unless acks_given
           wire_acks = ACKS.fetch(acks)
@@ -135,7 +150,9 @@ module Async
             max_block: max_block, metadata_wait: metadata_wait, runtime: runtime,
             backoff: Retry::Backoff.new(initial: retry_backoff, maximum: retry_backoff_max, random: runtime.random),
             owner_check_interval: owner_check_interval, value_serializer: value_serializer,
-            key_serializer: key_serializer, metadata_max_idle: metadata_max_idle)
+            key_serializer: key_serializer, metadata_max_idle: metadata_max_idle,
+            partitioner_adaptive_partitioning: partitioner_adaptive_partitioning,
+            partitioner_availability_timeout: partitioner_availability_timeout, partitioner_ignore_keys: partitioner_ignore_keys)
         end
 
         # Mirrors ProducerConfig of Apache Kafka 4.0.0. `idempotent: false` is never checked. Otherwise, in this

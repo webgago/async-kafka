@@ -170,7 +170,9 @@ module Async
         def connect_for(batches)
           within_delivery_budget(batches) do
             connection = @context.cluster.connection(@node_id, purpose: :produce, owner: @context.owner)
-            [connection, connection.version_for(PRODUCE)]
+            # Produce v12 inside a transaction means "transaction protocol v2: add the partition yourself"; it is only
+            # allowed when the transaction coordinator runs v2, so everything else stays at v11.
+            [connection, connection.version_for(PRODUCE, cap: @transaction&.protocol_v2? ? nil : 11)]
           end
         rescue DeliveryBudgetExceeded
           budget_exhausted(batches, sent: false)

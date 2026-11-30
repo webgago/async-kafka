@@ -100,7 +100,8 @@ module Async
           max_records: @config.max_buffered_records, max_bytes: @config.max_buffered_bytes,
           delivery_timeout: @config.delivery_timeout, compression: @config.compression, clock: @config.clock, wake: -> {@dispatcher.wake}, leader_lookup: method(:leader_of),
           on_settled: method(:entry_settled), on_batch_failed: @transaction&.method(:batch_failed),
-          transactional: !@transaction.nil?, instrumenter: @runtime.instrumenter)
+          transactional: !@transaction.nil?, instrumenter: @runtime.instrumenter,
+          availability_timeout: @config.partitioner_adaptive_partitioning ? @config.partitioner_availability_timeout : 0)
         @idempotence = Idempotence.new(@config.idempotent).bind(accumulator: @accumulator, cluster: @cluster,
           owner: self, backoff: @config.backoff, on_refresh: ->(topics) {@dispatcher.stale_metadata(topics)},
           known_topics: -> {@known_topics.keys}, on_fatal: method(:fatal!), wake: -> {@dispatcher.wake},
@@ -406,9 +407,19 @@ module Async
       def run_partitioner(topic, key, value, count, available)
         partitioner = @config.partitioner
         arguments = {topic: topic, key: key, value: value, partition_count: count, available_partitions: available}
-        return partitioner.call(**arguments) unless partitioner.is_a?(Partitioner::Default) && key.nil?
+        return partitioner.call(**arguments) unless partitioner.is_a?(Partitioner::Default)
+        key = arguments[:key] = nil if @config.partitioner_ignore_keys
+        return partitioner.call(**arguments) unless key.nil?
         sticky = @accumulator.sticky(topic)
-        chosen = partitioner.call(**arguments, sticky: (sticky.partition if sticky&.open), after: sticky&.partition)
+        extra = {sticky: (sticky.partition if sticky&.open), after: sticky&.partition}
+        # Load statistics are only worth computing when a new partition has to be chosen (the sticky one is gone).
+        sticky_partition = extra[:sticky]
+        keeps_sticky = sticky_partition && sticky_partition < count && (available.empty? || available.include?(sticky_partition))
+        if @config.partitioner_adaptive_partitioning && !keeps_sticky &&
+            (load = @accumulator.load_of(topic, count, available, @config.clock.call))
+          extra.merge!(load: load, random: @config.random)
+        end
+        chosen = partitioner.call(**arguments, **extra)
         @accumulator.stick(topic, chosen) if chosen.is_a?(Integer) && chosen >= 0 && chosen < count
         chosen
       end

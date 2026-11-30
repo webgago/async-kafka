@@ -667,6 +667,48 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
       end
     end
 
+    it "subscribes to a pattern on the consumer protocol (KIP-848): the broker resolves the regex, and describe_group shows it" do
+      ig_wait_ready
+      unless ig_consumer_protocol?
+        warn "skipped: the broker does not serve ConsumerGroupHeartbeat"
+        next
+      end
+      prefix = ig_unique("kip848pat")
+      first = ig_named_topic("#{prefix}-a", 2)
+      ignored = ig_named_topic("other-#{prefix}", 1) # the regex must match the whole name
+      group = ig_unique("kip848pat-g")
+      Sync do |task|
+        consumer = ig_consumer(group, "kip848-pat", group_protocol: :consumer)
+        consumer.subscribe([/#{Regexp.escape(prefix)}-[a-z]+/])
+        seen = {}
+        ig_run_consumer(task, consumer, seen, -> {false})
+        expect(ig_until(60) {consumer.group_state == :stable && consumer.assignment.size == 2}).to be == true
+        expect(consumer.assignment.map(&:topic).uniq).to be == [first]
+        later = ig_named_topic("#{prefix}-b", 2)
+        expect(ig_until(90) {consumer.assignment.size == 4 && consumer.assignment.map(&:topic).uniq.sort == [first, later].sort}).to be == true
+        ig_produce(later, 10)
+        ig_produce(ignored, 5)
+        expect(ig_until(30) {seen.keys.count {|t, _, _| t == later} == 10}).to be == true
+        expect(seen.keys.map(&:first).uniq).to be == [later]
+
+        IT::Admin.open(bootstrap_servers: IT_BOOTSTRAP) do |admin|
+          description = admin.describe_group(group)
+          expect(description.group_protocol).to be == :consumer
+          expect(description.protocol_type).to be == "consumer"
+          expect(description.members.size).to be == 1
+          member = description.members.first
+          expect(member.member_id).to be == consumer.member_id
+          expect(member.subscribed_topic_regex).to be == "^(?:(?:#{Regexp.escape(prefix)}-[a-z]+))$"
+          expect(member.classic_member).to be == false
+          expect(member.assignment).to be == consumer.assignment.sort_by {|tp| [tp.topic, tp.partition]}
+          expect(member.target_assignment).to be == member.assignment
+          expect(description.group_epoch).to be >= 1
+          expect(admin.list_groups.find {|g| g.group_id == group}&.protocol_type).to be == "consumer"
+        end
+        consumer.close
+      end
+    end
+
     it "rebalances cooperatively (KIP-429): two members, a third joins, and the partitions they keep are never revoked" do
       topic = ig_topic("m6b-coop", 6)
       group = ig_unique("m6b-gcoop")
