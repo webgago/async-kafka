@@ -1,6 +1,6 @@
 # Backlog
 
-One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`) plus the changes merged since (PRs #37 to #53, `f4b5544`; PR #54 was still open when this was written). It records facts, not priorities:
+One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`) plus the changes merged since (PRs #37 to #54, `370aa34`). It records facts, not priorities:
 the order is by area, the ids are stable (`B-01`, ...), and nothing here says what to do first. Flaky tests are not
 listed unless one was seen failing in CI (B-47): the test suite is otherwise treated as stable.
 
@@ -61,7 +61,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-44 | Snappy Xerial framing and the lz4 gem choice | UNVERIFIED | Compatibility |
 | B-45 | Default `group.version` for KIP-848 on 4.0 brokers | UNVERIFIED | Compatibility |
 | B-46 | Research sources not read in full | UNVERIFIED | Compatibility |
-| B-47 | A SASL re-authentication ordering test failed once in CI | UNVERIFIED (PR #54 open: test timing) | Security |
+| B-47 | A SASL re-authentication ordering test failed once in CI | DONE | Security |
 | B-48 | A second Metadata round when the fetcher's "no leader yet" mark races the tracker's first round | KNOWN LIMIT | Protocol/Fetch |
 
 ## Protocol/Fetch
@@ -568,7 +568,9 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 - **Evidence:** `connection.rb:265,276,551-556`; `test/async/kafka/security_reauth.rb:475-512`.
 - **Origin:** PR #31 / INVESTIGATIONS section 5.
 - **Known / not known:** See the investigation. The one CI failure of a re-authentication test (B-47) was traced by PR #54
-  to the fake's expiry timing, not to this code path; that does not exercise a real GC pause either.
+  to the fake's expiry timing, not to this code path. PR #54's harness (a thread that holds the GVL in 80 to 200 ms
+  bursts) stalled the reactor like a busy runner would, which is a second way to make the timer fiber late besides the
+  CPU spin; it is still not a real GC pause or a real broker.
 - **Repro:** `test/async/kafka/security_reauth.rb` (part of the unit suite).
 
 ## Admin
@@ -785,7 +787,7 @@ default should follow Java. PR #44 did not re-fetch the Java defaults from kafka
 
 ### B-47. A SASL re-authentication ordering test failed once in CI
 
-- **Status:** UNVERIFIED
+- **Status:** DONE (PR #54: test and fake timing, no client change)
 - **What:** In the CI run of PR #40 (head `e6a8280`, Ruby 3.4) the test "keeps arrival order for requests that arrive
   while the replay is running" (`test/async/kafka/security_reauth.rb:189`) errored with
   `Async::Kafka::ConnectionClosedError: 127.0.0.1:<port> closed the connection before a response frame`
@@ -795,27 +797,31 @@ default should follow Java. PR #44 did not re-fetch the Java defaults from kafka
   replay path of B-35) was not found.
 - **Evidence:** the CI log of that run only; `test/async/kafka/security_reauth.rb:189`, `connection.rb:394`.
 - **Origin:** PR #40 CI, 2026-11-30.
-- **Known / not known:** Known: one failure, not reproduced. Not known: whether it is a test timing problem or a bug.
+- **Known / not known:** Known: one failure in CI, reproduced only with injected reactor stalls (see Resolution). The text above describes the state before PR #54.
   A second flaky test seen in the same hour, `test/async/kafka/group_basic.rb:49` (a fixed `sleep 0.2` before reading
   the recorded OffsetFetch request; failed on Ruby 3.3 for PR #38 and on 3.4 for PR #41), was fixed in PR #41 by waiting
   for the requests.
 - **Repro:** none; `bundle exec sus test/async/kafka/security_reauth.rb` repeatedly, ideally under CPU load.
-- **Update (PR #54, open when this was written):** the cause was found in the test and the fake, not in the client.
-  The test used `lifetime_ms: 300` with expiry enforced; re-authentication starts at 85 % of the lifetime (pinned),
-  which leaves a margin of 45 ms. `FakeSasl` judges expiry at the moment it *processes* a request, and the fake broker
-  runs in the same reactor as the client, so when the reactor stalls (loaded runner, GC, GVL contention) a request the
-  client wrote before the session ended is processed after `expires_at`: the fake disconnects and the client's read loop
-  raises `ConnectionClosedError ... closed the connection before a response frame` (`connection.rb`, `read_frame`). The
-  client gates requests correctly (`begin_reauth_if_due`, drain, replay). The PR creates the broker of that test with
-  `enforce: false` (the test's purpose, arrival order with at least two re-authentications, is unchanged; expiry
-  enforcement stays covered by other tests in the file). Evidence in the PR: 60 runs under natural load, 0 failures
-  (so it did not reproduce without injected stalls); with a thread holding the GVL in 200 ms bursts, 1 of 100 and 2 of 240
-  runs failed before the fix, with the fake having refused a Metadata request 3.8 and 4.4 ms past expiry, and 0 of 240
-  after it. Once #54 is merged this item is resolved as a test timing problem (B-35's question about a real race in the
-  replay path is not answered by it either way, see B-35).
-- **Not fixed by PR #54:** "re-authenticates before the session the last authentication started expires"
-  (`test/async/kafka/security_reauth.rb:306`) showed the same `ConnectionClosedError` under 80 ms stalls (3 of 24 runs; no
-  failures under natural load). It has the same fake-side-expiry sensitivity and was left alone; UNVERIFIED as a flake
+- **Resolution (PR #54):** the cause was in the test and the fake, not in the client. `FakeSasl` judges expiry when it
+  *processes* a request, on the reactor it shares with the client, so a stalled reactor (loaded runner, GC, GVL
+  contention) let a request the client wrote before the session ended be processed after `expires_at`: the fake
+  disconnected and the client's read loop raised `ConnectionClosedError ... closed the connection before a response frame`
+  (`connection.rb`, `read_frame`). The client gates requests correctly (`begin_reauth_if_due`, drain, replay). Two tests
+  were fixed in `test/async/kafka/security_reauth.rb` (and `fake_sasl.rb`):
+  - "keeps arrival order for requests that arrive while the replay is running" (was `:189`): its broker is now created
+    with `enforce: false` (its purpose, arrival order over at least two re-authentications, is unchanged; enforcement
+    stays covered elsewhere). Evidence: 60 runs under natural load, 0 failures (it did not reproduce without injected
+    stalls); with a thread holding the GVL in 200 ms bursts 1 of 100 and 2 of 240 runs failed before, the fake having
+    refused a Metadata request 3.8 and 4.4 ms past expiry, and 0 of 240 after.
+  - "re-authenticates before the session the last authentication started expires" (was `:306`, now about `:309`): same
+    signature under 80 ms stalls (11 of 72 runs failed before). Expiry stays enforced. Causes: four sequential 300 ms
+    parked requests left only about 100 ms of margin, and the precondition `reauthenticating?` was polled in a window of
+    about 50 ms. Now the broker holds the slow request on a condition until the 40 parked requests are in line, the parked
+    requests are 40 x 50 ms, and `FakeSasl` has `expiry_grace_ms` (default 0, a scheduling tolerance; this test uses 200).
+    Evidence: 0 of 72 failures at 80 ms and at 200 ms stalls after the change; the first attempt (grace alone, same shape)
+    still failed 14 of 72, so the shape, not the grace, was the problem. A mutation check (replacing
+    `@gate.replay {reauth_due?}` with `{false}` in `connection.rb`) makes the test fail, so it still catches a late
+    re-authentication; with 20 parked requests the mutant was not caught, hence 40.
   of the same kind.
 
 ### B-48. A second Metadata round when the fetcher's "no leader yet" mark races the tracker's first round
