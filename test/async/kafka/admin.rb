@@ -135,7 +135,7 @@ describe "Async::Kafka::Admin" do
           end
           started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           expect(pt_outcome {admin.describe_group("g")}).to be_a(PK::Errors::CoordinatorLoadInProgress)
-          expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.25 # default backoff would take 0.3s
+          expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.5 # the default backoff would take seconds
           expect(broker.requests_for(15).size).to be == PK::Admin::GROUP_ATTEMPTS
         end
       end
@@ -295,13 +295,13 @@ describe "Async::Kafka::Admin" do
   end
 
   # Two brokers on one directory; node 2 coordinates the groups that name it.
-  def ad_two_brokers
+  def ad_two_brokers(**admin_options)
     Sync do |task|
       directory = FakeBroker::Directory.new({"orders" => 1})
       one = FakeBroker.new(node_id: 1, directory: directory).start(task)
       two = FakeBroker.new(node_id: 2, directory: directory).start(task)
       begin
-        PK::Admin.open(bootstrap_servers: one.address, **ad_options) {|admin| yield admin, directory, one, two}
+        PK::Admin.open(bootstrap_servers: one.address, **ad_options(**admin_options)) {|admin| yield admin, directory, one, two}
       ensure
         two.stop
         one.stop
@@ -411,7 +411,7 @@ describe "Async::Kafka::Admin" do
     end
 
     it "gives up after a few NOT_COORDINATOR answers" do
-      ad_two_brokers do |admin, directory, one, two|
+      ad_two_brokers(retry_backoff: 0.01, retry_backoff_max: 0.02) do |admin, directory, one, two|
         directory.add_group("g", coordinator: 1)
         one.on(10) {|request| one.send(:find_coordinator, request, naming: 2)} # always names node 2, which is not the coordinator
         expect(pt_outcome {admin.describe_group("g")}).to be_a(PK::Errors::NotCoordinator)
@@ -790,6 +790,23 @@ describe "Async::Kafka::Admin" do
         end
       end
 
+      it "retries when the group answers NOT_COORDINATOR, as a fresh __consumer_offsets partition does for seconds" do
+        directory = ad_offsets_directory("g" => {offsets: {["orders", 0] => 4}})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options(retry_backoff: 0.01, retry_backoff_max: 0.02)) do |admin|
+            calls = 0
+            broker.on(9) do |request|
+              calls += 1
+              response = broker.send(:offset_fetch, request)
+              response.groups.first.error_code = 16 if calls <= 5 # OffsetFetch v8+: the error is the group's, not a partition's
+              response
+            end
+            expect(admin.list_group_offsets("g").transform_values(&:offset)).to be == {tp("orders", 0) => 4}
+            expect(calls).to be == 6
+          end
+        end
+      end
+
       it "validates the arguments" do
         ad_run(topics: {}) do |admin, broker|
           expect {admin.list_group_offsets("")}.to raise_exception(PK::ConfigError)
@@ -848,6 +865,24 @@ describe "Async::Kafka::Admin" do
             expect(error.message).to be(:include?, "ghost-0")
             expect(error.message).not.to be(:include?, "orders-0")
             expect(directory.groups["g"].offsets).to be == {["orders", 0] => 1}
+          end
+        end
+      end
+
+      it "retries while the coordinator answers NOT_COORDINATOR for the partitions" do
+        directory = ad_offsets_directory("g" => {})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options(retry_backoff: 0.01, retry_backoff_max: 0.02)) do |admin|
+            calls = 0
+            broker.on(8) do |request|
+              calls += 1
+              response = broker.send(:offset_commit, request)
+              response.topics.each {|t| t.partitions.each {|part| part.error_code = 16}} if calls <= 5
+              response
+            end
+            admin.alter_group_offsets("g", {tp("orders", 0) => 6})
+            expect(calls).to be == 6
+            expect(directory.groups["g"].offsets).to be == {["orders", 0] => 6}
           end
         end
       end
@@ -923,6 +958,24 @@ describe "Async::Kafka::Admin" do
           PK::Admin.open(bootstrap_servers: broker.address, **ad_options) do |admin|
             expect(pt_outcome {admin.delete_group_offsets("ghost", [tp("orders", 0)])}).to be_a(PK::Errors::GroupIdNotFound)
             expect(pt_outcome {admin.delete_group_offsets("g", [tp("orders", 2)])}).to be_a(PK::Errors::UnknownTopicOrPartition)
+          end
+        end
+      end
+
+      it "retries while the coordinator answers NOT_COORDINATOR or COORDINATOR_LOAD_IN_PROGRESS" do
+        directory = ad_offsets_directory("g" => {offsets: {["orders", 0] => 4}})
+        FakeBroker.run(directory: directory) do |broker|
+          PK::Admin.open(bootstrap_servers: broker.address, **ad_options(retry_backoff: 0.01, retry_backoff_max: 0.02)) do |admin|
+            calls = 0
+            broker.on(47) do |request|
+              calls += 1
+              # the real handler deletes as a side effect, so it only runs for the answer that succeeds
+              next PK::Protocol::Messages::OffsetDeleteResponse.new(error_code: [16, 14][calls % 2], topics: []) if calls <= 5
+              broker.send(:offset_delete, request)
+            end
+            admin.delete_group_offsets("g", [tp("orders", 0)])
+            expect(calls).to be == 6
+            expect(directory.groups["g"].offsets).to be(:empty?)
           end
         end
       end

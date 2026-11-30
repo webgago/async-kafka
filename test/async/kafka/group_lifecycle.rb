@@ -18,15 +18,20 @@ describe "Async::Kafka::Consumer groups: heartbeat, faults and closing" do
   describe "heartbeat" do
     it "keeps the session alive while poll is not called at all" do
       gt_run do |broker, coordinator, events|
-        consumer = gt_consumer(broker, "c1", session_timeout: 0.3, max_poll_interval: nil)
+        session = 1.0
+        consumer = gt_consumer(broker, "c1", session_timeout: session, max_poll_interval: nil)
         gt_subscribe(consumer, "c1", events)
         expect(gt_stable(consumer)).to be == true
         before = broker.requests_for(12).size
-        sleep 0.7
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        # No poll from here on. Waiting for the heartbeats themselves (not a fixed sleep and a count) keeps this
+        # independent of a stalled reactor (a loaded runner), which would delay them all; the wait outlasts the
+        # session timeout, so only the heartbeats can have kept the member in the group.
+        enough = ct_until(20) {broker.requests_for(12).size - before >= 30 && Process.clock_gettime(Process::CLOCK_MONOTONIC) - started > session * 1.2}
+        expect(enough).to be == true
         expect(consumer.generation).to be == 1
         expect(consumer.group_state).to be == :stable
         expect(coordinator.group("g").members.size).to be == 1
-        expect(broker.requests_for(12).size - before).to be > 7
         expect(count(events, :revoked) + count(events, :lost)).to be == 0
         consumer.close
       end

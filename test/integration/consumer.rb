@@ -479,17 +479,20 @@ if ENV["KAFKA_BOOTSTRAP"]
           consumer.assign([TP[topic, 0]])
           compacted = false
           records = []
+          # The cleaner works segment by segment, so a first pass may only have removed a prefix (leading hole) or the
+          # tail; wait for a pass that left a hole between two records, which is what the consumer has to step over.
+          interior_hole = ->(recs) {recs.map(&:offset).each_cons(2).any? {|a, b| b > a + 1}}
           deadline = ic_clock + 45
           until compacted || ic_clock > deadline
             consumer.seek_to_beginning(TP[topic, 0])
             records = ic_drain(consumer, produced, seconds: 3)
-            compacted = records.size < produced
+            compacted = records.size < produced && interior_hole.call(records)
             sleep 1 unless compacted
           end
           if compacted
             offsets = records.map(&:offset)
             expect(offsets).to be == offsets.sort
-            expect(offsets.each_cons(2).any? {|a, b| b > a + 1}).to be == true # an interior hole
+            expect(interior_hole.call(records)).to be == true
             expect(consumer.position(TP[topic, 0])).to be == produced # the position passes the compacted tail
             theirs = ic_console(topic, records.size)
             expect(theirs.map {|r| [r[:offset], r[:key], r[:value]]}).to be == records.map {|r| [r.offset, r.key, r.value]}
