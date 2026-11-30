@@ -7,10 +7,32 @@ to earlier unpublished drafts, not to a released version.
 
 ## Unreleased
 
+### Added
+
+- **Snappy, LZ4 and ZSTD codecs.** `Compression.default` now registers snappy (id 2), lz4 (id 3) and zstd (id 4). They
+  are optional and lazy: add the `snappy`, `extlz4` or `zstd-ruby` gem to use one; without its gem the codec raises
+  `Protocol::UnsupportedCompressionError` naming the gem (a `Producer` with that `compression:` raises `ConfigError` at
+  start-up). No new runtime dependency. Snappy uses the Xerial `SnappyOutputStream` framing the Java client writes.
+  `Compression::Registry.standard` is a new registry with these codecs. See BACKLOG B-07 and B-44 for what was verified.
+- Producer: a batch the broker rejects with `MESSAGE_TOO_LARGE` is split in half and resent (keeping idempotent
+  sequence numbers); a single record that is too large still fails with the error.
+- Producer: the sender fiber of a broker that no longer leads any partition is stopped once its requests finish.
+- **Admin: `list_groups`, `describe_group`, `delete_group` and `describe_configs`.** Typed results
+  (`Admin::GroupInfo`, `GroupDescription`, `GroupMember`, `ConfigEntry`). Group requests go to the group's
+  coordinator (FindCoordinator, looked up again when it moves), `list_groups` asks every broker. The
+  `DescribeGroups`, `ListGroups` and `DeleteGroups` messages are now generated (Kafka 4.0.0).
 - Consumer: `compression_registry:` option, a per-consumer codec registry for decoding fetched batches (default
   `Compression.default`). Backlog B-08.
 - Consumer: `lag`, `total_lag` (end offset minus position, per partition and summed) and `fetched_lag` (no I/O).
   `ProcessorStats` has a new `lag` field. Backlog B-06 (client metrics in general are still not built).
+
+### Changed
+
+- **`Admin` is built like `Producer` and `Consumer`**: it reads `KAFKA_BOOTSTRAP_SERVERS` when neither
+  `bootstrap_servers:` nor `cluster:` is given, validates its options against a schema (`Admin::OPTIONS`, with a
+  "did you mean" hint for a misspelling) and is listed in `docs/OPTIONS.md`. New options: `retry_backoff:` and
+  `retry_backoff_max:` (used for the coordinator lookups of group calls). The messages of an invalid
+  `request_timeout:` or `metadata_wait:` changed.
 
 ## 0.2.0 (not yet released)
 

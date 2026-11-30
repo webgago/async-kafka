@@ -83,10 +83,10 @@ You must create and use every client inside a reactor. Outside one, the construc
 ## The default broker list
 
 You usually pass `bootstrap_servers:` as `"host:port"` or a comma-separated list. If you pass neither `bootstrap_servers:`
-nor `cluster:`, the `Producer`, `Consumer`, `Processor` and `Async::Kafka.consume` read the environment variable
+nor `cluster:`, the `Producer`, `Consumer`, `Processor`, `Admin` and `Async::Kafka.consume` read the environment variable
 `KAFKA_BOOTSTRAP_SERVERS`, a comma-separated list of `host:port`.
 
-`Cluster.new` and `Admin` do not read the environment. The examples in `examples/` read `KAFKA_BOOTSTRAP_SERVERS` too,
+`Cluster.new` does not read the environment. The examples in `examples/` read `KAFKA_BOOTSTRAP_SERVERS` too,
 and fall back to `localhost:9092`.
 
 ## Stopping with Ctrl-C and SIGTERM

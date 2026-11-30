@@ -12,7 +12,11 @@ module Async
         "Metadata" => 12, "Produce" => 11, "Fetch" => 12, "ListOffsets" => 7, "OffsetCommit" => 8,
         "OffsetFetch" => 8, "FindCoordinator" => 4, "JoinGroup" => 7, "SyncGroup" => 5, "Heartbeat" => 4,
         "LeaveGroup" => 4, "InitProducerId" => 4, "SaslHandshake" => 1, "SaslAuthenticate" => 2,
-        "CreateTopics" => 5, "DeleteTopics" => 6, "DescribeConfigs" => 4, "ApiVersions" => 3
+        "CreateTopics" => 5, "DeleteTopics" => 6, "DescribeConfigs" => 4, "ApiVersions" => 3,
+        # Admin group operations: the newest version that adds something the admin API returns (DescribeGroups v5
+        # is the first flexible one, v6 only adds a group-level error message; ListGroups v5 only adds the
+        # types_filter of the new consumer-group protocol, which 4.0 brokers do not need here; DeleteGroups has v2).
+        "DescribeGroups" => 5, "ListGroups" => 4, "DeleteGroups" => 2
       }.freeze
 
       # Supported version range for an API key.

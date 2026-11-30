@@ -108,9 +108,10 @@ describe "Async::Kafka::Compression" do
         bytes = CRB.build(recs, compression: :zstd)
         expect(CRB.decode(bytes).compression).to be == :zstd
       ensure
-        Comp.default.unregister(:zstd) # leave the shared default registry as we found it
+        Comp.default.unregister(:zstd)
+        Comp.default.register(:zstd, id: 4, codec: Comp::ZstdCodec) # leave the shared default registry as we found it
       end
-      expect(Comp.default.registered?(:zstd)).to be == false
+      expect(Comp.default.codec_for(:zstd)).to be == Comp::ZstdCodec
     end
 
     it "enforces the size limit on custom codecs after decompression" do

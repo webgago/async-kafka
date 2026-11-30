@@ -3,14 +3,19 @@
 require "async"
 
 require_relative "errors"
+require_relative "options"
+require_relative "client_lifecycle"
 require_relative "cluster"
 require_relative "producer"
 require_relative "retry"
+require_relative "runtime"
+require_relative "consumer/group/coordinator"
+require_relative "protocol/consumer_protocol"
 
 module Async
   module Kafka
-    # Topic administration: create, list and delete topics. Topics are never auto-created by this client, so a
-    # first script usually starts here:
+    # Administration: create, list and delete topics, describe, list and delete consumer groups, read topic and
+    # broker configs. Topics are never auto-created by this client, so a first script usually starts here:
     #
     #   Async::Kafka::Admin.open(bootstrap_servers: "localhost:9092") do |admin|
     #     admin.create_topic("orders", partitions: 3, if_not_exists: true)
@@ -20,41 +25,79 @@ module Async
     # Like the other clients it must be used inside an Async reactor (`Sync { ... }`), and it closes the Cluster it
     # created itself (with `bootstrap_servers:`) but not one it was given (`cluster:`). Requests go to the cluster's
     # controller; when a broker answers NOT_CONTROLLER the metadata is refreshed and the request sent once more.
+    # Group requests go to the group's coordinator (FindCoordinator, looked up again when it moves), `list_groups`
+    # asks every broker.
     class Admin
+      include ClientLifecycle
+
       # `partitions` is the partition count.
       TopicInfo = Data.define(:name, :partitions, :internal)
 
-      def self.open(**options)
-        admin = new(**options)
-        begin
-          yield admin
-        ensure
-          admin.close
-        end
+      # One group of `list_groups`. `protocol_type` is "consumer" for consumer groups; `state` is the broker's own
+      # name ("Stable", "Empty", "PreparingRebalance", ...; "" from a broker older than ListGroups v4).
+      GroupInfo = Data.define(:group_id, :protocol_type, :state)
+
+      # One member of a described group. `assignment` is an Array of TopicPartition for a consumer group (empty while
+      # the member has none), nil for other protocol types or an assignment that cannot be read.
+      GroupMember = Data.define(:member_id, :group_instance_id, :client_id, :client_host, :assignment)
+
+      # `describe_group` result: `protocol` is the partition assignment strategy ("range", ...) once the group has
+      # chosen one.
+      GroupDescription = Data.define(:group_id, :state, :protocol_type, :protocol, :members)
+
+      # One config of `describe_configs`. `value` is nil for a sensitive config; `source` is one of :dynamic_topic,
+      # :dynamic_broker, :dynamic_default_broker, :static_broker, :default, :dynamic_broker_logger, :client_metrics,
+      # :group_config, or :unknown.
+      ConfigEntry = Data.define(:name, :value, :source, :read_only, :sensitive) do
+        def default? = source == :default
       end
+
+      CONFIG_SOURCES = {1 => :dynamic_topic, 2 => :dynamic_broker, 3 => :dynamic_default_broker, 4 => :static_broker,
+                        5 => :default, 6 => :dynamic_broker_logger, 7 => :client_metrics, 8 => :group_config}.freeze
+      CONFIG_RESOURCE_TYPES = {topic: 2, broker: 4}.freeze
+
+      # What Consumer::Group::Coordinator reads from its settings.
+      CoordinatorSettings = Struct.new(:logger, :retry_backoff, :retry_backoff_max, :clock, :random)
+      GROUP_ATTEMPTS = 3
+
+      # The options of an Admin (docs/OPTIONS.md lists them). The Cluster's own options (connect_timeout:,
+      # security_protocol:, ...) are accepted as well and passed on to the Cluster the admin creates.
+      OPTIONS = Options::Schema.new("Admin").tap do |schema|
+        schema.option :client_id, default: "async-kafka-admin", unit: "string", java: "client.id",
+          doc: "sent to the brokers in every request"
+        schema.import Options::COMMON, :request_timeout, :retry_backoff, :retry_backoff_max, :metadata_wait, :clock,
+          :random, :logger
+        schema.amend :request_timeout, doc: "how long the broker may take to carry out one request"
+        schema.amend :retry_backoff, doc: "first delay before the coordinator of a group is looked up again " \
+          "(jittered, exponential up to retry_backoff_max)"
+        schema.amend :metadata_wait, default: 30,
+          doc: "how long `create_topic` and `delete_topic` wait for the change to show in the metadata; the call then fails with the topic's own error"
+      end
+      # The group errors that mean "the coordinator is not ready or has moved": look it up again and send once more.
+      COORDINATOR_TROUBLE = Consumer::Group::Codes::COORDINATOR_TROUBLE
 
       attr_reader :cluster
 
-      # Either `bootstrap_servers:` ("host:port,host:port" or an Array) or an existing `cluster:` (which the admin
-      # then does not close). Unknown options (request_timeout_overhead:, security_protocol:, ...) go to the Cluster.
+      # Either `bootstrap_servers:` ("host:port,host:port" or an Array; with neither it is read from
+      # ENV["KAFKA_BOOTSTRAP_SERVERS"]) or an existing `cluster:` (which the admin then does not close). The options
+      # are those of OPTIONS (docs/OPTIONS.md lists them with their units and defaults) plus the Cluster's own
+      # (request_timeout_overhead:, connect_timeout:, security_protocol:, ..., see Cluster::OPTIONS), which go to the
+      # Cluster; they are ignored when combined with `cluster:`. An unknown option raises ConfigError (with a "did
+      # you mean" hint). `clock:`, `random:` and `logger:` are @api private test hooks.
       #
       # request_timeout::  seconds the broker may take to carry out one request (default 30)
       # metadata_wait::    seconds `create_topic` and `delete_topic` wait for the change to show in the metadata
       #                    (default 30); the call fails with the topic's own error when it does not
-      def initialize(bootstrap_servers: nil, cluster: nil, client_id: "async-kafka-admin", request_timeout: 30,
-        metadata_wait: 30, **cluster_options)
-        raise ReactorRequiredError, "Async::Kafka::Admin must be created inside an Async reactor (Sync { ... })" unless
-          Async::Task.current?
-        raise ConfigError, "pass bootstrap_servers: or cluster:" if bootstrap_servers.nil? && cluster.nil?
-        raise ConfigError, "pass either bootstrap_servers: or cluster:, not both" if bootstrap_servers && cluster
-        raise ConfigError, "request_timeout must be a positive number" unless request_timeout.is_a?(Numeric) && request_timeout.positive?
-        raise ConfigError, "metadata_wait must be a non-negative number" unless metadata_wait.is_a?(Numeric) && !metadata_wait.negative?
-
-        @request_timeout_ms = (request_timeout * 1000).to_i
-        @metadata_wait = metadata_wait
-        @owns_cluster = cluster.nil?
-        @cluster = cluster || Cluster.new(bootstrap_servers: bootstrap_servers, client_id: client_id, **cluster_options)
+      def initialize(bootstrap_servers: nil, cluster: nil, **options)
+        resolved = setup_cluster!("Admin", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
+          options: options, forward: %i[client_id clock random logger])
+        @request_timeout = resolved[:request_timeout]
+        @request_timeout_ms = (@request_timeout * 1000).to_i
+        @metadata_wait = resolved[:metadata_wait]
+        @coordinator_settings = CoordinatorSettings.new(resolved[:logger], resolved[:retry_backoff],
+          resolved[:retry_backoff_max], resolved[:clock], resolved[:random])
         @closed = false
+        @coordinators = {}
       end
 
       # Creates a topic and returns nil once it shows in the metadata. Raises Errors::TopicAlreadyExists when it
@@ -102,9 +145,98 @@ module Async
         nil
       end
 
+      # Every consumer group of the cluster (asks every broker and merges, so a group shows once), sorted by id.
+      # `states:` (e.g. ["Stable"]) lists only groups in those states; brokers older than ListGroups v4 cannot
+      # filter and raise UnsupportedVersionError for it. A broker that cannot answer (down, still loading its groups)
+      # fails the call with its error: the list would otherwise be silently incomplete.
+      def list_groups(states: nil)
+        check_open!
+        states = Array(states).map(&:to_s)
+        snapshot = @cluster.refresh_metadata!(force: true)
+        listed = snapshot.brokers.keys.flat_map do |node|
+          version = @cluster.connection(node).version_for(Protocol::Messages::ListGroupsRequest)
+          raise UnsupportedVersionError, "the broker does not support filtering ListGroups by state (needs v4, has v#{version})" if
+            !states.empty? && version < 4
+          message = Protocol::Messages::ListGroupsRequest.new(states_filter: states)
+          response = @cluster.request(node, message, version: version, timeout: @request_timeout)
+          Errors.raise_for(response.error_code, "ListGroups on node #{node}")
+          response.groups
+        end
+        listed.uniq(&:group_id).sort_by(&:group_id).map do |group|
+          GroupInfo.new(group_id: group.group_id, protocol_type: group.protocol_type, state: group.group_state)
+        end
+      end
+
+      # Describes one consumer group, asking its coordinator. Raises Errors::GroupIdNotFound for a group the
+      # coordinator does not know (it reports those as state "Dead").
+      def describe_group(group_id)
+        check_open!
+        validate_group!(group_id)
+        described = with_group_coordinator(group_id) do |coordinator|
+          version = coordinator.version_for(Protocol::Messages::DescribeGroupsRequest)
+          message = Protocol::Messages::DescribeGroupsRequest.new(groups: [group_id])
+          group = coordinator.request(message, version: version, timeout: @request_timeout).groups.find {|g| g.group_id == group_id}
+          raise Errors.exception_for(Errors::Code::COORDINATOR_NOT_AVAILABLE, "DescribeGroups #{group_id.inspect}: no answer for the group") unless group
+          check_group(group, "DescribeGroups #{group_id.inspect}")
+        end
+        raise Errors.exception_for(Errors::Code::GROUP_ID_NOT_FOUND, "DescribeGroups #{group_id.inspect}: the group is Dead") if
+          described.group_state == "Dead"
+        GroupDescription.new(group_id: group_id, state: described.group_state, protocol_type: described.protocol_type,
+          protocol: described.protocol_data, members: described.members.map {|m| group_member(m, described.protocol_type)})
+      end
+
+      # Deletes a group and returns nil. Raises Errors::NonEmptyGroup while it has members and
+      # Errors::GroupIdNotFound when it does not exist.
+      def delete_group(group_id)
+        check_open!
+        validate_group!(group_id)
+        with_group_coordinator(group_id) do |coordinator|
+          version = coordinator.version_for(Protocol::Messages::DeleteGroupsRequest)
+          message = Protocol::Messages::DeleteGroupsRequest.new(groups_names: [group_id])
+          result = coordinator.request(message, version: version, timeout: @request_timeout).results.find {|r| r.group_id == group_id}
+          raise Errors.exception_for(Errors::Code::COORDINATOR_NOT_AVAILABLE, "DeleteGroups #{group_id.inspect}: no answer for the group") unless result
+          check_group(result, "DeleteGroups #{group_id.inspect}")
+        end
+        nil
+      end
+
+      # The configs of a topic (`:topic`, name) or a broker (`:broker`, node id), as ConfigEntry objects sorted by
+      # name, default and sensitive ones included (their `value` is nil for the latter). `keys:` limits the answer
+      # to those configs. A broker's configs are read from that broker.
+      def describe_configs(resource_type, resource_name, keys: nil)
+        check_open!
+        type = CONFIG_RESOURCE_TYPES.fetch(resource_type) do
+          raise ConfigError, "resource_type must be :topic or :broker (got #{resource_type.inspect})"
+        end
+        raise ConfigError, "keys must be an Array of config names" unless keys.nil? || keys.is_a?(Array)
+        snapshot = @cluster.refresh_metadata!(force: true)
+        if resource_type == :topic
+          validate_name!(resource_name)
+          node = snapshot.brokers.key?(snapshot.controller_id) ? snapshot.controller_id : snapshot.brokers.keys.first
+          name = resource_name
+        else
+          node = Integer(resource_name.to_s, exception: false) or
+            raise ConfigError, "a broker is named by its node id (got #{resource_name.inspect})"
+          name = node.to_s
+        end
+        version = @cluster.connection(node).version_for(Protocol::Messages::DescribeConfigsRequest)
+        resource = Protocol::Messages::DescribeConfigsRequest::DescribeConfigsResource.new(resource_type: type,
+          resource_name: name, configuration_keys: keys&.map(&:to_s))
+        response = @cluster.request(node, Protocol::Messages::DescribeConfigsRequest.new(resources: [resource]),
+          version: version, timeout: @request_timeout)
+        result = response.results.first or
+          raise Errors.exception_for(Errors::Code::UNKNOWN_SERVER_ERROR, "DescribeConfigs #{resource_type} #{name.inspect}: no answer")
+        check_result(result, "DescribeConfigs #{resource_type} #{name.inspect}")
+        result.configs.sort_by(&:name).map do |c|
+          ConfigEntry.new(name: c.name, value: c.value, source: CONFIG_SOURCES.fetch(c.config_source, :unknown),
+            read_only: c.read_only, sensitive: c.is_sensitive)
+        end
+      end
+
       def close
         return self if @closed
         @closed = true
+        @coordinators.keys.each(&:drop_connection!)
         @cluster.close if @owns_cluster
         self
       end
@@ -125,6 +257,55 @@ module Async
 
       def validate_count!(what, value)
         raise ConfigError, "#{what} must be a positive Integer (got #{value.inspect})" unless value.is_a?(Integer) && value.positive?
+      end
+
+      def validate_group!(group_id)
+        raise ConfigError, "group_id must be a non-empty String (got #{group_id.inspect})" unless group_id.is_a?(String) && !group_id.empty?
+      end
+
+      def group_member(member, protocol_type)
+        assignment = if protocol_type == "consumer"
+          begin
+            Protocol::ConsumerProtocol.decode_assignment(member.member_assignment).partitions.map {|t, p| TopicPartition.new(topic: t, partition: p)}
+          rescue Protocol::DecodeError
+            nil
+          end
+        end
+        GroupMember.new(member_id: member.member_id, group_instance_id: member.group_instance_id,
+          client_id: member.client_id, client_host: member.client_host, assignment: assignment)
+      end
+
+      # Raises the exception for the error of one group's result (the coordinator is forgotten when it moved).
+      def check_group(result, context)
+        message = result.respond_to?(:error_message) && result.error_message
+        context = "#{context}: #{message}" if message && !result.error_code.zero?
+        Errors.raise_for(result.error_code, context)
+        result
+      end
+
+      # Runs the block with the (looked-up) coordinator of the group. When the coordinator is not ready or has moved
+      # the lookup is repeated and the block run again, up to GROUP_ATTEMPTS times.
+      #
+      # The coordinator (and its private connections, which the cluster keys by owner) lives for one call only: a
+      # coordinator kept per group would hold a socket for every group ever inspected until #close, which is unbounded
+      # when a script walks the result of #list_groups. `@coordinators` tracks the ones in use so #close can drop them.
+      def with_group_coordinator(group_id)
+        coordinator = Consumer::Group::Coordinator.new(cluster: @cluster, group_id: group_id, settings: @coordinator_settings)
+        @coordinators[coordinator] = true
+        attempts = 0
+        begin
+          attempts += 1
+          coordinator.ensure!(deadline: @request_timeout)
+          yield coordinator
+        rescue KafkaError => e
+          raise unless COORDINATOR_TROUBLE.include?(e.code) && attempts < GROUP_ATTEMPTS
+          coordinator.error_seen(e.code)
+          sleep([@coordinator_settings.retry_backoff * attempts, @coordinator_settings.retry_backoff_max].min)
+          retry
+        ensure
+          @coordinators.delete(coordinator)
+          coordinator.drop_connection!
+        end
       end
 
       # Raises the Errors:: exception of a per-topic result, with the broker's own message when it sent one.

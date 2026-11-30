@@ -5,13 +5,14 @@ require_relative "../kafka"
 module Async
   module Kafka
     # Renders docs/OPTIONS.md from the option schemas (Producer::OPTIONS, Consumer::OPTIONS, Processor::OPTIONS,
-    # Cluster::OPTIONS), so the reference cannot drift from the code: `rake docs:options` writes the file, and a
+    # Admin::OPTIONS, Cluster::OPTIONS), so the reference cannot drift from the code: `rake docs:options` writes the file, and a
     # test fails when the checked-in file differs from `OptionsReference.markdown`.
     module OptionsReference
       SECTIONS = [
         ["Producer", -> {Producer::OPTIONS}, "Async::Kafka::Producer.new(bootstrap_servers:, cluster:, **options)"],
         ["Consumer", -> {Consumer::OPTIONS}, "Async::Kafka::Consumer.new(bootstrap_servers:, cluster:, **options)"],
         ["Processor", -> {Processor::OPTIONS}, "Async::Kafka::Processor.new(topics, consumer:, **options)"],
+        ["Admin", -> {Admin::OPTIONS}, "Async::Kafka::Admin.new(bootstrap_servers:, cluster:, **options)"],
         ["Cluster", -> {Cluster::OPTIONS}, "Async::Kafka::Cluster.new(bootstrap_servers:, **options)"]
       ].freeze
 
@@ -26,14 +27,13 @@ module Async
           against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::ConfigError` with a
           "did you mean" hint; an invalid value raises `ConfigError` naming the option.
 
-          - `Producer` and `Consumer` also take the `Cluster` options (connection, security and metadata
+          - `Producer`, `Consumer` and `Admin` also take the `Cluster` options (connection, security and metadata
             settings) and pass them on; they are ignored when `cluster:` is given (that cluster keeps its own settings).
-          - `Producer` and `Consumer` (and so `Processor`) take their bootstrap servers from `bootstrap_servers:`, or
+          - `Producer`, `Consumer` (and so `Processor`) and `Admin` take their bootstrap servers from `bootstrap_servers:`, or
             from `cluster:`, or, when neither is given, from the environment variable `KAFKA_BOOTSTRAP_SERVERS`
             (`"host:port"` entries, comma separated). `Cluster.new` does not read the environment.
           - `Processor` takes its own options below and passes everything else to the `Consumer` it builds
             (`enable_auto_commit` is owned by the processor and cannot be turned on).
-          - `Admin` has few options of its own; they are listed in [admin.md](admin.md), so it has no table here.
           - Options marked "test hook" (`clock:`, `random:`, `owner_check_interval:`, `logger:`, `parent:`) are
             `@api private`: they exist for the test suite, are not listed in the tables and may change without notice.
             They are listed under each table.
