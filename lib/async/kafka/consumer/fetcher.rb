@@ -754,8 +754,9 @@ module Async
           return if snapshot.nil? || snapshot.equal?(@epochs_snapshot)
           @epochs_snapshot = snapshot
           @positions.states.each do |state|
-            next unless state.leader
             info = snapshot.topics[state.topic]
+            note_topic_id(state, info)
+            next unless state.leader
             part = info && info.error_code.zero? ? info.partition(state.partition) : nil
             next unless part&.leader?
             if part.leader == state.leader
@@ -768,6 +769,34 @@ module Async
               state.leader = nil
               state.invalidate!
             end
+          end
+        end
+
+        # The id the metadata gives the topic of the partition is remembered the first time it is seen. A different one
+        # later means the topic was deleted and created again under its name: the position (and the leader epoch) belong
+        # to the old log, which says nothing about the new one (a position beyond its end would be taken for a log
+        # truncation and moved to the end, one inside it would silently skip records), so the position is resolved again
+        # with auto_offset_reset, or, with :none, the partition raises LogTruncationError.
+        def note_topic_id(state, info)
+          return unless info && info.error_code.zero?
+          id = info.topic_id
+          return if id.nil? || id == Protocol::Message::ZERO_UUID || id == state.topic_id
+          previous = state.topic_id
+          state.topic_id = id
+          return if previous.nil? || state.position.nil? && state.reset_strategy
+          strategy = @settings.auto_offset_reset
+          part = info.partition(state.partition)
+          state.leader_epoch = part&.leader_epoch
+          if strategy == :none
+            state.discard_buffer
+            state.halt!(LogTruncationError.new(topic: state.topic, partition: state.partition, offset: state.position,
+              detail: "the topic was deleted and created again (its id changed)"))
+            @events.notify
+          else
+            @logger.warn(self, "#{state.topic} was deleted and created again (its id changed): the position of #{state} " \
+              "belongs to the old topic; resetting to #{strategy}")
+            state.reset_to(strategy)
+            kick
           end
         end
 

@@ -50,6 +50,27 @@ if ENV["KAFKA_CLUSTER"]
     def self.count(name, port = nil) = MUTEX.synchronize {LOG.count {|p, n| n == name && (port.nil? || p == port)}}
   end
 
+  # Records every Fetch request: [port, session id, session epoch, topic ids]. A request with a session epoch above 0 is an
+  # incremental one (KIP-227); epoch 0 opens a session (a full request), -1 closes one.
+  module ClFetchLog
+    LOG = []
+    MUTEX = Mutex.new
+
+    def request(message, **options)
+      if message.is_a?(Async::Kafka::Protocol::Messages::FetchRequest)
+        entry = [port, message.session_id, message.session_epoch, (message.topics || []).map(&:topic_id)]
+        MUTEX.synchronize {LOG << entry}
+      end
+      super
+    end
+
+    def self.install = (Async::Kafka::Connection.prepend(self) unless Async::Kafka::Connection < self)
+    def self.clear = MUTEX.synchronize {LOG.clear}
+    def self.entries = MUTEX.synchronize {LOG.dup}
+    def self.incremental(ports = nil) = entries.select {|port, _, epoch, _| epoch.positive? && (ports.nil? || ports.include?(port))}
+    def self.full(ports = nil) = entries.select {|port, _, epoch, _| epoch.zero? && (ports.nil? || ports.include?(port))}
+  end
+
   def cl_container(node) = "kafka-cluster-b#{node}"
 
   def cl_clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
