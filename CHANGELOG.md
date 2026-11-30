@@ -1,11 +1,26 @@
 # Changelog
 
 All notable changes to this project are recorded here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions 0.0.1 and 0.1.0 were never published, so
-0.2.0 is the first release and everything below is part of it. Entries marked "breaking" describe changes relative
-to earlier unpublished drafts, not to a released version.
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions 0.0.1, 0.1.0 and 0.2.0 were never published
+(0.2.0 was prepared but not pushed to RubyGems), so 0.3.0 is the first release and everything below is part of it.
+Entries marked "breaking" describe changes relative to those unpublished drafts, not to a released version.
 
 ## Unreleased
+
+## 0.3.0 (release date to be set when published)
+
+The first published release; it contains everything in 0.2.0 (below) plus the following.
+
+### Breaking (relative to the unpublished 0.2.0 draft)
+
+Nothing was published before, so no released API is broken. Compared with the 0.2.0 draft:
+
+- `Retry.run` and `Retry::Annotation` are removed (`Retry.until_deadline` and `Retry::Backoff` remain). `Retry` is
+  documented as an advanced building block in `docs/INTERNALS.md`; code that called `Retry.run` must move to
+  `Retry.until_deadline`.
+- `Admin` now validates its options: a misspelled or unknown option raises `ConfigError` (with a "did you mean" hint),
+  and the messages of an invalid `request_timeout:` or `metadata_wait:` changed.
+- Consumers open up to one more Fetch connection per broker (see "Changed").
 
 ### Added
 
@@ -96,7 +111,7 @@ to earlier unpublished drafts, not to a released version.
 - **LeaveGroup is negotiated up to v5.** The preferred maximum was v4, so the reason field (v5+) was never sent to
   brokers that support it.
 
-## 0.2.0 (not yet released)
+## 0.2.0 (never published)
 
 The first release. In short:
 
