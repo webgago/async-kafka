@@ -34,6 +34,19 @@ if ENV["KAFKA_BOOTSTRAP"]
     name
   end
 
+  # The finalized transaction.version of the broker (0 when it reports none).
+  def itx_transaction_version
+    Sync do
+      cluster = it_cluster
+      begin
+        cluster.refresh_metadata!
+        cluster.connection(cluster.brokers.first.node_id).broker_versions.feature_level("transaction.version")
+      ensure
+        cluster.close
+      end
+    end
+  end
+
   def itx_producer(transactional_id, **options)
     IT::Producer.new(bootstrap_servers: IT_BOOTSTRAP, transactional_id: transactional_id, linger: 0.005, **options)
   end
@@ -74,6 +87,36 @@ if ENV["KAFKA_BOOTSTRAP"]
         end
         expect(itx_read(topic, :read_committed, 3)).to be == %w[c0 c1 c2]
         expect(itx_read(topic, :read_uncommitted, 3)).to be == %w[c0 c1 c2]
+      end
+    end
+
+    it "runs the transaction protocol the broker finalized (v2 bumps the epoch on every transaction)" do
+      topic = itx_topic("tx-proto")
+      level = itx_transaction_version
+      puts "  broker transaction.version=#{level}"
+      Sync do
+        producer = itx_producer(itx_unique("tx"))
+        begin
+          producer.init_transactions
+          idempotence = producer.instance_variable_get(:@idempotence)
+          expect(producer.instance_variable_get(:@transaction).protocol_v2?).to be == (level >= 2)
+          epoch = idempotence.epoch
+          3.times do |i|
+            producer.transaction {producer.produce(topic, "p#{i}", partition: 0)}
+            epoch += 1 if level >= 2
+            expect(idempotence.epoch).to be == epoch
+          end
+          producer.begin_transaction
+          producer.produce(topic, "dropped", partition: 0).wait(timeout: 20)
+          producer.abort_transaction
+          epoch += 1 if level >= 2
+          expect(idempotence.epoch).to be == epoch
+          producer.transaction {producer.produce(topic, "after", partition: 0)}
+        ensure
+          producer.close
+        end
+        expect(itx_read(topic, :read_committed, 4)).to be == %w[p0 p1 p2 after]
+        expect(itx_read(topic, :read_uncommitted, 5)).to be == %w[p0 p1 p2 dropped after]
       end
     end
 

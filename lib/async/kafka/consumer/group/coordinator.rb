@@ -34,6 +34,7 @@ module Async
           FENCED_MEMBER_EPOCH = Errors::Code::FENCED_MEMBER_EPOCH
           UNRELEASED_INSTANCE_ID = Errors::Code::UNRELEASED_INSTANCE_ID
           UNSUPPORTED_ASSIGNOR = Errors::Code::UNSUPPORTED_ASSIGNOR
+          INVALID_REGULAR_EXPRESSION = Errors::Code::INVALID_REGULAR_EXPRESSION
           STALE_MEMBER_EPOCH = Errors::Code::STALE_MEMBER_EPOCH
 
           def self.fence_message(group_id, instance_id)
@@ -102,9 +103,13 @@ module Async
 
           # The version the coordinator's broker speaks for `request_class`. The checkout (dial, ApiVersions) is
           # bounded by `budget` seconds when given.
-          def version_for(request_class, budget: nil)
-            Deadline.within(budget, "negotiating the version with the coordinator of #{@what} " \
-              "exceeded #{budget}s") {connection.version_for(request_class)}
+          def version_for(request_class, budget: nil, cap: nil)
+            negotiating(budget) {|conn| conn.version_for(request_class, cap: cap)}
+          end
+
+          # The BrokerVersions (API ranges and finalized features) of the coordinator's broker.
+          def broker_versions(budget: nil)
+            negotiating(budget, &:broker_versions)
           end
 
           # Sends `message` to the coordinator (which must be known). Transport failures forget the coordinator.
@@ -131,6 +136,17 @@ module Async
           end
 
           private
+
+          # Dials the coordinator (bounded by `budget`) and yields its connection. A transport failure forgets the
+          # coordinator, like a failed request does, so the retry looks it up again instead of dialing a dead node.
+          def negotiating(budget)
+            node = @node_id
+            Deadline.within(budget, "negotiating the version with the coordinator of #{@what} " \
+              "exceeded #{budget}s") {yield connection}
+          rescue ConnectionError, NoBrokerAvailableError
+            invalidate!(node)
+            raise
+          end
 
           # Joins a lookup another fiber started (which may retry for much longer than `deadline` allows).
           def wait_for(flight, deadline)

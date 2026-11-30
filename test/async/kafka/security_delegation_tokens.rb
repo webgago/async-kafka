@@ -156,6 +156,16 @@ describe "Async::Kafka delegation tokens" do
       end
     end
 
+    it "retries a retriable answer of describe, and honours the call's timeout:" do
+      dt_run(topics: {}) do |admin, broker|
+        answers = [7, 0]
+        broker.on(41) {|_request| M::DescribeDelegationTokenResponse.new(error_code: answers.shift || 0, tokens: [])}
+        expect(admin.describe_delegation_tokens(timeout: 10)).to be == []
+        expect(broker.requests_for(41).size).to be == 2
+        expect {admin.describe_delegation_tokens(timeout: 0)}.to raise_exception(AKS::ConfigError)
+      end
+    end
+
     it "refuses bad arguments before sending anything" do
       dt_run(topics: {}) do |admin, broker|
         expect {admin.create_delegation_token(renewers: "User:a")}.to raise_exception(AKS::ConfigError)

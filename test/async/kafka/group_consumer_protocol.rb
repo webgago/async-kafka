@@ -253,8 +253,8 @@ describe "Async::Kafka::Consumer groups: the consumer protocol (KIP-848)" do
     end
   end
 
-  it "sends the rack, the broker-side assignor and subscribes with the names a pattern matches" do
-    gt_run(topics: {"orders" => 2, "orders-eu" => 2, "other" => 1}) do |broker, coordinator, events|
+  it "sends the rack, the broker-side assignor and subscribes with the names a pattern matches (broker without the regex field)" do
+    gt_run(topics: {"orders" => 2, "orders-eu" => 2, "other" => 1}, broker_options: {ranges: gt_heartbeat_v0}) do |broker, coordinator, events|
       consumer = cp_consumer(broker, "c1", group_remote_assignor: "range", client_rack: "r1")
       consumer.subscribe([/orders.*/], on_assigned: ->(parts) {events << [:assigned, "c1", parts]})
       expect(ct_until(5) {consumer.poll(timeout: 0.01); consumer.assignment.size == 4}).to be == true
@@ -267,8 +267,8 @@ describe "Async::Kafka::Consumer groups: the consumer protocol (KIP-848)" do
     end
   end
 
-  it "resolves a changed pattern before it sends the new subscription" do
-    gt_run(topics: {"a1" => 1, "a2" => 1, "b1" => 2, "b2" => 1}) do |broker, coordinator, events|
+  it "resolves a changed pattern before it sends the new subscription (broker without the regex field)" do
+    gt_run(topics: {"a1" => 1, "a2" => 1, "b1" => 2, "b2" => 1}, broker_options: {ranges: gt_heartbeat_v0}) do |broker, coordinator, events|
       consumer = cp_consumer(broker, "c1")
       consumer.subscribe([/a.*/], on_assigned: ->(parts) {events << [:assigned, "c1", parts]})
       expect(ct_until(5) {consumer.poll(timeout: 0.01); consumer.assignment.size == 2}).to be == true

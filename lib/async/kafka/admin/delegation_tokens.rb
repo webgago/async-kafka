@@ -26,7 +26,7 @@ module Async
 
       # Delegation token administration. Needs a broker with `delegation.token.secret.key` set, and a connection
       # that did not itself authenticate with a delegation token or over PLAINTEXT/one-way TLS (the broker refuses
-      # token requests there with Errors::DelegationTokenRequestNotAllowed). The requests go to any broker.
+      # token requests there with Errors::DelegationTokenRequestNotAllowed). The requests go to any broker, with the admin's retry budget (`timeout:` per call).
       #
       #   token = admin.create_delegation_token(renewers: ["User:app"], max_lifetime: 7 * 24 * 3600)
       #   Async::Kafka::Producer.new(bootstrap_servers: servers, security_protocol: :sasl_ssl, ssl: {...},
@@ -35,13 +35,13 @@ module Async
         # Creates a token owned by the authenticated principal. `renewers` are "Type:name" principals (or
         # [type, name] pairs) that may renew it besides the owner; `max_lifetime` is in seconds (nil: the broker's
         # delegation.token.max.lifetime.ms). Returns a DelegationToken.
-        def create_delegation_token(renewers: [], max_lifetime: nil)
+        def create_delegation_token(renewers: [], max_lifetime: nil, timeout: nil)
           check_open!
           raise ConfigError, "renewers must be an Array" unless renewers.is_a?(Array)
           klass = Protocol::Messages::CreateDelegationTokenRequest
           members = renewers.map {|r| principal(klass::CreatableRenewers, r)}
           lifetime = period_ms(max_lifetime, :max_lifetime)
-          response = delegation_request(klass, "CreateDelegationToken") do |version|
+          response = delegation_request(klass, "CreateDelegationToken", timeout, idempotent: false) do |version|
             # the owner fields exist from v3 on (null: the authenticated principal owns the token); older versions
             # refuse them
             owner = version >= 3 ? {owner_principal_type: nil, owner_principal_name: nil} : {}
@@ -57,31 +57,31 @@ module Async
         # Extends the token's expiry by `period` seconds (nil: by the broker's default, up to the token's max time)
         # and returns the new expiry Time. `hmac` is a DelegationToken or its hmac bytes. The owner and the
         # token's renewers may renew it.
-        def renew_delegation_token(hmac, period = nil)
+        def renew_delegation_token(hmac, period = nil, timeout: nil)
           check_open!
           request = Protocol::Messages::RenewDelegationTokenRequest.new(hmac: token_hmac(hmac),
             renew_period_ms: period_ms(period, :period))
-          time(delegation_request(request.class, "RenewDelegationToken") {request}.expiry_timestamp_ms)
+          time(delegation_request(request.class, "RenewDelegationToken", timeout) {request}.expiry_timestamp_ms)
         end
 
         # Expires the token in `period` seconds (nil or a negative number: right away) and returns its new expiry
         # Time. `hmac` is a DelegationToken or its hmac bytes.
-        def expire_delegation_token(hmac, period = nil)
+        def expire_delegation_token(hmac, period = nil, timeout: nil)
           check_open!
           request = Protocol::Messages::ExpireDelegationTokenRequest.new(hmac: token_hmac(hmac),
             expiry_time_period_ms: period_ms(period, :period))
-          time(delegation_request(request.class, "ExpireDelegationToken") {request}.expiry_timestamp_ms)
+          time(delegation_request(request.class, "ExpireDelegationToken", timeout, idempotent: false) {request}.expiry_timestamp_ms)
         end
 
         # The tokens the principal may see: its own and those it is a renewer of (with `owners:` an Array of
         # "Type:name" principals, only those owners' tokens, as far as the principal may describe them). Returns an
         # Array of DelegationToken.
-        def describe_delegation_tokens(owners: nil)
+        def describe_delegation_tokens(owners: nil, timeout: nil)
           check_open!
           raise ConfigError, "owners must be an Array or nil" unless owners.nil? || owners.is_a?(Array)
           klass = Protocol::Messages::DescribeDelegationTokenRequest::DescribeDelegationTokenOwner
           request = Protocol::Messages::DescribeDelegationTokenRequest.new(owners: owners&.map {|o| principal(klass, o)})
-          response = delegation_request(request.class, "DescribeDelegationToken") {request}
+          response = delegation_request(request.class, "DescribeDelegationToken", timeout) {request}
           response.tokens.map do |t|
             DelegationToken.new(token_id: t.token_id, hmac: t.hmac.b.freeze, owner: "#{t.principal_type}:#{t.principal_name}",
               requester: requester(t.token_requester_principal_type, t.token_requester_principal_name),
@@ -92,15 +92,20 @@ module Async
 
         private
 
-        # Token requests are answered by any broker (the token store is in the metadata log).
+        # Token requests are answered by any broker (the token store is in the metadata log). Retried like the other
+        # admin calls (see the Admin class comment) within `timeout:` (default api_timeout). Creating a token and
+        # expiring one are not repeated when the request may already have been applied (a lost response would
+        # leave a second token, or turn the repeat into DELEGATION_TOKEN_EXPIRED); describing and renewing are.
         # The block builds the request for the negotiated version.
-        def delegation_request(klass, context)
-          node = @cluster.refresh_metadata!.brokers.keys.first or
-            raise NoBrokerAvailableError, "#{context}: the metadata lists no broker"
-          version = @cluster.connection(node).version_for(klass)
-          response = @cluster.request(node, yield(version), version: version, timeout: @request_timeout)
-          Errors.raise_for(response.error_code, context)
-          response
+        def delegation_request(klass, context, timeout, idempotent: true)
+          retrying(context, budget_for(timeout), idempotent: idempotent) do |attempt, left|
+            node = @cluster.refresh_metadata!(force: attempt > 1).brokers.keys.first or
+              raise NoBrokerAvailableError, "#{context}: the metadata lists no broker"
+            version = @cluster.connection(node).version_for(klass)
+            response = @cluster.request(node, yield(version), version: version, timeout: left)
+            Errors.raise_for(response.error_code, context)
+            response
+          end
         end
 
         def principal(klass, value)

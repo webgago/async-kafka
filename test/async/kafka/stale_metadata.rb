@@ -311,7 +311,7 @@ describe "Async::Kafka stale metadata handling" do
       end
     end
 
-    it "raises NOT_CONTROLLER once the attempts are used up" do
+    it "gives up on NOT_CONTROLLER once the budget is spent, with the last answer as the cause" do
       FakeBroker.run(topics: {}) do |broker|
         calls = 0
         broker.on(19) do |request|
@@ -320,10 +320,16 @@ describe "Async::Kafka stale metadata handling" do
             SM::Protocol::Messages::CreateTopicsResponse::CreatableTopicResult.new(name: t.name, error_code: 41)
           end)
         end
-        Async::Kafka::Admin.open(bootstrap_servers: broker.address) do |admin|
-          expect {admin.create_topic("orders")}.to raise_exception(SM::Errors::NotController)
+        Async::Kafka::Admin.open(bootstrap_servers: broker.address, api_timeout: 0.5, retry_backoff: 0.01, retry_backoff_max: 0.05) do |admin|
+          error = begin
+            admin.create_topic("orders")
+          rescue StandardError => e
+            e
+          end
+          expect(error).to be_a(Async::Kafka::Deadline::Exceeded)
+          expect(error.cause).to be_a(SM::Errors::NotController)
         end
-        expect(calls).to be == 5
+        expect(calls).to be > 5
       end
     end
   end

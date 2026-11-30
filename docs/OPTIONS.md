@@ -44,6 +44,9 @@ against `linger:`), sizes in bytes. A misspelled option raises `Async::Kafka::Co
 | `retries` | 2147483647 | count | retries | retries per batch, still bounded by delivery_timeout |
 | `compression` | :none | :none, :gzip, ... or a registered codec | compression.type | batch compression codec (see Async::Kafka::Compression) |
 | `partitioner` | Partitioner::Default.new | callable | partitioner.class (Java takes a class name, here a callable) | chooses a record's partition (see Async::Kafka::Partitioner) |
+| `partitioner_adaptive_partitioning` | true | true/false | partitioner.adaptive.partitioning.enable | KIP-794: the built-in partitioner moves keyless records to the partition with the fewest batches queued more often (it draws the next partition at random, weighted by the queue sizes) instead of rotating evenly. No effect on keyed records, on a custom `partitioner:`, or while all queues are equally long |
+| `partitioner_availability_timeout` | 0 | seconds | partitioner.availability.timeout.ms | KIP-794: a broker that has taken no batch for this long while batches wait for it is treated as unavailable: the built-in partitioner does not choose its partitions for new keyless records. 0 turns this off. Only with partitioner_adaptive_partitioning |
+| `partitioner_ignore_keys` | false | true/false | partitioner.ignore.keys | the built-in partitioner treats every record as keyless (the key is still sent); no effect on a custom `partitioner:` |
 | `max_in_flight` | 5 | requests | max.in.flight.requests.per.connection | requests in flight per broker (and, with idempotence, batches per partition) |
 | `retry_ambiguous` | true | true/false |  | retry a request whose outcome is unknown (at least once); false fails those records instead (at most once) |
 | `max_block` | nil (forever) | seconds | max.block.ms | how long `produce` waits for buffer room before BufferFullError |
@@ -141,10 +144,11 @@ Test hooks (`@api private`): `logger`, `clock`, `random`.
 |---|---|---|---|---|
 | `client_id` | "async-kafka-admin" | string | client.id | sent to the brokers in every request |
 | `request_timeout` | 30 | seconds | request.timeout.ms | how long the broker may take to carry out one request |
-| `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay before the coordinator of a group is looked up again (jittered, exponential up to retry_backoff_max) |
+| `retry_backoff` | 0.1 | seconds | retry.backoff.ms | first delay between the attempts of an admin call (jittered, exponential up to retry_backoff_max) |
 | `retry_backoff_max` | 1.0 | seconds | retry.backoff.max.ms | largest delay between retries |
 | `metadata_wait` | 30 | seconds |  | how long `create_topic`, `delete_topic` and `create_partitions` wait for the change to show in the metadata; the call then fails with the topic's own error |
 | `instrumentation` | nil | callable |  | receives an event (name, payload Hash) for every request, connection, batch, fetch, commit, rebalance and handler: anything with `call(event, payload)` or `instrument(event, payload)` (ActiveSupport::Notifications); nil (the default) costs nothing; see docs/metrics.md |
+| `api_timeout` | 60 | seconds | default.api.timeout.ms | how long one admin call keeps retrying retriable errors (retries included; each call can override it with `timeout:`); the call then raises Deadline::Exceeded with the last error as its cause |
 
 Test hooks (`@api private`): `clock`, `random`, `logger`.
 

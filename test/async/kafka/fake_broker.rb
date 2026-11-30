@@ -136,6 +136,10 @@ class FakeBroker
       txn.number += 1
     end
 
+    # Groups on the KIP-848 protocol: {id => Messages::ConsumerGroupDescribeResponse::DescribedGroup}. Like Kafka 4.0, the
+    # brokers answer ConsumerGroupDescribe for them and DescribeGroups reports them Dead.
+    def consumer_groups = (@consumer_groups ||= {})
+
     # Registers a consumer group for the Admin group calls.
     def add_group(id, coordinator: nil, state: "Stable", protocol_type: "consumer", protocol: "range", members: [], offsets: {})
       @groups[id] = FakeGroup.new(id: id, coordinator: coordinator, state: state, protocol_type: protocol_type,
@@ -214,7 +218,7 @@ class FakeBroker
   attr_reader :port, :requests, :max_pending, :connections_accepted, :node_id, :directory, :produce_calls,
     :fetch_calls, :list_offsets_calls, :epoch_calls, :sasl, :tls_failures, :tls_handshakes
   attr_accessor :tls
-  # leader_hints: answer NOT_LEADER_OR_FOLLOWER to Produce with the new leader and its epoch (KIP-951);
+  # leader_hints: answer NOT_LEADER_OR_FOLLOWER to Produce (and, in Fetch, NOT_LEADER_OR_FOLLOWER / FENCED_LEADER_EPOCH) with the new leader and its epoch (KIP-951);
   # hint_endpoints: the node ids whose endpoints go into the answer's node_endpoints (default: none).
   attr_accessor :produce_hook, :fetch_hook, :throttle_ms, :leader_hints, :hint_endpoints
 
@@ -222,8 +226,13 @@ class FakeBroker
   # tls: a server-side OpenSSL::SSL::SSLContext (the listener speaks TLS); sasl: a FakeSasl (the listener demands
   # SASL authentication before any request but ApiVersions); max_frame: requests larger than this close the
   # connection, as a real broker's socket.request.max.bytes does.
+  # transaction_version: the finalized `transaction.version` the broker reports in ApiVersions v3+ (nil: it reports no
+  # features, like a broker before 3.3); 2 makes its transaction coordinator behave as transaction protocol v2
+  # (KIP-890 part 2) for the clients that speak it: Produce v12 and TxnOffsetCommit v5 add the partition / group
+  # themselves and EndTxn v5 bumps the epoch and answers with the new producer id and epoch.
   def initialize(node_id: 1, topics: {}, api_versions_max: 3, ranges: nil, directory: nil, tls: nil, sasl: nil,
-    max_frame: 100 * 1024 * 1024)
+    max_frame: 100 * 1024 * 1024, transaction_version: nil)
+    @transaction_version = transaction_version
     @node_id = node_id
     @directory = directory || Directory.new(topics)
     @directory.add(self)
@@ -387,6 +396,7 @@ class FakeBroker
     when 10 then find_coordinator(request)
     when 15 then describe_groups(request)
     when 16 then list_groups(request)
+    when 69 then consumer_group_describe(request)
     when 42 then delete_groups(request)
     when 8 then offset_commit(request)
     when 9 then offset_fetch(request)
@@ -440,7 +450,10 @@ class FakeBroker
       response = Messages::ApiVersionsResponse.new(error_code: 35, api_keys: entries.select {|e| e.api_key == 18})
       V0Reply.new(response)
     else
-      Messages::ApiVersionsResponse.new(error_code: 0, api_keys: entries)
+      features = @transaction_version ? [Messages::ApiVersionsResponse::FinalizedFeatureKey.new(name: "transaction.version",
+        max_version_level: @transaction_version, min_version_level: @transaction_version)] : []
+      Messages::ApiVersionsResponse.new(error_code: 0, api_keys: entries, finalized_features: features,
+        finalized_features_epoch: features.empty? ? -1 : 1)
     end
   end
 
@@ -529,6 +542,17 @@ class FakeBroker
       end
     end
     Messages::DescribeGroupsResponse.new(groups: groups)
+  end
+
+  # Only the groups of Directory#consumer_groups exist; any other id is GROUP_ID_NOT_FOUND (as for a classic group on 4.0).
+  def consumer_group_describe(request)
+    described = Messages::ConsumerGroupDescribeResponse::DescribedGroup
+    groups = request.message.group_ids.map do |id|
+      if !coordinates?(id) then described.new(error_code: 16, group_id: id)
+      else @directory.consumer_groups[id] || described.new(error_code: 69, error_message: "Group #{id} not found.", group_id: id)
+      end
+    end
+    Messages::ConsumerGroupDescribeResponse.new(groups: groups)
   end
 
   def list_groups(request)
@@ -764,10 +788,16 @@ class FakeBroker
       txn.groups << m.group_id unless txn.groups.include?(m.group_id)
       nil
     when 26
-      return 48 if txn.state != :ongoing
+      v2 = request.version >= 5
+      return 48 if txn.state != :ongoing && !(v2 && !m.committed) # an empty transaction can only be aborted, in v2
       @directory.finish_txn(txn, m.committed ? :commit : :abort)
+      txn.epoch += 1 if v2 # transaction protocol v2: every EndTxn bumps the epoch
       nil
     when 28
+      if request.version >= 5 # transaction protocol v2: the group is added by the commit itself
+        txn.state = :ongoing
+        txn.groups << m.group_id unless txn.groups.include?(m.group_id)
+      end
       return 48 unless txn.groups.include?(m.group_id)
       return 16 unless coordinates?(m.group_id)
       offsets = (txn.pending_offsets[m.group_id] ||= {})
@@ -786,7 +816,13 @@ class FakeBroker
           end)
       end)
     when 25 then Messages::AddOffsetsToTxnResponse.new(error_code: code)
-    when 26 then Messages::EndTxnResponse.new(error_code: code)
+    when 26
+      txn = @directory.transaction(message.transactional_id)
+      if request.version >= 5 && code.zero?
+        Messages::EndTxnResponse.new(error_code: 0, producer_id: txn.producer_id, producer_epoch: txn.epoch)
+      else
+        Messages::EndTxnResponse.new(error_code: code)
+      end
     when 28
       Messages::TxnOffsetCommitResponse.new(topics: message.topics.map do |t|
         Messages::TxnOffsetCommitResponse::TxnOffsetCommitResponseTopic.new(name: t.name, partitions: t.partitions.map do |p|
@@ -815,7 +851,7 @@ class FakeBroker
       responses = parts.map do |pc|
         code = codes[[pc.topic, pc.partition]]
         code ||= (@directory.leader(pc.topic, pc.partition) == @node_id ? nil : 6)
-        code ||= produce_transaction_check(txn, pc) if message.transactional_id
+        code ||= produce_transaction_check(txn, pc, implicit_add: request.version >= 12) if message.transactional_id
         base = -1
         unless code
           size = @directory.records(pc.topic, pc.partition).size
@@ -843,11 +879,18 @@ class FakeBroker
   end
 
   # A transactional Produce is accepted for the current producer epoch and a partition that is in the open transaction.
-  def produce_transaction_check(txn, part)
+  # Produce v12 is transaction protocol v2: the partition is added to the transaction by the Produce itself.
+  def produce_transaction_check(txn, part, implicit_add: false)
     return 105 if txn.nil?
     batch = part.batches.first
     return 49 if batch && batch.producer_id != txn.producer_id
     return 47 if batch && batch.producer_epoch < txn.epoch
+    if implicit_add
+      return 35 unless @transaction_version.to_i >= 2 # UNSUPPORTED_VERSION: Produce v12 in a transaction needs v2
+      txn.state = :ongoing
+      key = [part.topic, part.partition]
+      txn.partitions << key unless txn.partitions.include?(key)
+    end
     return 48 unless txn.partitions.include?([part.topic, part.partition])
     nil
   end
@@ -913,7 +956,12 @@ class FakeBroker
         errors ||= code != 0
         total += bytes.bytesize
         preferred = (message.rack_id.to_s.empty? || leader != @node_id) ? nil : @directory.preferred_replica(*tp)
-        Messages::FetchResponse::PartitionData.new(partition_index: part.partition, error_code: code,
+        # KIP-951 (Fetch v12+): NOT_LEADER_OR_FOLLOWER and FENCED_LEADER_EPOCH name the current leader and its epoch.
+        current = Messages::FetchResponse::LeaderIdAndEpoch.new
+        if @leader_hints && [6, 74].include?(code) && leader
+          current = Messages::FetchResponse::LeaderIdAndEpoch.new(leader_id: leader, leader_epoch: log.leader_epoch)
+        end
+        Messages::FetchResponse::PartitionData.new(current_leader: current, partition_index: part.partition, error_code: code,
           high_watermark: log.high_watermark, last_stable_offset: log.last_stable_offset,
           log_start_offset: log.start_offset, diverging_epoch: diverging, records: bytes, preferred_read_replica: preferred || -1,
           aborted_transactions: aborted.map {|a| Messages::FetchResponse::AbortedTransaction.new(producer_id: a.producer_id, first_offset: a.first_offset)})

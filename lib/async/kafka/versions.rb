@@ -9,7 +9,7 @@ module Async
     # This table is the one place to change when a newer version of an API becomes worth using.
     module ClientVersions
       PREFERRED_MAX = {
-        "Metadata" => 12, "Produce" => 11, "Fetch" => 12, "ListOffsets" => 7, "OffsetForLeaderEpoch" => 4, "OffsetCommit" => 9,
+        "Metadata" => 12, "Produce" => 12, "Fetch" => 12, "ListOffsets" => 7, "OffsetForLeaderEpoch" => 4, "OffsetCommit" => 9,
         "OffsetFetch" => 9, "FindCoordinator" => 4, "JoinGroup" => 7, "SyncGroup" => 5, "Heartbeat" => 4,
         "LeaveGroup" => 5, "InitProducerId" => 4, "SaslHandshake" => 1, "SaslAuthenticate" => 2,
         "CreateTopics" => 5, "DeleteTopics" => 6, "DescribeConfigs" => 4, "ApiVersions" => 3,
@@ -22,12 +22,15 @@ module Async
         "CreatePartitions" => 3, "IncrementalAlterConfigs" => 1,
         # Group offsets: OffsetDelete has one version.
         "OffsetDelete" => 0,
-        # Transactions: the newest versions of the classic protocol (KIP-98 / KIP-890 part 1). AddPartitionsToTxn
-        # v4+ is for brokers only; EndTxn v5 and TxnOffsetCommit v5 belong to transaction protocol v2 (KIP-890
-        # part 2), which bumps the epoch on every transaction and is not implemented.
-        "AddPartitionsToTxn" => 3, "AddOffsetsToTxn" => 4, "EndTxn" => 4, "TxnOffsetCommit" => 4,
+        # Transactions. AddPartitionsToTxn v4+ is for brokers only. Produce v12, EndTxn v5 and TxnOffsetCommit v5 belong
+        # to transaction protocol v2 (KIP-890 part 2: the broker adds partitions and offsets itself and the epoch is
+        # bumped by every EndTxn). A broker may only be spoken to that way when its finalized `transaction.version`
+        # is 2 or higher, so the producer caps these at Produce 11, EndTxn 4 and TxnOffsetCommit 4 (protocol v1)
+        # otherwise (see Producer::Transaction); these maxima are what v2 may use.
+        "AddPartitionsToTxn" => 3, "AddOffsetsToTxn" => 4, "EndTxn" => 5, "TxnOffsetCommit" => 5,
         # The next-generation consumer group protocol (KIP-848): ConsumerGroupHeartbeat v1 adds the regex
-        # subscription (not used yet); ConsumerGroupDescribe v1 is the newest generated.
+        # subscription (used when the pattern translates, see Consumer::Group::Re2Pattern); ConsumerGroupDescribe v1
+        # (member type) is the newest generated.
         "ConsumerGroupHeartbeat" => 1, "ConsumerGroupDescribe" => 1,
         # Delegation tokens (KIP-48): the newest generated version of each (Create v3 and Describe v3 add the
         # requester principal and the owner a token is created for).
@@ -51,15 +54,24 @@ module Async
     # The {api_key => (min..max)} table a broker reported in ApiVersions.
     class BrokerVersions
       # `label` (usually "host:port") only appears in error messages.
-      def initialize(ranges, label: "broker")
+      # `finalized_features` is {feature name => finalized max version level} (ApiVersions v3+), for example
+      # {"transaction.version" => 2}.
+      def initialize(ranges, label: "broker", finalized_features: {})
         @ranges = ranges.freeze
         @label = label
+        @finalized_features = finalized_features.freeze
       end
 
       def self.from_response(response, label: "broker")
         ranges = response.api_keys.to_h {|v| [v.api_key, (v.min_version..v.max_version)]}
-        new(ranges, label: label)
+        features = (response.finalized_features || []).to_h {|f| [f.name, f.max_version_level]}
+        new(ranges, label: label, finalized_features: features)
       end
+
+      attr_reader :finalized_features
+
+      # The finalized level of a cluster feature (0 when the broker reports none, e.g. before ApiVersions v3).
+      def feature_level(name) = @finalized_features.fetch(name, 0)
 
       def [](api_key) = @ranges[api_key]
       def supports?(api_key) = @ranges.key?(api_key)
