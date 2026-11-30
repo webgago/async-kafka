@@ -92,14 +92,14 @@ reason), `message`.
 | `uncompressed_bytes` | the producer's estimate of the records' size (an upper bound) |
 | `compression_ratio` | `bytes / uncompressed_bytes`; slightly pessimistic because the estimate is an upper bound; at 1.0 or above compression did not help |
 | `compression` | the codec (`:none`, `:gzip`, ...) |
-| `attempt` | 1 for the first try, 2 for the first retry, ... |
+| `attempt` | Produce requests that started writing this batch so far: 1 for the first try, 2 for the first retry, ... |
 | `acks` | the wire value: -1 (all), 1 or 0 |
 | `duration` | seconds the Produce request took |
 
 **`producer.delivery.async_kafka`**: the records of a batch were settled, whatever the reason (acknowledged,
 failed, expired by `delivery_timeout`, producer closed). Keys: `topic`, `partition`, `succeeded` and `failed` (record
 counts, one of them 0), `error` (class name or nil), `error_code` (the broker's code when the error has one),
-`attempts` (tries made).
+`attempts` (Produce requests that started writing the batch; 0 when it was settled before any was sent).
 
 **`producer.retry.async_kafka`**: a batch is going to be sent again. Keys: `topic`, `partition`, `node_id`, `attempt`
 (retries so far), `reason` (class name of the error that caused it), `error_code`, `backoff` (seconds until the
@@ -145,13 +145,14 @@ rebalance.
 | Key | Meaning |
 |---|---|
 | `group_id`, `member_id`, `leader` | the member |
+| `cooperative` | true when the member runs the cooperative protocol (incremental rebalance) |
 | `phase` | `:revoked` (the old partitions were given up, callback and commit done) or `:assigned` (joined and synced, the new assignment installed) |
 | `reason` | `:initial`, `:rebalance` or `:lost` |
 | `generation` | the generation of the member at that moment (the old one for `:revoked`, the new one for `:assigned`) |
 | `revoked`, `assigned` | partitions given up (in `:revoked`), partitions received (in `:assigned`); the other is 0 |
 | `duration` | seconds since the rebalance began (so `:assigned` includes the time of `:revoked`) |
 
-A rebalance that fails midway sends `:revoked` only.
+A rebalance that fails midway sends `:revoked` only. With the cooperative protocol the partitions stay through the rebalance: `:revoked` is then sent with the count of partitions given up at the start (topics no longer subscribed, usually 0), another `:revoked` follows during the join when the new assignment takes partitions away, and `:assigned` reports the partitions now owned (`assigned`), not only the added ones.
 
 ### Processor
 

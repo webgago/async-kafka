@@ -188,6 +188,15 @@ module Async
         true
       end
 
+      # The cache ignores Metadata answers with an older leader epoch (KIP-320). Brokers that send no topic ids (Metadata
+      # below v10) cannot show that a topic was deleted and created again, which restarts its epochs: a client that keeps
+      # getting UNKNOWN_LEADER_EPOCH for the epoch the cache has calls this, and the next refresh of these topics is
+      # taken as it is, whatever its epochs.
+      def forget_leader_epochs(topics)
+        (@epoch_resets ||= Set.new).merge(topics.map(&:to_s))
+        nil
+      end
+
       # The brokers of the cached metadata (loaded on first use; never refreshed for being old).
       def brokers = (@metadata || metadata).brokers.values
       def topics = metadata.topics.values
@@ -273,6 +282,8 @@ module Async
         begin
           update = ClusterMetadata.from_response(fetch_metadata(topics), fetched_at: @clock.call)
           previous = @metadata
+          # a broker that lags behind must not take the cache back to an older leader (KIP-320)
+          update = update.without_epoch_regressions(previous, except: @epoch_resets)
           if topics.nil? || @metadata.nil?
             @metadata = update
             @full = topics.nil?
@@ -281,6 +292,7 @@ module Async
             @metadata = @metadata.merge_topics(update)
           end
           @refreshed_at = update.fetched_at
+          @epoch_resets = topics.nil? ? nil : @epoch_resets&.subtract(topics)
           drop_moved_brokers(previous, @metadata)
           completed = true
           flight.finish(value: @metadata)

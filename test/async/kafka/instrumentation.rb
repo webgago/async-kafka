@@ -279,6 +279,57 @@ describe "Async::Kafka instrumentation" do
     end
   end
 
+  describe "cooperative rebalancing" do
+    it "reports the partitions given up during the join and the partitions owned afterwards" do
+      log = InstrumentLog.new
+      gt_run do |broker, _coordinator, events|
+        c1 = gt_consumer(broker, "c1", partition_assignors: %i[cooperative_sticky], instrumentation: log)
+        gt_subscribe(c1, "c1", events)
+        expect(gt_stable(c1, count: 6)).to be == true
+        log.events.clear
+        c2 = gt_consumer(broker, "c2", partition_assignors: %i[cooperative_sticky])
+        gt_subscribe(c2, "c2", events)
+        expect(ct_until(8) do
+          [c1, c2].each {|c| c.poll(timeout: 0.01)}
+          [c1, c2].all? {|c| c.group_state == :stable} && c1.assignment.size == 3 && c2.assignment.size == 3
+        end).to be == true
+        phases = log.named(E::CONSUMER_REBALANCE)
+        expect(phases.map {|p| p[:cooperative]}.uniq).to be == [true]
+        expect(phases.select {|p| p[:phase] == :revoked}.sum {|p| p[:revoked]}).to be == 3
+        expect(phases.select {|p| p[:phase] == :assigned}.last[:assigned]).to be == 3
+        [c1, c2].each(&:close)
+      end
+    end
+  end
+
+  describe "commits and attempts" do
+    it "sends no commit event when nothing changed" do
+      log = InstrumentLog.new
+      gt_run do |broker, _coordinator, events|
+        gt_append(broker, "t", 0, %w[a])
+        consumer = gt_consumer(broker, "c1", instrumentation: log, enable_auto_commit: false)
+        gt_subscribe(consumer, "c1", events)
+        expect(ct_collect(consumer, 1).size).to be == 1
+        consumer.commit
+        expect(log.named(E::CONSUMER_COMMIT).size).to be == 1
+        consumer.commit
+        expect(log.named(E::CONSUMER_COMMIT).size).to be == 1
+        consumer.close
+      end
+    end
+
+    it "counts the Produce requests actually made as the attempts of a delivery" do
+      log = InstrumentLog.new
+      pt_run(topics: {"t" => 1}, idempotent: false, instrumentation: log, retries: 0, **INSTRUMENT_TINY) do |producer, broker|
+        failures = [FakeBroker::Fail.new({["t", 0] => 7})]
+        broker.produce_hook = ->(_call) {failures.shift}
+        expect(pt_outcome {producer.produce_sync("t", "x" * 100, partition: 0, timeout: 3)}).to be_a(StandardError)
+        failed = log.named(E::PRODUCER_DELIVERY).find {|d| d[:failed] == 1}
+        expect(failed[:attempts]).to be == 1
+      end
+    end
+  end
+
   describe "processor" do
     it "reports handler durations with their outcome and the queue depth" do
       log = InstrumentLog.new

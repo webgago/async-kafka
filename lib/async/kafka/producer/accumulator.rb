@@ -291,6 +291,14 @@ module Async
           @inflight_batches -= 1
         end
 
+        # Whether a batch of the same partition that precedes `batch` in send order and carries a sequence is still
+        # unacknowledged (in flight or waiting for a resend). The broker then may simply not have seen it yet.
+        def earlier_unacknowledged?(batch)
+          queue = queue_of(batch)
+          queue.inflight.any? {|other| !other.equal?(batch) && other.serial < batch.serial && other.sequenced?} ||
+            queue.ready.any? {|other| other.serial < batch.serial && other.sequenced?}
+        end
+
         # Puts a not-yet-delivered batch back in send order (ahead of newer batches).
         def requeue(batch)
           queue = queue_of(batch)
@@ -320,7 +328,7 @@ module Async
           else
             halves.each(&:drop_encoding!)
           end
-          halves.each {|part| part.written = false}
+          halves.each {|part| part.written = part.written_before = false}
           index = queue.ready.index {|other| other.serial > batch.serial} || queue.ready.size
           queue.ready.insert(index, *halves)
           rekey(queue)
@@ -445,7 +453,7 @@ module Async
           @instrumenter.call(Instrumentation::Events::PRODUCER_DELIVERY, {
             topic: batch.topic, partition: batch.partition, succeeded: error ? 0 : count, failed: error ? count : 0,
             error: error&.class&.name, error_code: error.respond_to?(:code) ? error.code : nil,
-            attempts: batch.attempts + 1
+            attempts: batch.sends
           })
         end
         private :instrument_delivery

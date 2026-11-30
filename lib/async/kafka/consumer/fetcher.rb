@@ -579,6 +579,20 @@ module Async
           if from_replica?(state, node_id) && error.is_a?(Error) && error.transient?
             return back_to_leader(state, "the replica failed (#{error.class}: #{error.message})")
           end
+          # KIP-320: UNKNOWN_LEADER_EPOCH says the broker is behind our (newer) metadata: more metadata cannot help, so
+          # the same leader is asked again after the backoff (the Java client does the same). FENCED_LEADER_EPOCH, the
+          # opposite, falls through: our metadata is the old one and must be refreshed. A broker that stays behind (or
+          # a topic that was created again and whose epochs started over) is given a few tries before the partition is
+          # rerouted from fresh metadata like every other stale-leader error.
+          if unknown_leader_epoch?(error) && state.error_count < UNKNOWN_EPOCH_TRIES
+            state.error_count += 1
+            state.backoff_until = clock + backoff(state)
+            @logger.debug(self, "#{state}: #{error.message}; retrying the same leader")
+            @wakeup.set
+            return
+          end
+          # still UNKNOWN_LEADER_EPOCH after the tries: the cached epoch may be a deleted topic's (no topic ids to tell)
+          @cluster.forget_leader_epochs([state.topic]) if unknown_leader_epoch?(error)
           state.error_count += 1
           state.backoff_until = clock + backoff(state)
           if error.is_a?(Error) && error.transient?
@@ -588,6 +602,12 @@ module Async
             state.error = error
             @events.notify
           end
+        end
+
+        UNKNOWN_EPOCH_TRIES = 3
+
+        def unknown_leader_epoch?(error)
+          error.is_a?(KafkaError) && error.code == Errors::Code::UNKNOWN_LEADER_EPOCH
         end
 
         # The partition lost its leader: route it again once metadata at least as new as the failed request is
@@ -693,6 +713,9 @@ module Async
 
         def epoch_advanced?(previous, epoch) = previous && previous >= 0 && epoch && epoch > previous
 
+        # The metadata's epoch for a different leader counts as newer when either epoch is unknown (old brokers).
+        def newer_epoch?(known, epoch) = known.nil? || known.negative? || epoch.nil? || epoch.negative? || epoch > known
+
         # A routed partition whose leader epoch went up in the metadata (the same broker, a new epoch: a restart or a
         # leader that came back): the log may have been truncated, so the position is validated (KIP-320) before
         # fetching goes on. A partition that moved to another broker is rerouted by the failure of its next request
@@ -704,9 +727,17 @@ module Async
             next unless state.leader
             info = snapshot.topics[state.topic]
             part = info && info.error_code.zero? ? info.partition(state.partition) : nil
-            next unless part && part.leader == state.leader && epoch_advanced?(state.leader_epoch, part.leader_epoch)
-            state.leader_epoch = part.leader_epoch
-            state.await_validation
+            next unless part&.leader?
+            if part.leader == state.leader
+              next unless epoch_advanced?(state.leader_epoch, part.leader_epoch)
+              state.leader_epoch = part.leader_epoch
+              state.await_validation
+            elsif snapshot.brokers.key?(part.leader) && newer_epoch?(state.leader_epoch, part.leader_epoch)
+              # Another broker leads it now (a refresh by another client, or a KIP-951 hint): stop fetching from the old
+              # one at once instead of when it next fails. `route` follows and validates the position.
+              state.leader = nil
+              state.invalidate!
+            end
           end
         end
 

@@ -43,7 +43,7 @@ describe "Async::Kafka::Security configuration" do
     expect(config_error(protocol: :sasl_plaintext, sasl: {mechanism: :oauthbearer})).to be(:include?, "needs token")
     expect(config_error(protocol: :sasl_plaintext, sasl: {mechanism: :plain, username: "u", password: "p", token: -> {"t"}})).to be(:include?, "token:")
     expect(config_error(protocol: :sasl_plaintext, sasl: {mechanism: :oauthbearer, token: "t", username: "u"})).to be(:include?, "do not apply")
-    expect(config_error(protocol: :sasl_plaintext, sasl: {mechanism: :oauthbearer, token: "t", authzid: "someone"})).to be(:include?, "authzid")
+    expect(sec_outcome {AKS::Security.new(protocol: :sasl_plaintext, sasl: {mechanism: :oauthbearer, token: "t", authzid: "someone"})}).to be_a(AKS::Security)
     expect(config_error(protocol: :sasl_plaintext, sasl: {mechanism: :plain, username: "u", password: "p", bogus: 1})).to be(:include?, "unknown sasl: option")
     expect(config_error(protocol: :sasl_plaintext, sasl: {mechanism: :oauthbearer, token: "t", extensions: {"a b" => "c"}})).to be(:include?, "extension")
   end

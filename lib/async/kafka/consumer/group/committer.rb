@@ -78,7 +78,7 @@ module Async
           # CommitFailedError; anything else raises the broker's error.
           def commit(offsets, timeout: @settings.api_timeout)
             instrumenter = @instrumenter
-            return perform_commit(offsets, timeout) unless instrumenter
+            return perform_commit(offsets, timeout) if instrumenter.nil? || changed(offsets).empty? # (nothing to store: no request, no event)
             started = @settings.clock.call
             stored = nil
             failure = nil

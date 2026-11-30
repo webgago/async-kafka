@@ -24,7 +24,7 @@ module Async
         STALE_METADATA_CODES = [
           Code::UNKNOWN_TOPIC_OR_PARTITION, Code::LEADER_NOT_AVAILABLE, Code::NOT_LEADER_OR_FOLLOWER,
           Code::BROKER_NOT_AVAILABLE, Code::REPLICA_NOT_AVAILABLE, Code::FENCED_LEADER_EPOCH,
-          Code::UNKNOWN_LEADER_EPOCH, Code::UNKNOWN_TOPIC_ID
+          Code::UNKNOWN_LEADER_EPOCH, Code::UNKNOWN_TOPIC_ID, Code::KAFKA_STORAGE_ERROR
         ].freeze
         # Retriable errors the broker answers after it may already have appended the batch, so resending without
         # idempotence can duplicate it.
@@ -113,7 +113,7 @@ module Async
           request = build_request(batches)
           started = @runtime.instrumenter && clock
           written = false # set once the connection starts writing the frame: from then on the broker may have it
-          on_write = -> {written = true; batches.each {|batch| batch.written = true}}
+          on_write = -> {written = true; batches.each {|batch| batch.written = true; batch.sends += 1}}
           if @config.acks.zero?
             within_delivery_budget(batches) do
               connection.request(request, version: version, response: false, on_write: on_write)
@@ -153,7 +153,7 @@ module Async
             @runtime.instrumenter.call(Instrumentation::Events::PRODUCER_BATCH_SENT, {
               topic: batch.topic, partition: batch.partition, node_id: node_id, records: batch.size, bytes: bytes,
               uncompressed_bytes: batch.bytes, compression_ratio: bytes.fdiv(batch.bytes),
-              compression: @config.compression, attempt: batch.attempts + 1, acks: @config.acks, duration: duration
+              compression: @config.compression, attempt: batch.sends, acks: @config.acks, duration: duration
             })
           end
         end
@@ -260,13 +260,7 @@ module Async
           if RESET_CODES.include?(code) && idempotent?
             reset_and_retry(batch, error)
           elsif code == OUT_OF_ORDER_SEQUENCE_NUMBER && idempotent?
-            # An earlier batch of this partition has not been acknowledged yet (it failed or is being resent):
-            # ours simply arrived too early. Otherwise the broker disagrees with us about the sequence.
-            if batch.base_sequence == queue.acked_sequence
-              reset_and_retry(batch, error)
-            else
-              retry_or_fail(batch, error)
-            end
+            out_of_order(batch, error, queue)
           elsif code == MESSAGE_TOO_LARGE && @accumulator.split_rejected(batch)
             @context.wake.call # the halves are sent as soon as the sender looks again
           elsif AMBIGUOUS_CODES.include?(code) && !idempotent? && !@config.retry_ambiguous
@@ -279,6 +273,35 @@ module Async
         end
 
         def idempotent? = @idempotence.enabled?
+
+        # OUT_OF_ORDER_SEQUENCE_NUMBER for an idempotent batch: the broker expects another sequence than the batch has.
+        #
+        # * An earlier batch of the partition is still unacknowledged (failed, or being resent) and the batch is not
+        #   the next one we expect to be stored: it simply arrived too early. Retried unchanged; the earlier batch's
+        #   own outcome (acknowledged, or an error that renews the producer state) settles it.
+        # * Otherwise nothing can explain the difference (the batch is the next one we expect, or it is behind or
+        #   ahead of what we think the broker holds with nothing in front of it): the sequence state of this partition
+        #   is lost, and resending the same bytes can only repeat the answer until delivery_timeout, with every later
+        #   batch of the partition queued behind it. The producer epoch is bumped (KIP-360): all partitions restart
+        #   at sequence 0 and every batch still queued is resent in its old order under the new epoch.
+        #
+        # Which records are resent. The answer says this attempt was rejected before anything was appended. So a
+        # batch that was never written by an earlier attempt is certainly not stored and is resent with its new
+        # sequence. A batch an earlier attempt had started to write may be stored already (its answer was lost, and
+        # the broker's duplicate window no longer remembers it): it is failed with the broker's error instead of being
+        # resent, because resending could store it twice. Other batches keep the rule of every producer id renewal:
+        # resent in order, a batch whose earlier attempt's outcome is unknown can be stored a second time.
+        # A broker without InitProducerId v3 cannot bump: the producer id is renewed instead (as it always was for
+        # the next-batch case) and the same batch rule applies.
+        def out_of_order(batch, error, queue)
+          next_expected = batch.base_sequence == queue.acked_sequence
+          return retry_or_fail(batch, error) if !next_expected && @accumulator.earlier_unacknowledged?(batch)
+          @idempotence.bump_epoch!(error) # first: failing the batch below must not count as a reset of its own
+          return retry_or_fail(batch, error) unless batch.written_before
+          @accumulator.inflight_done(batch)
+          @accumulator.settle_batch(batch, error: error)
+          @context.wake.call
+        end
 
         # KIP-951 (Produce v10+): NOT_LEADER_OR_FOLLOWER may carry the new leader and its epoch, and the endpoints of
         # brokers we may not know. When that is newer than the cached leader the cache is updated at once and the
@@ -343,6 +366,7 @@ module Async
         def retry_or_fail(batch, error, refresh: false)
           batch.attempts += 1
           batch.last_error = error
+          batch.written_before = batch.written?
           if batch.attempts > @config.retries
             fail_batch(batch, error, applied: :unknown)
             return

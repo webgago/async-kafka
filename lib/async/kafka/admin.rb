@@ -25,7 +25,8 @@ module Async
     #
     # Like the other clients it must be used inside an Async reactor (`Sync { ... }`), and it closes the Cluster it
     # created itself (with `bootstrap_servers:`) but not one it was given (`cluster:`). Requests go to the cluster's
-    # controller; when a broker answers NOT_CONTROLLER the metadata is refreshed and the request sent once more.
+    # controller; when a broker answers NOT_CONTROLLER (or the controller cannot be reached) the metadata is refreshed and the
+    # request sent again, up to five attempts with a growing pause.
     # Group requests go to the group's coordinator (FindCoordinator, looked up again when it moves), `list_groups`
     # asks every broker.
     class Admin
@@ -588,6 +589,8 @@ module Async
         end
       end
 
+      CONTROLLER_ATTEMPTS = 5
+
       def with_controller
         attempts = 0
         begin
@@ -599,9 +602,12 @@ module Async
           raise Errors.exception_for(Errors::Code::NOT_CONTROLLER, "node #{node}") if
             results.any? {|r| r.error_code == Errors::Code::NOT_CONTROLLER}
           response
-        rescue Errors::NotController
-          retry if attempts < 2
-          raise
+        rescue Errors::NotController, ConnectionError => e
+          # A controller election takes longer than one metadata round: retry with a growing pause, and also when the
+          # controller could not be reached at all (nothing was sent, so resending is safe).
+          raise if attempts >= CONTROLLER_ATTEMPTS || e.is_a?(ConnectionError) && !e.safe_to_resend?
+          sleep([0.1 * (2**(attempts - 1)), 1.0].min)
+          retry
         end
       end
 
