@@ -108,16 +108,6 @@ synchronously and only then returns from the callback; on a lost partition it ca
   (which runs before fork).
 - Concurrency uses the job's existing `--jobs` semaphore as the backpressure limit.
 - `job_id` sets `client.id` and the static group instance id, so restarts keep their partitions.
-- `Terminate` and `Interrupt` trigger the shutdown above. A handler exception goes to the job's `rescue_from`: if
-  handled, the offset advances; if unhandled, the instance fails and the offset is not committed, so the message is
-  redelivered.
-
-## 5. async-runner integration (optional, `async/kafka/runner`)
-
-- Adds a `consume` helper to the runner script DSL. The consumer is created inside each instance, never in `setup`
-  (which runs before fork).
-- Concurrency uses the job's existing `--jobs` semaphore as the backpressure limit.
-- `job_id` sets `client.id` and the static group instance id, so restarts keep their partitions.
 - Signals reach the `run` block as `Async::Cancel`; `Terminate` and `Interrupt` trigger the shutdown above. A handler exception goes to the job's `rescue_from`: if
   handled, the offset advances; if unhandled, the instance fails and the offset is not committed, so the message is
   redelivered.
