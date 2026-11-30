@@ -10,7 +10,8 @@ module Async
       # assignment for it comes back from SyncGroup. Both are an int16 version followed by the generated
       # ConsumerProtocolSubscription / ConsumerProtocolAssignment body, like Kafka's ConsumerProtocol.java.
       #
-      # We write version 0 (eager rebalancing needs neither owned partitions nor a generation). Java members write
+      # We write version 0 (eager rebalancing needs neither owned partitions nor a generation), except for the sticky
+      # assignor, which writes version 2 with the owned partitions and the generation. Java members write
       # 1-3; decoding accepts any version, and one newer than we know is read as the newest we know (so do the
       # Java readers).
       module ConsumerProtocol
@@ -23,8 +24,14 @@ module Async
 
         module_function
 
-        def encode_subscription(topics, user_data: nil, version: 0)
-          body = SUBSCRIPTION.new(topics: topics.to_a, user_data: user_data)
+        # `owned_partitions` ([[topic, partition], ...] or TopicPartitions) and `generation_id` are only written from
+        # version 1 and 2 on; version 0 leaves them out.
+        def encode_subscription(topics, user_data: nil, version: 0, owned_partitions: [], generation_id: -1)
+          owned = owned_partitions.map(&:to_ary).group_by(&:first).map do |topic, tps|
+            SUBSCRIPTION::TopicPartition.new(topic: topic, partitions: tps.map(&:last))
+          end
+          body = SUBSCRIPTION.new(topics: topics.to_a, user_data: user_data, owned_partitions: owned,
+            generation_id: generation_id)
           [version].pack("s>") + body.encode(version)
         end
 

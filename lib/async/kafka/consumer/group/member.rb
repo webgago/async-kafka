@@ -110,6 +110,8 @@ module Async
             @generation = -1
             @leader = false
             @protocol_name = nil
+            @owned = []
+            @owned_generation = -1
             @topics = nil
             @callbacks = {}
             @rejoin_reason = nil
@@ -439,6 +441,8 @@ module Async
             @lost = false
             @member_id = ""
             @generation = -1
+            @owned = []
+            @owned_generation = -1
             @leader = false
           end
 
@@ -521,8 +525,12 @@ module Async
           end
 
           def protocols
-            blob = Protocol::ConsumerProtocol.encode_subscription(@topics)
-            @group.assignors.map {|a| JOIN::JoinGroupRequestProtocol.new(name: a.name, metadata: blob)}
+            plain = Protocol::ConsumerProtocol.encode_subscription(@topics)
+            @group.assignors.map do |a|
+              # An assignor that wants to know what this member owns (sticky) builds its own subscription.
+              blob = a.respond_to?(:subscription_metadata) ? a.subscription_metadata(@topics, owned: @owned, generation: @owned_generation) : plain
+              JOIN::JoinGroupRequestProtocol.new(name: a.name, metadata: blob)
+            end
           end
 
           def sync_group(join)
@@ -575,6 +583,8 @@ module Async
           def finish_join(sync)
             assignment = Protocol::ConsumerProtocol.decode_assignment(sync.assignment)
             partitions = assignment.partitions.map {|tp| TopicPartition.wrap(tp)}.uniq
+            @owned = partitions
+            @owned_generation = @generation
             start_heartbeat
             begin
               committed = @committer.fetch(partitions)

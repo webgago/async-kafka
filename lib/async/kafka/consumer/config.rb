@@ -102,7 +102,7 @@ module Async
           java: "max.poll.interval.ms", section: "Groups",
           doc: "seconds without any `poll` call after which the member leaves the group on its own (nil or false turns it off)",
           check: ->(name, value) {Validate.positive!(name, value) unless [:default, false, nil].include?(value)}
-        schema.option :partition_assignors, default: DEFAULT_ASSIGNORS, unit: ":range, :roundrobin or objects",
+        schema.option :partition_assignors, default: DEFAULT_ASSIGNORS, unit: ":range, :roundrobin, :sticky or objects",
           java: "partition.assignment.strategy", section: "Groups",
           doc: "in order of preference (see Consumer::Assignors)"
         schema.option :enable_auto_commit, default: true, check: Validate::BOOLEAN, unit: "true/false",
