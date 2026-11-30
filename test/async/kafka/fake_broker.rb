@@ -222,8 +222,13 @@ class FakeBroker
   # tls: a server-side OpenSSL::SSL::SSLContext (the listener speaks TLS); sasl: a FakeSasl (the listener demands
   # SASL authentication before any request but ApiVersions); max_frame: requests larger than this close the
   # connection, as a real broker's socket.request.max.bytes does.
+  # transaction_version: the finalized `transaction.version` the broker reports in ApiVersions v3+ (nil: it reports no
+  # features, like a broker before 3.3); 2 makes its transaction coordinator behave as transaction protocol v2
+  # (KIP-890 part 2) for the clients that speak it: Produce v12 and TxnOffsetCommit v5 add the partition / group
+  # themselves and EndTxn v5 bumps the epoch and answers with the new producer id and epoch.
   def initialize(node_id: 1, topics: {}, api_versions_max: 3, ranges: nil, directory: nil, tls: nil, sasl: nil,
-    max_frame: 100 * 1024 * 1024)
+    max_frame: 100 * 1024 * 1024, transaction_version: nil)
+    @transaction_version = transaction_version
     @node_id = node_id
     @directory = directory || Directory.new(topics)
     @directory.add(self)
@@ -440,7 +445,10 @@ class FakeBroker
       response = Messages::ApiVersionsResponse.new(error_code: 35, api_keys: entries.select {|e| e.api_key == 18})
       V0Reply.new(response)
     else
-      Messages::ApiVersionsResponse.new(error_code: 0, api_keys: entries)
+      features = @transaction_version ? [Messages::ApiVersionsResponse::FinalizedFeatureKey.new(name: "transaction.version",
+        max_version_level: @transaction_version, min_version_level: @transaction_version)] : []
+      Messages::ApiVersionsResponse.new(error_code: 0, api_keys: entries, finalized_features: features,
+        finalized_features_epoch: features.empty? ? -1 : 1)
     end
   end
 
@@ -764,10 +772,16 @@ class FakeBroker
       txn.groups << m.group_id unless txn.groups.include?(m.group_id)
       nil
     when 26
-      return 48 if txn.state != :ongoing
+      v2 = request.version >= 5
+      return 48 if txn.state != :ongoing && !(v2 && !m.committed) # an empty transaction can only be aborted, in v2
       @directory.finish_txn(txn, m.committed ? :commit : :abort)
+      txn.epoch += 1 if v2 # transaction protocol v2: every EndTxn bumps the epoch
       nil
     when 28
+      if request.version >= 5 # transaction protocol v2: the group is added by the commit itself
+        txn.state = :ongoing
+        txn.groups << m.group_id unless txn.groups.include?(m.group_id)
+      end
       return 48 unless txn.groups.include?(m.group_id)
       return 16 unless coordinates?(m.group_id)
       offsets = (txn.pending_offsets[m.group_id] ||= {})
@@ -786,7 +800,13 @@ class FakeBroker
           end)
       end)
     when 25 then Messages::AddOffsetsToTxnResponse.new(error_code: code)
-    when 26 then Messages::EndTxnResponse.new(error_code: code)
+    when 26
+      txn = @directory.transaction(message.transactional_id)
+      if request.version >= 5 && code.zero?
+        Messages::EndTxnResponse.new(error_code: 0, producer_id: txn.producer_id, producer_epoch: txn.epoch)
+      else
+        Messages::EndTxnResponse.new(error_code: code)
+      end
     when 28
       Messages::TxnOffsetCommitResponse.new(topics: message.topics.map do |t|
         Messages::TxnOffsetCommitResponse::TxnOffsetCommitResponseTopic.new(name: t.name, partitions: t.partitions.map do |p|
@@ -815,7 +835,7 @@ class FakeBroker
       responses = parts.map do |pc|
         code = codes[[pc.topic, pc.partition]]
         code ||= (@directory.leader(pc.topic, pc.partition) == @node_id ? nil : 6)
-        code ||= produce_transaction_check(txn, pc) if message.transactional_id
+        code ||= produce_transaction_check(txn, pc, implicit_add: request.version >= 12) if message.transactional_id
         base = -1
         unless code
           size = @directory.records(pc.topic, pc.partition).size
@@ -843,11 +863,18 @@ class FakeBroker
   end
 
   # A transactional Produce is accepted for the current producer epoch and a partition that is in the open transaction.
-  def produce_transaction_check(txn, part)
+  # Produce v12 is transaction protocol v2: the partition is added to the transaction by the Produce itself.
+  def produce_transaction_check(txn, part, implicit_add: false)
     return 105 if txn.nil?
     batch = part.batches.first
     return 49 if batch && batch.producer_id != txn.producer_id
     return 47 if batch && batch.producer_epoch < txn.epoch
+    if implicit_add
+      return 35 unless @transaction_version.to_i >= 2 # UNSUPPORTED_VERSION: Produce v12 in a transaction needs v2
+      txn.state = :ongoing
+      key = [part.topic, part.partition]
+      txn.partitions << key unless txn.partitions.include?(key)
+    end
     return 48 unless txn.partitions.include?([part.topic, part.partition])
     nil
   end

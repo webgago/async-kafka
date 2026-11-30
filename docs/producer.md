@@ -182,7 +182,7 @@ bumps its epoch (KIP-360), the same way it renews the producer id after `UNKNOWN
 
 A producer with a `transactional_id:` writes to several partitions and topics atomically: the records of a transaction
 become visible to `isolation_level: :read_committed` consumers all at once when it commits, and never when it aborts.
-This is the Java client's transactional producer (transaction protocol v1). It implies idempotence, so `idempotent: false`,
+This is the Java client's transactional producer, speaking transaction protocol v2 when the broker has it and v1 otherwise (see [Transaction protocol](#transaction-protocol)). It implies idempotence, so `idempotent: false`,
 `acks:` other than `:all`, `retries: 0` and `max_in_flight` above 5 raise `ConfigError`.
 
 ```ruby
@@ -203,13 +203,15 @@ transaction: `produce` outside one raises `StateError`. `transaction_state` tell
 - **`init_transactions`** asks the transaction coordinator (found with FindCoordinator, key type 1) for a producer id. That
   fences every older producer with the same `transactional_id` and aborts the transaction it left open. Give every
   producer instance its own stable id; two live producers with one id fence each other.
-- **Partitions** are registered with the coordinator (AddPartitionsToTxn, one batched request for all the partitions that
-  records went to) before the first record is sent to them. This happens in the background; `produce` does not wait for it.
+- **Partitions** are registered with the coordinator before the first record is sent to them: in protocol v1 with
+  AddPartitionsToTxn (one batched request for all the partitions that records went to, in the background; `produce` does
+  not wait for it), in protocol v2 by the Produce request itself.
 - **`commit_transaction`** flushes the buffer, waits for every record, then ends the transaction (EndTxn). If a record
   failed it raises `TransactionAbortableError` and commits nothing. A transaction that wrote nothing sends no EndTxn.
 - **`abort_transaction`** fails the records that were not sent yet with `TransactionAbortedError`, waits for the ones in
-  flight and ends the transaction. When the sequence numbers of the producer are unclear afterwards (an unknown outcome, a
-  forgotten producer id) it bumps the producer epoch with a new InitProducerId (KIP-360).
+  flight and ends the transaction. In protocol v1, when the sequence numbers of the producer are unclear afterwards (an
+  unknown outcome, a forgotten producer id) it bumps the producer epoch with a new InitProducerId (KIP-360); in protocol v2
+  every EndTxn bumps the epoch anyway.
 - **`timeout:`** on `init_transactions`, `commit_transaction`, `abort_transaction` and `send_offsets_to_transaction` bounds
   the call (seconds, default none). `WaitTimeoutError` leaves the state as it was (`:initializing`, `:committing`,
   `:aborting`): call again to finish. `CONCURRENT_TRANSACTIONS`, a moved coordinator and the other retriable answers are
@@ -261,8 +263,30 @@ abortable: `producer.transaction` aborts it and raises. The consumer's position 
 after an abort seek each assigned partition back to its committed offset (`consumer.committed`, `consumer.seek`) before
 polling again, as in Java; the loop above leaves that out for brevity.
 
-Not implemented: transaction protocol v2 (KIP-890 part 2, brokers 4.0+ with `transaction.version=2`), which bumps the epoch on
-every transaction. This producer uses protocol v1, which every broker from 0.11 on speaks.
+### Transaction protocol
+
+`init_transactions` picks the protocol, once per producer: **v2** (KIP-890 part 2) when the cluster finalized the feature
+`transaction.version` at 2 or higher (reported in ApiVersions) and the transaction coordinator offers EndTxn v5 and
+TxnOffsetCommit v5; **v1** otherwise, which every broker from 0.11 on speaks. A broker that reports no features, or
+`transaction.version` 0 or 1, gets v1 unchanged. Kafka 4.0.0 finalizes `transaction.version=2` for a cluster formatted with
+the defaults (the `apache/kafka:4.0.0` image does; `kafka-features.sh describe` shows `transaction.version` at level 2).
+
+| | v1 | v2 |
+|---|---|---|
+| partitions | AddPartitionsToTxn, then Produce v11 | none: Produce v12 adds the partition at the broker |
+| offsets | AddOffsetsToTxn, then TxnOffsetCommit v4 | TxnOffsetCommit v5 only |
+| end | EndTxn v4 | EndTxn v5: the epoch is bumped by every EndTxn and the answer carries the new producer id and epoch |
+| after an abort that lost sequence state | InitProducerId with the old id and epoch (KIP-360) | nothing extra: the EndTxn bump covers it |
+
+In v2 the producer's epoch therefore grows by one per transaction that wrote something (a transaction that wrote nothing
+sends no EndTxn), the sequence numbers start again at 0 in each transaction, and a new producer id arrives when the epoch
+runs out. Fencing works as before (`ProducerFencedError`). Only a transactional producer uses Produce v12; everything else
+stays at v11.
+
+The protocol is decided once, in `init_transactions`. If the cluster's `transaction.version` is raised or lowered while the
+producer runs, the producer keeps using the protocol it started with until it is closed and a new one initialised (the Java
+client re-checks on every transaction and bumps the epoch when it upgrades; this one does not). Raising the feature while
+a producer is running is therefore only safe with a restart of the producers.
 
 ## Buffer and backpressure
 

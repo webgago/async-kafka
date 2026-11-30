@@ -102,9 +102,15 @@ module Async
 
           # The version the coordinator's broker speaks for `request_class`. The checkout (dial, ApiVersions) is
           # bounded by `budget` seconds when given.
-          def version_for(request_class, budget: nil)
+          def version_for(request_class, budget: nil, cap: nil)
             Deadline.within(budget, "negotiating the version with the coordinator of #{@what} " \
-              "exceeded #{budget}s") {connection.version_for(request_class)}
+              "exceeded #{budget}s") {connection.version_for(request_class, cap: cap)}
+          end
+
+          # The BrokerVersions (API ranges and finalized features) of the coordinator's broker.
+          def broker_versions(budget: nil)
+            Deadline.within(budget, "negotiating the version with the coordinator of #{@what} " \
+              "exceeded #{budget}s") {connection.broker_versions}
           end
 
           # Sends `message` to the coordinator (which must be known). Transport failures forget the coordinator.

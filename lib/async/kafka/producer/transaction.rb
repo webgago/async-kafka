@@ -14,8 +14,7 @@ require_relative "../consumer/group/coordinator"
 module Async
   module Kafka
     class Producer
-      # The transaction side of a producer with a `transactional_id` (Java's TransactionManager, transaction protocol
-      # v1): the state machine, the transaction coordinator, the partitions of the open transaction and the requests
+      # The transaction side of a producer with a `transactional_id` (Java's TransactionManager): the state machine, the transaction coordinator, the partitions of the open transaction and the requests
       # InitProducerId, AddPartitionsToTxn, AddOffsetsToTxn, TxnOffsetCommit and EndTxn.
       #
       #   uninitialized -> initializing -> ready -> in_transaction -> committing -> ready
@@ -27,6 +26,14 @@ module Async
       # AddPartitionsToTxn runs in a fiber of its own (`start`, called by the dispatcher) because it is triggered by
       # `produce`: the partitions that records went to since the last request are registered in one batched request,
       # and the Sender holds a partition's batches back (`partition_ready?`) until the broker has confirmed it.
+      #
+      # Two protocols (`protocol_v2?`, fixed by `init_transactions`): v1 as described above, and v2 (KIP-890 part 2),
+      # used when the coordinator's finalized `transaction.version` is 2 or more and its API ranges allow EndTxn v5
+      # and TxnOffsetCommit v5. In v2 the client sends no AddPartitionsToTxn and no AddOffsetsToTxn: a partition is
+      # usable as soon as a record goes to it (the broker adds it when the Produce v12 arrives), TxnOffsetCommit v5
+      # also registers the group, and every EndTxn bumps the epoch (the answer carries the new producer id and
+      # epoch, which restart the sequence numbers). That bump also covers what v1 needs InitProducerId for after an
+      # abort. A broker that does not finalize transaction.version 2 is spoken to in v1 unchanged.
       #
       # Errors are sorted the way Java does: an answer that proves another producer took over the transactional id
       # (PRODUCER_FENCED, INVALID_PRODUCER_EPOCH), an authorization failure of the transactional id or cluster, or any
@@ -58,6 +65,8 @@ module Async
         CoordinatorSettings = Struct.new(:logger, :retry_backoff, :retry_backoff_max, :clock, :random)
         private_constant :CoordinatorSettings
 
+        TRANSACTION_VERSION_FEATURE = "transaction.version"
+
         INIT = Protocol::Messages::InitProducerIdRequest
         ADD_PARTITIONS = Protocol::Messages::AddPartitionsToTxnRequest
         ADD_OFFSETS = Protocol::Messages::AddOffsetsToTxnRequest
@@ -73,6 +82,7 @@ module Async
           @error = nil
           @abortable = nil
           @needs_epoch_bump = false
+          @v2 = false
           @partitions = Set.new     # confirmed by the broker: the Sender may send to them
           @new_partitions = {}      # waiting to be registered (an ordered set)
           @adding = []              # in the request that is being sent
@@ -105,6 +115,9 @@ module Async
         def partitions = @partitions.to_a
         def epoch_bump_needed? = @needs_epoch_bump
 
+        # Whether this producer runs transaction protocol v2 (known after init_transactions).
+        def protocol_v2? = @v2
+
         # ---- the user's calls ----
 
         # Gets the producer id and epoch for the transactional id from the transaction coordinator, which also
@@ -119,6 +132,7 @@ module Async
           deadline = deadline_for(timeout)
           response = guarded {init_producer_id(deadline, bump: false)}
           install(response)
+          @v2 = detect_protocol_v2(deadline)
           transition!(:ready)
           self
         end
@@ -182,7 +196,11 @@ module Async
           return self if offsets.empty?
           deadline = deadline_for(timeout)
           guarded(abortable: true) do
-            add_offsets(group_metadata.group_id, deadline)
+            if @v2
+              @offsets_added = true # TxnOffsetCommit v5 starts the transaction at the coordinator itself
+            else
+              add_offsets(group_metadata.group_id, deadline)
+            end
             commit_offsets(offsets, group_metadata, deadline)
           end
           self
@@ -202,6 +220,10 @@ module Async
         # A record went to the partition: it has to be registered with the coordinator before anything is sent to it.
         def add_partition(topic, partition)
           key = [topic, partition]
+          if @v2 # the broker adds the partition when the Produce v12 reaches it
+            @partitions << key
+            return @wake.call
+          end
           return if @partitions.include?(key) || @new_partitions.key?(key) || @adding.include?(key)
           @new_partitions[key] = true
           @wake.call
@@ -355,11 +377,12 @@ module Async
         # Sends the message `build` makes to `coordinator` until it is answered without a retriable error. `code_of`
         # extracts the first error code of the answer (0: none). Transport failures and retriable answers are retried
         # (a moved coordinator is looked up again) until `deadline`; any other error answer is raised as a KafkaError.
-        def exchange(coordinator, deadline, what, code_of:, &build)
+        def exchange(coordinator, deadline, what, code_of:, version: nil, &build)
           Retry.until_deadline(deadline, backoff: @config.backoff, classify: Retry::TRANSIENT, clock: @config.clock,
             timeout: ->(last) {timeout_error(what, last)}) do
             coordinator.ensure!(deadline: remaining(deadline))
-            response = coordinator.request(build.call, timeout: @config.request_timeout, budget: remaining(deadline))
+            response = coordinator.request(build.call, timeout: @config.request_timeout, budget: remaining(deadline),
+              version: version && version.call(coordinator, remaining(deadline)))
             code = code_of.call(response)
             unless code.zero?
               coordinator.error_seen(code)
@@ -369,8 +392,35 @@ module Async
           end
         end
 
-        def txn_exchange(deadline, what, code_of: ->(response) {response.error_code}, &build)
-          exchange(@coordinator, deadline, what, code_of: code_of, &build)
+        def txn_exchange(deadline, what, code_of: ->(response) {response.error_code}, version: nil, &build)
+          exchange(@coordinator, deadline, what, code_of: code_of, version: version, &build)
+        end
+
+        PROTOCOL_V2_MIN = 5 # EndTxn and TxnOffsetCommit, the versions of transaction protocol v2
+        private_constant :PROTOCOL_V2_MIN
+
+        # The version to speak: v1 caps EndTxn and TxnOffsetCommit at 4, v2 needs 5 or more.
+        def protocol_version(request_class)
+          lambda do |coordinator, budget|
+            if @v2
+              version = coordinator.version_for(request_class, budget: budget)
+              return version if version >= PROTOCOL_V2_MIN
+              raise UnsupportedVersionError, "transaction protocol v2 needs #{request_class.name.split("::").last} " \
+                "v#{PROTOCOL_V2_MIN} (negotiated v#{version})"
+            end
+            coordinator.version_for(request_class, budget: budget, cap: PROTOCOL_V2_MIN - 1)
+          end
+        end
+
+        # Transaction protocol v2 is used when the coordinator's cluster finalized transaction.version 2 (or more) and
+        # the broker speaks the v2 versions of EndTxn and TxnOffsetCommit (and this client may).
+        def detect_protocol_v2(deadline)
+          versions = @coordinator.broker_versions(budget: remaining(deadline))
+          return false if versions.feature_level(TRANSACTION_VERSION_FEATURE) < 2
+          [END_TXN, TXN_OFFSET_COMMIT].all? do |request_class|
+            broker = versions[request_class::API_KEY]
+            broker && [broker.end, ClientVersions.range(request_class::API_KEY).end].min >= PROTOCOL_V2_MIN
+          end
         end
 
         def init_producer_id(deadline, bump:)
@@ -481,7 +531,8 @@ module Async
             group_id: metadata.group_id, settings: @settings))
           pending = offsets
           until pending.empty?
-            response = exchange(coordinator, deadline, "TxnOffsetCommit", code_of: ->(_) {0}) {txn_offset_commit(pending, metadata)}
+            response = exchange(coordinator, deadline, "TxnOffsetCommit", code_of: ->(_) {0},
+              version: protocol_version(TXN_OFFSET_COMMIT)) {txn_offset_commit(pending, metadata)}
             failed = {}
             error = nil
             response.topics.each do |topic|
@@ -532,10 +583,13 @@ module Async
         # the epoch after an abort that left sequence numbers unclear, and returns to :ready.
         def end_transaction(commit, deadline)
           if !@partitions.empty? || @offsets_added
-            txn_exchange(deadline, commit ? "EndTxn (commit)" : "EndTxn (abort)") do
+            response = txn_exchange(deadline, commit ? "EndTxn (commit)" : "EndTxn (abort)",
+              version: protocol_version(END_TXN)) do
               END_TXN.new(transactional_id: @transactional_id, producer_id: @idempotence.id,
                 producer_epoch: @idempotence.epoch, committed: commit)
             end
+            # v2: the coordinator bumped the epoch (a new producer id when it ran out); the sequences start again
+            install(response) if @v2 && response.producer_id != -1
           end
           if !commit && @needs_epoch_bump
             install(init_producer_id(deadline, bump: true))
