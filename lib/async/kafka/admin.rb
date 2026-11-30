@@ -1077,7 +1077,9 @@ module Async
         clock = @cluster.runtime.clock
         deadline = clock.call + @metadata_wait
         backoff = Retry::Backoff.new(initial: 0.1, maximum: 1.0)
-        classify = ->(error, _attempt) {error.is_a?(ConnectionError) || error.is_a?(NoBrokerAvailableError) ? :retry : :raise}
+        classify = lambda do |error, _attempt|
+          (error.is_a?(ConnectionError) && !error.is_a?(SecurityProtocolMismatchError)) || error.is_a?(NoBrokerAvailableError) ? :retry : :raise
+        end
         Retry.until_deadline(deadline, backoff: backoff, classify: classify, clock: clock,
           timeout: ->(last_error) {last_error || Deadline::Exceeded.new("topic #{name.inspect} did not show up in the metadata within #{@metadata_wait}s")}) do
           info = @cluster.refresh_metadata!(topics: [name], force: true).topics[name]

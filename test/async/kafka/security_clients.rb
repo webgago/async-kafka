@@ -13,8 +13,13 @@ describe "Async::Kafka clients over TLS and SASL" do
     options
   end
 
-  def secured_run(topics: {"t" => 3}, lifetime_ms: 0, &block)
-    sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: lifetime_ms, enforce_expiry: lifetime_ms.positive?)
+  # `expiry_grace_ms`: the fake judges a request when it processes it, on the reactor the client shares. The client
+  # re-authenticates at 85-95% of the lifetime, leaving 15-45 ms of a 300 ms lifetime, which one stalled reactor turn on a
+  # loaded runner overruns (B-52). 200 ms stays far below the 1.2 s the test runs: a client that stopped re-authenticating
+  # is still cut off.
+  def secured_run(topics: {"t" => 3}, lifetime_ms: 0, expiry_grace_ms: 200, &block)
+    sasl = FakeSasl.new(users: sec_users, session_lifetime_ms: lifetime_ms, enforce_expiry: lifetime_ms.positive?,
+      expiry_grace_ms: expiry_grace_ms)
     FakeBroker.run(topics: topics, tls: TestPki.server_context, sasl: sasl) do |broker, task|
       block.call(broker, task, sasl)
     end

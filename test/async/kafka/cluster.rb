@@ -675,4 +675,29 @@ describe "Async::Kafka::Cluster" do
       expect(broker.open_connections).to be == 0
     end
   end
+
+  it "hands the host name to the socket factory on every dial and keeps no address, so a broker that moved is found again" do
+    FakeBroker.run(topics: {"t" => 1}) do |old_broker|
+      FakeBroker.run(topics: {"t" => 1}) do |new_broker|
+        resolves_to = old_broker # what the name "kafka.internal" points at now, like DNS after a pod moved
+        dialled = []
+        factory = lambda do |host, _port, connect_timeout:|
+          dialled << host
+          ip, port = resolves_to.address.split(":")
+          AKCL::Connection::DEFAULT_SOCKET_FACTORY.call(ip, port.to_i, connect_timeout: connect_timeout)
+        end
+        cluster = AKCL::Cluster.new(bootstrap_servers: ["kafka.internal:9092"], socket_factory: factory)
+        cluster.refresh_metadata!(force: true)
+        expect(old_broker.requests_for(3).size).to be == 1
+        old_broker.stop
+        resolves_to = new_broker
+        cluster.refresh_metadata!(force: true)
+        expect(new_broker.requests_for(3).size).to be == 1
+        # Both dials went through the factory with the name as it was given (the bootstrap one) and as the broker advertised
+        # it (the fake advertises 127.0.0.1): no resolved address is remembered or substituted.
+        expect(dialled).to be == ["kafka.internal", "127.0.0.1"]
+        cluster.close
+      end
+    end
+  end
 end

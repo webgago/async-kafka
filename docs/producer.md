@@ -322,6 +322,52 @@ If the creating task is stopped or ends without `close`, the producer notices wi
 (default 1), shuts down its fibers and sockets and fails what is pending with `ProducerClosedError`.
 [Consumer groups](consumer-groups.md#abrupt-death) explains why.
 
+## Signals and process death
+
+What happens to records when the process around the producer is signalled or killed. Every statement here is tested
+with child processes (`test/integration/process_kills.rb`, see [TESTING.md](TESTING.md)).
+
+**SIGTERM and SIGINT with a handler.** Ruby's default SIGTERM raises `SignalException` in the main thread, and the
+default SIGINT raises `Interrupt`; the Async reactor shuts down while that exception unwinds, and a producer cannot flush
+from inside a reactor that is going down. A bare `Producer.new` loses its buffered records on either signal.
+`Producer.open` loses them on SIGTERM too and flushes on SIGINT, which is luck, not a contract. To flush on a signal, trap it,
+leave your loop and call `close` yourself:
+
+```ruby
+stop = false
+%w[TERM INT].each {|name| trap(name) { stop = true }} # a trap handler may only set a flag
+Sync do
+  producer = Async::Kafka::Producer.new(bootstrap_servers: "localhost:9092", acks: :all)
+  until stop
+    producer.produce("events", next_event) # whatever produce accepted before the signal is delivered
+  end
+  producer.close(timeout: 10) # flushes: every accepted record is acknowledged or failed with its error
+end
+```
+
+Tested: 200 records buffered behind a 30 s `linger:` are all delivered in a few milliseconds after the signal;
+`close` is bounded by `timeout:` (the records still in flight then fail with `ProducerClosedError`). The same
+works with `trap(...) { Thread.main.raise(Interrupt) }` around `Producer.open`, as in `examples/consume_standalone.rb`,
+only for a consumer: for a producer prefer the flag, so that `close` is called from your own code.
+
+**SIGKILL (or a crash) of an idempotent producer.** A record that was acknowledged (its delivery callback or `wait`
+reported an offset) is in the log, at that offset, exactly once. The records of one producer session that reached the
+log are a gap-free prefix of what it sent, per partition: a record is never written without its predecessors (sequence
+numbers), so the unacknowledged tail may be missing entirely or partly present, but never has holes, and nothing is written
+twice by that session. Idempotence does not span a restart: the new process gets a new producer id, so if it resends
+the records it never saw acknowledged, those the dead process had already written are in the log twice. Deduplicate on
+the consumer side (a key or id in the record) when that matters, or use transactions.
+
+**SIGKILL of a transactional producer.** Records of an open transaction are in the log but never visible to
+`isolation_level: :read_committed` consumers, and they hold back the last stable offset of their partitions until the
+transaction ends. The next process that calls `init_transactions` with the same `transactional_id` aborts the open
+transaction at once (tested: about a second, not `transaction_timeout`) and fences the old producer; a still-living old
+process gets `ProducerFencedError` from its next call. A kill during `commit_transaction` leaves the transaction
+committed or aborted, never partial, and a commit that was acknowledged is visible. With
+`send_offsets_to_transaction` (consume-transform-produce) the output records and the consumed offsets commit or abort
+together, so after the restart every input record is reflected in the output exactly once. Read the output with
+`read_committed`.
+
 ## Things to know
 
 ### Callbacks

@@ -27,7 +27,7 @@ module Async
       # First Metadata version with allow_auto_topic_creation; older ones cannot ask the broker not to create topics.
       MIN_METADATA_VERSION = 4
 
-      attr_reader :bootstrap_servers, :client_id, :metadata_min_age, :metadata_max_age, :security, :runtime
+      attr_reader :bootstrap_servers, :client_id, :metadata_min_age, :metadata_max_age, :security, :runtime, :early_closes
 
       # The options of a Cluster, which the clients pass on (`Producer.new(connect_timeout: 5, ...)`). A Cluster
       # created by hand takes the same keywords; an unknown one raises ConfigError.
@@ -90,11 +90,12 @@ module Async
         @flight = nil
         @metadata_tracker = nil
         @parent = parent
+        @early_closes = early_closes = Connection::EarlyCloseTracker.new
         @pool = ConnectionPool.new do |host, port, node_id|
           Connection.new(host, port, node_id: node_id, client_id: client_id, socket_factory: socket_factory,
             connect_timeout: connect_timeout, request_timeout_overhead: request_timeout_overhead,
             max_in_flight: max_in_flight, max_frame_size: max_frame_size, parent: parent, security: @security,
-            runtime: @runtime)
+            runtime: @runtime, early_closes: early_closes)
         end
       end
 
@@ -333,6 +334,9 @@ module Async
         rescue ConnectionError => e
           failures << ["#{host}:#{port}", e]
         end
+        # Every address failed with a security protocol mismatch: a configuration mistake, which callers must not
+        # retry, so it is not hidden inside the (retriable) NoBrokerAvailableError.
+        raise failures.first.last if failures.any? && failures.all? {|_, e| e.is_a?(SecurityProtocolMismatchError)}
         raise NoBrokerAvailableError.new(failures)
       end
 

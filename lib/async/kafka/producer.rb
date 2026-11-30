@@ -478,6 +478,7 @@ module Async
         # only transport failures are waited out here.
         classify = lambda do |error, _attempt|
           case error
+          when SecurityProtocolMismatchError then :raise # a configuration mistake: fail fast
           when ConnectionError, NoBrokerAvailableError then :retry
           when MetadataWaitExceeded then :timeout
           else :raise

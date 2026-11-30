@@ -1,0 +1,50 @@
+# One Kafka broker behind a Toxiproxy fault proxy, for the network fault tests (test/integration/network/*.rb).
+# Usage: docker compose -f test/integration/network/docker-compose.yml up -d --wait
+#
+# The broker has two client listeners, and the difference between them is the whole point of this file:
+#   DIRECT  localhost:9094   advertised as localhost:9094: the tests' own admin and read-back clients; never faulted.
+#   PROXIED localhost:29092  advertised as localhost:29092, which is the PROXY's address (Toxiproxy listens on 29092 and
+#                            forwards to kafka:19092). A broker advertises the address clients must use after the first
+#                            Metadata response, so advertising the broker's real address would let the client bypass the
+#                            proxy right after bootstrapping.
+# The proxy itself is created by the tests through Toxiproxy's HTTP API (localhost:8474).
+# Setting any KAFKA_* variable overrides the image defaults entirely, so all required ones are listed.
+services:
+  kafka:
+    image: apache/kafka:${KAFKA_VERSION:-4.0.0}
+    container_name: kafka-network-broker
+    ports:
+      - "127.0.0.1:9094:9094"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: CONTROLLER://:9093,DIRECT://:9094,PROXIED://:19092
+      KAFKA_ADVERTISED_LISTENERS: DIRECT://localhost:9094,PROXIED://localhost:29092
+      KAFKA_INTER_BROKER_LISTENER_NAME: DIRECT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,DIRECT:PLAINTEXT,PROXIED:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # The tests use session timeouts of 6 s and shorter; Kafka 4.0's default minimum is 6000 ms.
+      KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS: 1000
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9094 >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 10s
+      retries: 40
+      start_period: 5s
+
+  # Pinned: the toxic names and attributes the tests send are the ones of this release (v2.13.0).
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.13.0
+    container_name: toxiproxy-network
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8474:8474"
+      - "127.0.0.1:29092:29092"

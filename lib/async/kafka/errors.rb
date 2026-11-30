@@ -126,11 +126,16 @@ module Async
       end
     end
 
-    # The peer closed the connection before answering anything, which is what a broker does when the client
-    # speaks TLS to a plaintext listener or plaintext to a TLS listener. Still a ConnectionError (a restarting
-    # broker looks the same), but the message names the likely misconfiguration.
+    # Positive evidence that the listener and the client disagree about TLS: the plaintext client got bytes that
+    # look like a TLS record, the TLS handshake failed in a way only a non-TLS peer produces ("wrong version
+    # number", an HTTP answer), or the same address closed before the first response on several fresh connections
+    # in a row (see Connection::EarlyCloseTracker). A single close before the first response is NOT this error: a
+    # restarting broker or a flapping proxy does that too, so it is a plain, retriable ConnectionClosedError with
+    # a hint. A configuration mistake is the same on every attempt: not retriable, not transient (fail fast).
     class SecurityProtocolMismatchError < ConnectionError
       def initialize(message = nil, **) = super(message, request_sent: false, **)
+      def retriable? = false
+      def transient? = false
     end
 
     # Version negotiation found no version both sides support (or the broker lacks the API), or a message was
