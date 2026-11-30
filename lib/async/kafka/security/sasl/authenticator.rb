@@ -62,6 +62,7 @@ module Async
             MAX_ROUNDS.times do
               response = yield(Messages::SaslAuthenticateRequest.new(auth_bytes: bytes), version)
               unless response.error_code.zero?
+                mechanism.rejected! if mechanism.respond_to?(:rejected!)
                 message = scrub(response.error_message, secrets)
                 raise failure(code_text(response.error_code, message) + server_error_text(mechanism, secrets) +
                   hint(response.error_code), code: response.error_code, server_message: message)
@@ -81,6 +82,9 @@ module Async
           # "Caused by ..." would expose what the sanitized message hides.
           def with_credentials
             yield
+          rescue OAuth::TokenError => e
+            # (written by the token provider to be safe to show: no secret, no token)
+            raise failure("could not obtain a token: #{e.message}"), cause: nil
           rescue StandardError => e
             raise failure("could not obtain credentials (#{e.class})"), cause: nil
           end

@@ -6,6 +6,7 @@ require "yaml"
 require "json"
 require_relative "security_support"
 require_relative "consumer_support"
+require_relative "fake_token_endpoint"
 
 TP = Async::Kafka::TopicPartition unless defined?(TP)
 
@@ -81,6 +82,64 @@ describe "Async::Kafka credential callable failures" do
         expect(error.cause).to be == nil
         expect(logged).to be(:include?, "connect failed")
         expect(logged).not.to be(:include?, secret)
+      end
+    end
+  end
+
+  describe "the OAuth client-credentials token provider" do
+    CCL = AKS::Security::OAuth::ClientCredentials unless defined?(CCL)
+
+    def leaky_endpoint_responses(secret)
+      # an endpoint that echoes the client secret in its error text, in the body, and in a non-JSON page
+      [[401, {error: "invalid_client", error_description: "bad secret #{secret}"}], [500, "oops #{secret}"],
+        [400, {error: "invalid_request", error_description: "Basic #{["billing:#{secret}"].pack("m0")}"}]]
+    end
+
+    it "never exposes the client secret through errors, the connection error, logs or inspect" do
+      secret = unique_secret
+      responses = leaky_endpoint_responses(secret)
+      FakeTokenEndpoint.run(->(_r, n) { responses[(n - 1) % responses.size] }) do |endpoint|
+        provider = CCL.new(token_endpoint_url: endpoint.url, client_id: "billing", client_secret: secret)
+        with_sasl_broker do |broker|
+          security = AKS::Security.new(protocol: :sasl_plaintext, sasl: {mechanism: :oauthbearer, token: provider})
+          errors = []
+          logged = captured_console do
+            3.times do
+              error = sec_outcome {sec_connection(broker, security: security).connect}
+              errors << error
+              Console.warn(self, "connect failed", error)
+            end
+          end
+          errors.each do |error|
+            expect(error).to be_a(AKS::AuthenticationError)
+            expect(error.message).to be(:include?, "could not obtain a token")
+            expect(leaks_of(error, secret)).to be == []
+            expect(error.cause).to be == nil
+          end
+          texts = [logged, provider.inspect, provider.to_s, provider.to_yaml, security.inspect, PP.pp(provider, +"")]
+          texts.each {|text| expect(text).not.to be(:include?, secret)}
+        end
+      end
+    end
+
+    it "never exposes an issued access token through the provider, Token objects or a rejection" do
+      token = "eyJ.TOPSECRET-#{rand(10**8)}.sig"
+      FakeTokenEndpoint.run(->(_r, _n) { [200, {access_token: token, token_type: "Bearer", expires_in: 3600}] }) do |endpoint|
+        provider = CCL.new(token_endpoint_url: endpoint.url, client_id: "billing", client_secret: "irrelevant")
+        with_sasl_broker(tokens: ["other"]) do |broker|
+          security = AKS::Security.new(protocol: :sasl_plaintext, sasl: {mechanism: :oauthbearer, token: provider})
+          error = nil
+          logged = captured_console do
+            error = sec_outcome {sec_connection(broker, security: security).connect}
+            Console.warn(self, "connect failed", error)
+          end
+          expect(error).to be_a(AKS::AuthenticationError)
+          expect(leaks_of(error, token)).to be == []
+          expect(logged).not.to be(:include?, token)
+          [provider.inspect, provider.to_yaml, security.inspect, security.sasl.inspect, Sync {provider.call}.inspect].each do |text|
+            expect(text).not.to be(:include?, token)
+          end
+        end
       end
     end
   end

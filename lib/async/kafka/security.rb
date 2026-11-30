@@ -5,6 +5,7 @@ require_relative "errors"
 require_relative "security/secret"
 require_relative "security/tls"
 require_relative "security/sasl"
+require_relative "security/oauth"
 
 module Async
   module Kafka

@@ -54,9 +54,12 @@ module Async
         # mechanism::   :plain, :scram_sha_256, :scram_sha_512 or :oauthbearer
         # username::    PLAIN and SCRAM
         # password::    PLAIN and SCRAM: a String or a callable returning it, called on every (re)authentication
-        # authzid::     PLAIN and SCRAM authorization id (default none)
+        # authzid::     authorization id (default none): PLAIN and SCRAM, and OAUTHBEARER (sent as the GS2 header
+        #               n,a=<authzid>, with '=' and ',' escaped, RFC 5801)
         # token::       OAUTHBEARER: a callable returning the token (a String or a Token), called on every
-        #               (re)authentication; a plain String is accepted for tests and short-lived processes
+        #               (re)authentication, so it may cache (OAuth::ClientCredentials does, and has #invalidate, which
+        #               is called when the broker rejects its token); a plain String is accepted for tests and
+        #               short-lived processes
         # extensions::  OAUTHBEARER extensions (Hash), merged with those of a returned Token
         # saslprep::    SCRAM: prepare the user name and password with SASLprep (RFC 4013) before use (default false:
         #               the raw UTF-8 bytes, exactly as Kafka's Java client and kafka-configs do)
@@ -73,6 +76,7 @@ module Async
             @authzid = authzid && Sasl.utf8(authzid, "authzid").freeze
             @password = Secret.wrap(password)
             @token = Secret.wrap(token)
+            @token_source = token if token.respond_to?(:invalidate) # a provider that can drop a rejected token
             @extensions = validate_extensions(extensions)
             @scram_min_iterations = scram_min_iterations
             @scram_max_iterations = scram_max_iterations
@@ -102,6 +106,13 @@ module Async
             raise ConfigError, "sasl: the token contains a control character" if text.match?(/[\x00-\x1F\x7F]/)
             # the extensions of a returned token get the same checks as the configured ones
             Token.new(value: text.dup.freeze, extensions: validate_extensions(@extensions.merge(token.extensions || {})))
+          end
+
+          # The broker rejected `value` (a token this configuration handed out): a provider that caches (for example
+          # OAuth::ClientCredentials) drops it so the next authentication gets a fresh one.
+          def token_rejected(value)
+            @token_source&.invalidate(value)
+            nil
           end
 
           def to_s = inspect
@@ -154,7 +165,6 @@ module Async
               if @username || @password
                 raise ConfigError, "sasl: username:/password: do not apply to OAUTHBEARER (use token:)"
               end
-              raise ConfigError, "sasl: authzid: does not apply to OAUTHBEARER (only PLAIN and SCRAM)" if @authzid
             else
               raise ConfigError, "sasl: #{mechanism_name} needs username:" if @username.nil? || @username.empty?
               raise ConfigError, "sasl: #{mechanism_name} needs password:" if @password.nil?
