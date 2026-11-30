@@ -19,7 +19,7 @@ class FakeSasl
 
   # RFC 5802 server side of one exchange.
   class ScramExchange
-    attr_reader :user
+    attr_reader :user, :extensions
 
     def initialize(digest, credentials, tamper:, iterations_override:)
       @digest = digest
@@ -27,6 +27,7 @@ class FakeSasl
       @tamper = tamper
       @iterations_override = iterations_override
       @step = 0
+      @extensions = {}
     end
 
     # [:continue | :ok | :error, bytes_or_message]
@@ -42,7 +43,8 @@ class FakeSasl
     private
 
     def first(message)
-      match = message.match(/\An,(?:a=[^,]*)?,n=([^,]*),r=([^,]*)(?:,.*)?\z/) or return [:error, "invalid client-first message"]
+      match = message.match(/\An,(?:a=[^,]*)?,n=([^,]*),r=([^,]*)((?:,.*)?)\z/) or return [:error, "invalid client-first message"]
+      @extensions = match[3].split(",").reject(&:empty?).to_h {|pair| pair.split("=", 2)}
       @user = match[1].gsub("=2C", ",").gsub("=3D", "=").force_encoding(Encoding::UTF_8) # (the wire bytes are UTF-8)
       @client_nonce = match[2]
       @client_first_bare = message.sub(/\An,(?:a=[^,]*)?,/, "")

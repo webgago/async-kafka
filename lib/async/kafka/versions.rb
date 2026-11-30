@@ -28,7 +28,11 @@ module Async
         "AddPartitionsToTxn" => 3, "AddOffsetsToTxn" => 4, "EndTxn" => 4, "TxnOffsetCommit" => 4,
         # The next-generation consumer group protocol (KIP-848): ConsumerGroupHeartbeat v1 adds the regex
         # subscription (not used yet); ConsumerGroupDescribe v1 is the newest generated.
-        "ConsumerGroupHeartbeat" => 1, "ConsumerGroupDescribe" => 1
+        "ConsumerGroupHeartbeat" => 1, "ConsumerGroupDescribe" => 1,
+        # Delegation tokens (KIP-48): the newest generated version of each (Create v3 and Describe v3 add the
+        # requester principal and the owner a token is created for).
+        "CreateDelegationToken" => 3, "RenewDelegationToken" => 2, "ExpireDelegationToken" => 2,
+        "DescribeDelegationToken" => 3
       }.freeze
 
       # Supported version range for an API key.

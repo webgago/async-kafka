@@ -12,6 +12,7 @@ require_relative "runtime"
 require_relative "consumer/group/coordinator"
 require_relative "consumer/offsets"
 require_relative "protocol/consumer_protocol"
+require_relative "admin/delegation_tokens"
 
 module Async
   module Kafka
@@ -31,6 +32,7 @@ module Async
     # asks every broker.
     class Admin
       include ClientLifecycle
+      include DelegationTokens
 
       # `partitions` is the partition count.
       TopicInfo = Data.define(:name, :partitions, :internal)

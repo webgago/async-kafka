@@ -150,6 +150,29 @@ grow, never shrink) and returns `nil` once the metadata shows the new count (`me
 `Errors::UnknownTopicOrPartition`. Adding partitions changes which partition a key hashes to, so keyed producers see
 their keys move. The new partitions get replicas chosen by the broker.
 
+## Delegation tokens
+
+```ruby
+token = admin.create_delegation_token(renewers: ["User:app"], max_lifetime: 7 * 24 * 3600)
+token.token_id; token.password          # the SCRAM user name and password, see below
+admin.renew_delegation_token(token, 3600)   # => the new expiry Time
+admin.expire_delegation_token(token)        # expire right away (a period in seconds expires it later)
+admin.describe_delegation_tokens(owners: ["User:alice"])   # owners: nil = every token the principal may see
+```
+
+`create_delegation_token(renewers: [], max_lifetime: nil)` returns a `DelegationToken` (`token_id`, `hmac`, `owner`,
+`requester`, `issue_time`, `expiry_time`, `max_time`, `renewers`). Principals are `"Type:name"` Strings or
+`[type, name]` pairs; `max_lifetime` is in seconds (nil: the broker's `delegation.token.max.lifetime.ms`).
+`renew_delegation_token(hmac, period = nil)` and `expire_delegation_token(hmac, period = nil)` take a `DelegationToken`
+or its `hmac` bytes and a period in seconds (nil: the broker's default for renewing, right now for expiring) and return
+the new expiry `Time`. `describe_delegation_tokens(owners: nil)` returns an Array of `DelegationToken`. The broker's
+errors are raised as `Errors::DelegationTokenAuthDisabled` (no `delegation.token.secret.key`),
+`Errors::DelegationTokenNotFound`, `Errors::DelegationTokenOwnerMismatch` and
+`Errors::DelegationTokenRequestNotAllowed` (PLAINTEXT, one-way TLS, or a token-authenticated connection).
+
+The `hmac` is a secret: `inspect` and `to_s` hide it. To sign in with the token, use SCRAM with `tokenauth: true`, see
+[Security](SECURITY.md#delegation-tokens). The requests go to any broker.
+
 ## Options
 
 Pass either `bootstrap_servers:` (`"host:port,host:port"` or an Array) or an existing `cluster:`. With neither, the
