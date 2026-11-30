@@ -85,6 +85,8 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`
 | Option | Default | Unit | Java | Description |
 |---|---|---|---|---|
 | `group_id` | nil | string | group.id | enables `subscribe`, and `commit` / `committed` (also with `assign`) |
+| `group_protocol` | :classic | :classic or :consumer | group.protocol | the group membership protocol: :classic (JoinGroup/SyncGroup, client-side assignors) or :consumer, the next-generation protocol of KIP-848 (ConsumerGroupHeartbeat, broker-side assignment, incremental rebalancing; experimental, needs Kafka 4.0+ with the protocol enabled). With :consumer the broker decides the assignment, the session timeout and the heartbeat interval: partition_assignors must stay unset, heartbeat_interval only paces the first heartbeat, and session_timeout only bounds how long the client waits for an answer before it treats the membership as lost |
+| `group_remote_assignor` | nil | string or nil | group.remote.assignor | with group_protocol: :consumer, the name of the broker-side assignor ("uniform" or "range"; nil: the broker's default, uniform) |
 | `group_instance_id` | nil | string | group.instance.id | static membership: restarting with the same id within session_timeout keeps the partitions without a rebalance |
 | `session_timeout` | 45 | seconds | session.timeout.ms | seconds without a heartbeat after which the broker drops the member |
 | `heartbeat_interval` | 3 | seconds | heartbeat.interval.ms | seconds between heartbeats; must be below session_timeout |

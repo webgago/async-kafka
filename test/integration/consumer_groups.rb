@@ -582,6 +582,88 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
       end
     end
 
+    # KIP-848: Kafka 4.0 serves the protocol by default; a 3.x broker (or one with it switched off) does not
+    # advertise ConsumerGroupHeartbeat, and the test is skipped there.
+    def ig_consumer_protocol?
+      out = ig_cli("kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092", allow_failure: true)
+      out.include?("ConsumerGroupHeartbeat(68)")
+    end
+
+    it "shares a group on the consumer protocol (KIP-848) between two of our members and the Java console consumer, incrementally" do
+      ig_wait_ready
+      unless ig_consumer_protocol?
+        warn "skipped: the broker does not serve ConsumerGroupHeartbeat"
+        next
+      end
+      topic = ig_topic("kip848-java", 6)
+      group = ig_unique("kip848-g")
+      ig_produce(topic, 600)
+      java_out = Tempfile.new("java-console")
+      java = nil
+      events = Hash.new {|h, k| h[k] = []}
+      Sync do |task|
+        seen = {}
+        stop = false
+        mine = %w[a b].map do |n|
+          consumer = ig_consumer(group, "kip848-#{n}", group_protocol: :consumer, enable_auto_commit: false)
+          consumer.subscribe([topic], on_assigned: ->(parts) {events[n] << [:assigned, parts.size]},
+            on_revoked: ->(parts) {events[n] << [:revoked, parts.size]}, on_lost: ->(parts) {events[n] << [:lost, parts.size]})
+          ig_run_consumer(task, consumer, seen, -> {stop})
+          consumer
+        end
+        all = Array.new(6) {|i| IT::TopicPartition[topic, i]}
+        expect(ig_until(60) {mine.all? {|c| c.group_state == :stable && c.assignment.size == 3}}).to be == true
+        expect(ig_until(60) {seen.size == 600}).to be == true
+        expect(mine.flat_map(&:assignment).sort).to be == all
+        expect(mine.map(&:generation).uniq.size).to be == 1
+        expect(mine.map {|c| c.generation}.first).to be > 0
+        # the Java consumer joins on the same protocol: both of ours give up one partition each, nothing more
+        java = Process.spawn("docker", "exec", IG_CONTAINER, "#{IG_CLI}/kafka-console-consumer.sh",
+          "--bootstrap-server", "localhost:9092", "--topic", topic, "--group", group, "--timeout-ms", "60000",
+          "--consumer-property", "group.protocol=consumer", "--property", "print.partition=true",
+          "--property", "print.offset=true", out: java_out.path, err: File::NULL)
+        ok = ig_until(60) {mine.all? {|c| c.group_state == :stable && c.assignment.size == 2} && ig_members(group).size == 3}
+        warn "java output: #{File.read(java_out.path).lines.last(5).join}" unless ok
+        expect(ok).to be == true
+        members = ig_members(group)
+        expect(members.map {|m| m[:assignment].size}).to be == [2, 2, 2]
+        expect(members.flat_map {|m| m[:assignment]}.sort).to be == all
+        mine.each do |c|
+          theirs = members.find {|m| m[:consumer_id] == c.member_id}
+          expect(theirs).not.to be_nil
+          expect(theirs[:assignment].sort).to be == c.assignment.sort
+        end
+        expect(members.count {|m| m[:client].start_with?("console-consumer")}).to be == 1
+        expect(ig_state(group)["STATE"]).to be == "Stable"
+        # incremental: when the Java consumer arrived each of our members gave up exactly one partition (not all it
+        # had), and nobody was fenced
+        events.each_value do |list|
+          expect(list.last).to be == [:revoked, 1]
+          expect(list.none? {|e| e[0] == :lost}).to be == true
+        end
+        # records produced now reach exactly one member each
+        before = seen.size
+        ig_produce(topic, 60, from: 600)
+        expect(ig_until(40) {(seen.size - before) + File.read(java_out.path).lines.grep(/Partition:/).size >= 60}).to be == true
+        java_rows = File.read(java_out.path).lines.grep(/Partition:/).map {|l| l.split("\t").first(2).join(":")}
+        expect((seen.size - before) + java_rows.size).to be == 60
+        expect(java_rows.uniq.size).to be == java_rows.size
+        # one of ours leaves: the other two keep their partitions and take the third's
+        leaving = mine.last
+        leaving.close
+        remaining = mine.first
+        expect(ig_until(60) {remaining.assignment.size == 3 && ig_members(group).size == 2}).to be == true
+        stop = true
+        remaining.close
+      ensure
+        if java
+          Process.kill("TERM", java) rescue nil
+          Process.wait(java) rescue nil
+        end
+        java_out.close!
+      end
+    end
+
     if ENV["KAFKA_RESTART_TEST"] == "1"
       it "recovers when the broker restarts in the middle of a run: nothing lost" do
         topic = ig_topic("m6b-restart", 3)

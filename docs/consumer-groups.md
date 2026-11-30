@@ -189,6 +189,69 @@ id fences the first one, which is fatal for it.
 Static membership needs JoinGroup v5, which is Kafka 2.3 and newer. On an older broker the consumer fails with
 `UnsupportedVersionError` instead of joining as a dynamic member.
 
+## The consumer group protocol (KIP-848, experimental)
+
+Kafka 4.0 brought a second group protocol. Pass `group_protocol: :consumer` (Java's `group.protocol=consumer`) and the
+consumer joins with ConsumerGroupHeartbeat instead of JoinGroup/SyncGroup:
+
+```ruby
+consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", group_id: "billing",
+  group_protocol: :consumer, group_remote_assignor: "uniform") # the assignor is optional
+consumer.subscribe(["orders"], on_assigned: ->(parts) {...}, on_revoked: ->(parts) {...}, on_lost: ->(parts) {...})
+consumer.each_record {|record| handle(record)}
+```
+
+The default stays `:classic`; everything else on this page (callbacks, commits, `poll`, `close`, static membership,
+the Processor) works with both, and the member class behind it is a separate one (`Consumer::Group::ConsumerProtocolMember`).
+
+What changes:
+
+- **The broker assigns.** There is no leader and no client-side assignor: the broker computes the target assignment
+  (`group_remote_assignor: "uniform"` or `"range"`; `nil` is the broker's default, uniform) and sends it with the
+  heartbeat response. `partition_assignors` must not be set with `:consumer` (ConfigError), and `group_remote_assignor`
+  needs `:consumer`. `group_leader?` is always false.
+- **Rebalancing is incremental.** A member keeps fetching the partitions that stay. `on_revoked` gets only the
+  partitions that leave, then `on_assigned` only the ones that arrive, and the member tells the broker what it owns
+  with its next heartbeat; only then does the broker hand the revoked partitions to their new owners. No callback runs
+  for a rebalance that does not change this member's partitions. (The Processor handles this unchanged: its callbacks
+  already work per partition.)
+- **The member epoch replaces the generation.** `consumer.generation` is the member epoch; OffsetCommit and
+  OffsetFetch (v9) carry it, so a commit from a member whose partitions moved on fails with `CommitFailedError`.
+- **The broker sets the pace.** The heartbeat interval comes from the broker's response (Kafka 4.0: 5 s by default,
+  `group.consumer.heartbeat.interval.ms`) and the session timeout is the broker's `group.consumer.session.timeout.ms`
+  (45 s). `heartbeat_interval` only paces the first heartbeat and `session_timeout` only bounds how long the client
+  waits for any answer before it gives the membership up as lost. `rebalance_timeout` is sent when joining (how long a
+  revoke callback may take before the broker fences the member).
+- **Fencing.** FENCED_MEMBER_EPOCH or UNKNOWN_MEMBER_ID (and a heartbeat that gets no answer for `session_timeout`)
+  mean the membership is lost: the partitions stop at once, `on_lost` runs (nothing is committed), and the member joins
+  again with epoch 0. A heartbeat that is answered with a loading or moved coordinator is retried with backoff.
+- **Leaving.** `close` and `unsubscribe` send a heartbeat with epoch -1 (honouring `leave_on_close`). A static member
+  (`group_instance_id`) sends -2 on close instead: the broker keeps its place until the session expires, so a restart
+  with the same instance id gets the same partitions without any rebalance. A second live member with the same
+  instance id fails with UNRELEASED_INSTANCE_ID (fatal for it).
+- **No broker support** (an older broker, or one without `consumer` in `group.coordinator.rebalance.protocols`): the
+  consumer fails with a ConfigError (the `cause` of the ConsumerFatalError that `poll` raises) that suggests
+  `group_protocol: :classic`.
+
+Broker requirements: Kafka 4.0 serves the protocol out of the box (`group.version` finalized at level 1 and
+`group.coordinator.rebalance.protocols=classic,consumer` are the defaults of 4.0.0, checked against the `apache/kafka:4.0.0`
+image). Kafka 3.9 has it only as an early access feature behind `group.coordinator.rebalance.protocols=classic,consumer`.
+A group runs one protocol at a time: give all members of a group the same `group_protocol`. (Kafka 4.0 can convert a
+group between the protocols, `group.consumer.migration.policy` defaults to `bidirectional`, but this client neither
+supports nor tests mixing the two in one live group.)
+
+Limits of phase 1 (no plan to hide them):
+
+- Client-side assignors (sticky, roundrobin, custom objects) do not apply; only the broker's `uniform` and `range`.
+- Pattern subscriptions (`subscribe([/orders.*/])`) are resolved client-side, as with the classic protocol: the member
+  matches the pattern against the cluster's topics every `metadata_max_age` and sends the topic *names* (it does not use
+  the server-side regex subscription of ConsumerGroupHeartbeat v1).
+- The `LeaveGroup` reason is not sent (the heartbeat has no such field; it is only logged).
+- Upgrading or downgrading a live group between the protocols is not supported.
+- Rack-aware assignment follows the broker's assignor; `client_rack` is sent as the member's rack.
+- `Admin` does not describe consumer-protocol groups beyond what DescribeGroups returns (ConsumerGroupDescribe is
+  generated but not used yet).
+
 ## Things to know
 
 ### Fibers
@@ -280,13 +343,14 @@ Async::Kafka.consume([/orders-.*/], group_id: "g") {|message| ...}  # Processor 
 
 ### Protocol versions
 
-The consumer uses FindCoordinator v4, JoinGroup v7, SyncGroup v5, Heartbeat v4, LeaveGroup v4, OffsetCommit v8 and
-OffsetFetch v8 (with `require_stable`). Each is negotiated down for older brokers.
+The consumer uses FindCoordinator v4, JoinGroup v7, SyncGroup v5, Heartbeat v4, LeaveGroup v4, OffsetCommit v9 and
+OffsetFetch v9 (with `require_stable`). Each is negotiated down for older brokers.
 
 Subscriptions are written as consumer protocol v0 (v2 with the `sticky` assignor), and assignments of any version up to 3 are read.
 
 ### Not yet supported
 
-The cooperative-sticky assignor and incremental (cooperative) rebalancing and the new group protocol (KIP-848).
+The cooperative-sticky assignor and incremental (cooperative) rebalancing with the classic protocol. The new group
+protocol (KIP-848) is available as an experiment, see [below](#the-consumer-group-protocol-kip-848-experimental).
 
 The `commit:` modes and `ordering:` belong to the [processing layer](processing.md), not to the consumer.

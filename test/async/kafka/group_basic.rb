@@ -32,7 +32,7 @@ describe "Async::Kafka::Consumer groups: membership" do
     end
   end
 
-  it "speaks JoinGroup v7 with the MEMBER_ID_REQUIRED round trip, SyncGroup v5, Heartbeat v4, OffsetCommit v8" do
+  it "speaks JoinGroup v7 with the MEMBER_ID_REQUIRED round trip, SyncGroup v5, Heartbeat v4, OffsetFetch v9, OffsetCommit v9" do
     gt_run do |broker, _coordinator, events|
       consumer = gt_consumer(broker, "c1")
       gt_subscribe(consumer, "c1", events)
@@ -49,10 +49,10 @@ describe "Async::Kafka::Consumer groups: membership" do
       expect(broker.requests_for(14).first.version).to be == 5
       expect(broker.requests_for(12).first.version).to be == 4
       expect(broker.requests_for(10).first.version).to be == 4
-      expect(broker.requests_for(9).first.version).to be == 8
+      expect(broker.requests_for(9).first.version).to be == 9
       consumer.poll(timeout: 0.5)
       consumer.commit({TP["t", 0] => 1})
-      expect(broker.requests_for(8).first.version).to be == 8
+      expect(broker.requests_for(8).first.version).to be == 9
       consumer.close
     end
   end

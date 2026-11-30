@@ -9,8 +9,8 @@ module Async
     # This table is the one place to change when a newer version of an API becomes worth using.
     module ClientVersions
       PREFERRED_MAX = {
-        "Metadata" => 12, "Produce" => 11, "Fetch" => 12, "ListOffsets" => 7, "OffsetForLeaderEpoch" => 4, "OffsetCommit" => 8,
-        "OffsetFetch" => 8, "FindCoordinator" => 4, "JoinGroup" => 7, "SyncGroup" => 5, "Heartbeat" => 4,
+        "Metadata" => 12, "Produce" => 11, "Fetch" => 12, "ListOffsets" => 7, "OffsetForLeaderEpoch" => 4, "OffsetCommit" => 9,
+        "OffsetFetch" => 9, "FindCoordinator" => 4, "JoinGroup" => 7, "SyncGroup" => 5, "Heartbeat" => 4,
         "LeaveGroup" => 5, "InitProducerId" => 4, "SaslHandshake" => 1, "SaslAuthenticate" => 2,
         "CreateTopics" => 5, "DeleteTopics" => 6, "DescribeConfigs" => 4, "ApiVersions" => 3,
         # Admin group operations: the newest version that adds something the admin API returns (DescribeGroups v5
@@ -21,7 +21,10 @@ module Async
         # authorization error of a topic the principal may not alter, IncrementalAlterConfigs v1 is the flexible one).
         "CreatePartitions" => 3, "IncrementalAlterConfigs" => 1,
         # Group offsets: OffsetDelete has one version.
-        "OffsetDelete" => 0
+        "OffsetDelete" => 0,
+        # The next-generation consumer group protocol (KIP-848): ConsumerGroupHeartbeat v1 adds the regex
+        # subscription (not used yet); ConsumerGroupDescribe v1 is the newest generated.
+        "ConsumerGroupHeartbeat" => 1, "ConsumerGroupDescribe" => 1
       }.freeze
 
       # Supported version range for an API key.
