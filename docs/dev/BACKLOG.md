@@ -39,7 +39,7 @@ says so. Detailed findings with reproductions are in [`INVESTIGATIONS.md`](INVES
 | B-43 | Kafka 3.0 to 3.8 were never exercised | PARTIAL | Compatibility |
 | B-46 | Research sources not read in full | UNVERIFIED | Compatibility |
 | B-50 | A connection loss to a producer leader does not hold the retry for the metadata round | KNOWN LIMIT | Producer |
-| B-52 | Two tests failed once in CI and passed on rerun (flakes) | UNVERIFIED | Tooling/Environment |
+| B-52 | Tests that failed once in CI and passed on rerun (flakes) | UNVERIFIED | Tooling/Environment |
 
 The other 29 ids (B-01, B-02, ...) are in [Done](#done).
 
@@ -403,7 +403,7 @@ The other 29 ids (B-01, B-02, ...) are in [Done](#done).
 - **Known / not known:** n/a.
 - **Repro:** n/a.
 
-### B-52. Two tests failed once in CI and passed on rerun (flakes)
+### B-52. Tests that failed once in CI and passed on rerun (flakes)
 
 - **Status:** UNVERIFIED (seen in CI, not reproduced locally; no cause established)
 - **What:** (1) `test/async/kafka/runtime.rb`, "bounds Consumer#close: a clock that is past the deadline at once cancels
@@ -411,7 +411,10 @@ The other 29 ids (B-01, B-02, ...) are in [Done](#done).
   saw a `handle.error` that was not `ConsumerClosedError`. CI run 46425732584; it passed on rerun. (2)
   `test/async/kafka/security_clients.rb`, "keeps a producer and a group consumer correct across several
   re-authentications" failed twice in one run on Ruby 3.4 (an `:expired` event was seen); it did not reproduce locally.
-  CI run 46415538930; it passed on rerun.
+  CI run 46415538930; it passed on rerun. (3) `test/async/kafka/group_commit.rb` near line 190 (a 0.01 s request
+  timeout) failed once on Ruby 3.3 in CI run 46432956366 and passed on later runs. (A fourth, the integration test
+  "appends to and subtracts from cleanup.policy" on Kafka 4.1.2, run 46439665711, was a stale read right after the
+  alter; the test now re-reads until the value shows, PR #95.)
 - **Evidence:** the two test files; the two run ids (GitHub Actions of the repository). B-47 is an earlier,
   different failure of a re-authentication test.
 - **Known / not known:** Known: the failures happened and passed on rerun. Not known: the cause of either, the failure
@@ -425,7 +428,7 @@ pull request(s) or the change.
 
 | Id | Title | Closed by |
 |---|---|---|
-| B-01 | Fetch sessions | PR #89 (`consumer/fetch_session.rb`, option `fetch_sessions`, default true); a Fetch of 1000 partitions is 33048 B full and 29 B incremental (encoding only). Not tested end to end: epoch wrap, closing the session of a busy lane; a cluster test is in progress on the branch `fetch-session-cluster-test` |
+| B-01 | Fetch sessions | PR #89 (`consumer/fetch_session.rb`, option `fetch_sessions`, default true); a Fetch of 1000 partitions is 33048 B full and 29 B incremental (encoding only). Not tested end to end: epoch wrap, closing the session of a busy lane; cluster tests across a leader change and a topic recreate in PR #94 |
 | B-02 | KIP-320 truncation detection | PR #63; checked on a real three-broker cluster by PR #78 |
 | B-03 | Follower fetching, rack-aware fetch | PR #51; checked on a real three-broker cluster by PR #78 |
 | B-05 | A long poll is not interrupted when the assignment changes | PR #64 (a second Fetch connection) |
