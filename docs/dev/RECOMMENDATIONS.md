@@ -30,7 +30,7 @@ by a different design). Paths are under `lib/async/kafka/` unless they start wit
 | I-H4 | `Producer` god object | DONE | `producer/config.rb:83`, `producer/record_input.rb:17`, `producer/lifecycle.rb:18`, `producer/dispatcher.rb:17`, `producer/sender.rb:44` | |
 | I-M1 | Shared client set-up and close | DONE | `client_lifecycle.rb:18,42,79,110,129` | |
 | I-M2 | Option checking and defaults | DONE | `options.rb:20`, `validate.rb:11`, `docs/OPTIONS.md` (generated) | |
-| I-M3 | Retry and backoff copy-paste | DONE | `retry.rb:27,109,141` | B-26 |
+| I-M3 | Retry and backoff copy-paste | DONE (closed by PR #48) | `retry.rb` (`Backoff`, `until_deadline`), `consumer/group/coordinator.rb` (`lookup`) | B-26 |
 | I-M4 | Timed waits and single-flight | DONE | `waiting.rb:9`, `single_flight.rb:15` | B-28 |
 | I-M5 | Unbounded callback queue | DONE | `producer.rb:416-436`, `producer/accumulator.rb:122,361` | |
 | I-M6 | Hot-path rescans, tables that never shrink | DONE | `consumer/positions.rb:121,136`, `producer/timer_heap.rb:9`, `producer/accumulator.rb:69-72`, `docs/PERFORMANCE.md` | |
@@ -270,9 +270,12 @@ settings object.
 
 #### I-M3. Retry and backoff code is copy-pasted
 
-**Done (0.2.0):** `Retry::Backoff` (built once from the settings), `Retry.until_deadline(deadline, backoff:, classify:)`
-and `Retry::TRANSIENT` (`retry.rb`); the hand-written loops use it. `Retry.run` is still used once, by the coordinator
-lookup (`consumer/group/coordinator.rb:145`, B-26).
+**Done (0.2.0, remainder closed unreleased by PR #48):** `Retry::Backoff` (built once from the settings),
+`Retry.until_deadline(deadline, backoff:, classify:)` and `Retry::TRANSIENT` (`retry.rb`); the hand-written loops use
+it. The coordinator lookup (`Coordinator#lookup`, `consumer/group/coordinator.rb`) was the last user of `Retry.run`; it
+now runs on `until_deadline` and `Retry.run` (with `Retry::Annotation`, `NEVER_RETRIED`, `retryable?` and
+`retriable_error?`) is removed (B-26). Its explicit `rescue ConnectionError, NoBrokerAvailableError` is kept on purpose
+(B-27).
 
 - `Retry.backoff(n, retry_backoff, retry_backoff_max, 2, 0.2, random)` with the literal `2, 0.2` appears at 12
   call sites (`producer.rb:513/634/678/774`, `sender.rb:290`, `fetcher.rb:405/489/536`, `committer.rb:115/149`,

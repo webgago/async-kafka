@@ -3,8 +3,8 @@
 The current state of `async-kafka`: what exists, what does not, where things live and how to run them. Facts only;
 open work is in [`BACKLOG.md`](BACKLOG.md), detailed findings in [`INVESTIGATIONS.md`](INVESTIGATIONS.md), design in
 [`PLAN.md`](PLAN.md). Code references are `file:line` relative to the repository root and were checked against the tree
-at version 0.2.0 (`07c3069`) and updated for the changes merged since (PRs #37 to #42, `ef88fbb`) only where a
-row says so; lines move, the file and symbol names are the stable part.
+at version 0.2.0 (`07c3069`) and updated for the changes merged since (PRs #37 to #52, `2b03b76`; #53 and #54 were
+still open) only where a row says so; lines move, the file and symbol names are the stable part.
 
 ## 1. Release state
 
@@ -26,15 +26,15 @@ Derived from the code at `07c3069`. Paths are under `lib/async/kafka/` unless th
 
 | Area | What exists | Where |
 |---|---|---|
-| Protocol | Codecs generated from the Kafka 4.0.0 message JSON for 21 APIs (Produce, Fetch, ListOffsets, Metadata, OffsetCommit, OffsetFetch, FindCoordinator, JoinGroup, Heartbeat, LeaveGroup, SyncGroup, DescribeGroups, ListGroups, SaslHandshake, ApiVersions, CreateTopics, DeleteTopics, InitProducerId, DescribeConfigs, SaslAuthenticate, DeleteGroups) and the two consumer-protocol blobs; header quirks and golden-byte tests; per-broker version choice `min(client preferred max, broker max)` | `protocol/`, `protocol/codegen/apis.rb:9-28`, `versions.rb:11-16` |
+| Protocol | Codecs generated from the Kafka 4.0.0 message JSON for 23 APIs (Produce, Fetch, ListOffsets, Metadata, OffsetCommit, OffsetFetch, FindCoordinator, JoinGroup, Heartbeat, LeaveGroup, SyncGroup, DescribeGroups, ListGroups, SaslHandshake, ApiVersions, CreateTopics, DeleteTopics, InitProducerId, DescribeConfigs, SaslAuthenticate, DeleteGroups, CreatePartitions, IncrementalAlterConfigs; LeaveGroup is negotiated up to v5 since PR #46) and the two consumer-protocol blobs; header quirks and golden-byte tests; per-broker version choice `min(client preferred max, broker max)` | `protocol/`, `protocol/codegen/apis.rb:9-28`, `versions.rb:11-16` |
 | Record batches | RecordBatch v2 (build, decode, control batches), CRC-32C (pure Ruby slice-by-8, native `digest-crc` picked up when installed, `ASYNC_KAFKA_PURE_CRC32C` forces pure Ruby), gzip built in, optional snappy / lz4 / zstd codecs (need the `snappy`, `extlz4` or `zstd-ruby` gem; B-07, B-44), plug-in registry for other codecs, per-consumer registry through `Consumer.new(compression_registry:)` (B-08, unreleased) | `record_batch.rb`, `record_batch/crc32c.rb`, `record_batch/compression.rb:100-101` |
-| Connection | Pipelined requests (`max_in_flight`), one reader fiber and writes serialised by a mutex, per-request deadlines, ApiVersions with the v0 fallback, pool keyed by node and purpose (`normal`, `fetch`, `produce`, `group`), TLS, SASL PLAIN / SCRAM-SHA-256 / SCRAM-SHA-512 / OAUTHBEARER, in-place re-authentication (KIP-368) through `Connection::ReauthGate` | `connection.rb`, `connection/reauth_gate.rb`, `connection_pool.rb`, `security.rb`, `security/` |
+| Connection | Pipelined requests (`max_in_flight`), one reader fiber and writes serialised by a mutex, per-request deadlines, ApiVersions with the v0 fallback, pool keyed by node and purpose (`normal`, `fetch`, `produce`, `group`), TLS, SASL PLAIN / SCRAM-SHA-256 / SCRAM-SHA-512 / OAUTHBEARER (SCRAM optionally with SASLprep, `sasl: {saslprep: true}`, default off, B-32), in-place re-authentication (KIP-368) through `Connection::ReauthGate` | `connection.rb`, `connection/reauth_gate.rb`, `connection_pool.rb`, `security.rb`, `security/` |
 | Cluster | Metadata cache with per-topic freshness; `Cluster::MetadataTracker` (one coalescing refresher, epochs, backoff); the one-flight primitive `SingleFlight` | `cluster.rb`, `cluster/metadata_tracker.rb`, `single_flight.rb` |
 | Producer | Bounded accumulator with linger, Java-compatible Murmur2 partitioner plus sticky partitioning for keyless records, idempotence by default (producer id, per-partition sequences, reset on sequence errors), `acks` 0/1/all, retries bounded by `delivery_timeout`, one sender fiber per leader (retired when the broker leads nothing and has nothing in flight), batch splitting on the client when a compressed batch exceeds the limit and after a broker's MESSAGE_TOO_LARGE (B-13, B-15 resolved), delivery handles, bounded callback queue, `produce_many`, serializers | `producer.rb`, `producer/` (`Config`, `RecordInput`, `Lifecycle`, `Dispatcher`, `Sender`, `Idempotence`, `Accumulator`, `Batch`, `TimerHeap`, `delivery.rb`), `partitioner.rb` |
-| Consumer | Manual assignment and classic (eager) consumer groups: Range and RoundRobin assignors, static membership, heartbeat fiber, auto and manual commits, `read_committed`, `offsets_for_times`, lag (`lag`, `total_lag`, `fetched_lag`, B-06, unreleased), pause/resume, seek, per-partition state with tokens against late responses | `consumer.rb`, `consumer/` (`Fetcher`, `BrokerFetcher`, `Positions`, `PartitionBuffer`, `FetchParser`, `Offsets`, `Config`, `assignors.rb`), `consumer/group/` (`Coordinator`, `Committer`, `Heartbeat`, `Member`, `TopicWatch`, `CommitHandle`, `Settings`) |
+| Consumer | Manual assignment and classic (eager) consumer groups: Range, RoundRobin and Sticky assignors (`partition_assignors: [:sticky]`, B-19), pattern subscriptions (Regexp in `subscribe`, B-21), follower fetching (`client_rack`, B-03), LeaveGroup reasons (`close(reason:)`, `unsubscribe(reason:)`, B-29), static membership, heartbeat fiber, auto and manual commits, `read_committed`, `offsets_for_times`, lag (`lag`, `total_lag`, `fetched_lag`, B-06, unreleased), pause/resume, seek, per-partition state with tokens against late responses | `consumer.rb`, `consumer/` (`Fetcher`, `BrokerFetcher`, `Positions`, `PartitionBuffer`, `FetchParser`, `Offsets`, `Config`, `assignors.rb`), `consumer/group/` (`Coordinator`, `Committer`, `Heartbeat`, `Member`, `TopicWatch`, `CommitHandle`, `Settings`) |
 | Processing | `Async::Kafka.consume` / `Processor`: handler per message, `commit:` `:batch` (default) or `:message`, `ordering:` `:partition` (default), `:key` or `:none`, backpressure, `on_error:`, graceful stop, stats | `processor.rb:110`, `processing/` |
 | async-runner | `consume` helper in the runner DSL, `kafka_defaults`, `ASYNC_KAFKA_COMMIT` | `runner.rb:55` |
-| Admin | `create_topic`, `topics`, `delete_topic`, `list_groups`, `describe_group`, `delete_group`, `describe_configs` (read-only); built on `ClientLifecycle#setup_cluster!` with its own `OPTIONS` schema (listed in `docs/OPTIONS.md`) and the `KAFKA_BOOTSTRAP_SERVERS` default; group calls go to the coordinator found with `Consumer::Group::Coordinator`, `list_groups` asks every broker. See B-37 for what is missing | `admin.rb:31,65,91,105,152,172,190,206` |
+| Admin | `create_topic`, `topics`, `delete_topic`, `list_groups`, `describe_group`, `delete_group`, `describe_configs` (read-only), `create_partitions`, `alter_configs` (SET/DELETE); built on `ClientLifecycle#setup_cluster!` with its own `OPTIONS` schema (listed in `docs/OPTIONS.md`) and the `KAFKA_BOOTSTRAP_SERVERS` default; group calls go to the coordinator found with `Consumer::Group::Coordinator`, `list_groups` asks every broker. See B-37 for what is missing | `admin.rb:31,65,91,105,152,172,190,206` |
 | Shared infrastructure | `Runtime` (logger, clock, random), `ClientLifecycle` (setup, owner watch, close-once), `OwnerWatch`, `Options` and `Validate` (schemas, "did you mean"), `Retry` (`Backoff`, `until_deadline`), `Waiting`, `Wakeup`, `Deadline`, typed public API (`TopicPartition`, `ConsumerRecord`), one error hierarchy under `Async::Kafka::Error` with `transient?` | `runtime.rb`, `client_lifecycle.rb`, `owner_watch.rb`, `options.rb`, `validate.rb`, `retry.rb`, `error.rb`, `errors.rb` |
 
 ## 3. What is not built
@@ -45,13 +45,12 @@ Each line was re-checked with a search of `lib/` at `07c3069`; the ids point to 
 |---|---|---|
 | Snappy, LZ4 and ZSTD codecs verified against a real broker or Java client (the codecs exist and are unit tested; B-44 lists what was and was not verified) | `record_batch/compression/` | B-07, B-44 |
 | KIP-848 (new group protocol): no `ConsumerGroupHeartbeat` message is generated, the only mention is an error-code text | `protocol/codegen/apis.rb:9-28`, `errors/codes.rb:130` | B-18 |
-| Sticky and cooperative-sticky assignors (only `Range` and `RoundRobin`; revokes are eager) | `consumer/assignors.rb:43,66` | B-19 |
-| Rack-aware assignment (`rack_id` is carried in the member record but unused) | `consumer/assignors.rb:22-24` | B-20 |
-| Pattern (regular expression) subscriptions: `subscribe` takes topic names validated by `Validate.topic!` | `consumer.rb:197-205` | B-21 |
+| Cooperative-sticky rebalancing (the eager `Sticky` assignor exists; revokes are always eager) | `consumer/assignors.rb` (`Sticky`) | B-19 |
+| Rack-aware assignment (`rack_id` is carried in the member record, and sent when `client_rack` is set, but no assignor uses it) | `consumer/assignors.rb` (`Member`) | B-20 |
 | Producer transactions: `transactional_id` is always `nil`, `InitProducerId` is used for idempotence only (consuming transactional data with `read_committed` works) | `producer/idempotence.rb:160`, `producer/sender.rb:193` | B-12 |
-| GSSAPI/Kerberos (refused with a message), SASLprep, OIDC token acquisition (the OAUTHBEARER token is a user callable) | `security/sasl.rb:13,109`, `security/sasl/scram.rb` (comment on SASLprep), `security/sasl.rb:49` | B-31, B-32, B-33 |
-| Admin: no alter/incremental configs, partition changes, ACLs, group offset operations or transactions (create/list/delete topic, group list/describe/delete and `describe_configs` exist) | `admin.rb:105-206`, `protocol/codegen/apis.rb:9-28` | B-37 |
-| Fetch sessions, KIP-320 truncation detection, follower fetching, fetch v13+, interrupting a long poll when the assignment changes; client metrics in general (a lag API exists, B-06) | `consumer/broker_fetcher.rb:93,100,105-106`, `versions.rb:12` | B-01 to B-05 |
+| GSSAPI/Kerberos (refused with a message), OIDC token acquisition (the OAUTHBEARER token is a user callable) | `security/sasl.rb:13,109`, `security/sasl.rb:49` | B-31, B-33 |
+| Admin: no ACLs, group offset operations, partition reassignment, APPEND/SUBTRACT config operations or transactions (create/list/delete topic, group list/describe/delete, `describe_configs`, `create_partitions` and `alter_configs` exist) | `admin.rb`, `protocol/codegen/apis.rb` | B-37 |
+| Fetch sessions, KIP-320 truncation detection (also no re-validation against a follower's log), fetch v13+, interrupting a long poll when the assignment changes; client metrics in general (a lag API exists, B-06; follower fetching exists, B-03) | `consumer/broker_fetcher.rb:93,100,105-106`, `versions.rb:12` | B-01, B-02, B-04, B-05 |
 | Kafka 3.x was never exercised (CI and the codegen use 4.0.0 only) | `docker-compose.yml:6`, `protocol/codegen/apis.rb:34` | B-43 |
 
 ## 4. Repository and documentation layout
@@ -99,6 +98,8 @@ bundle exec sus          # or: bundle exec rake test; no network, no Docker
 They use an in-process fake broker, a TLS listener with certificates made at test time and a SASL server with its own
 SCRAM implementation. `sus` loads `test/**/*.rb` by default, so `docs/dev/repro/` and `examples/` are never picked up.
 Timing-sensitive tests exist (fake broker with delays); running a suite next to other CPU-heavy work can slow them.
+`sus` needs a UTF-8 locale: without one it crashes while loading test files, so on a machine whose locale is not
+UTF-8 run `LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 bundle exec sus` (CI sets `LANG=C.UTF-8` for the integration job).
 
 ### The runner group
 
@@ -239,6 +240,7 @@ Merge commits, one per pull request (`git log --merges`). Numbers are GitHub pul
 | #31 | SASL re-authentication: park requests once the deadline has passed (INVESTIGATIONS section 5) |
 | #32, #33 | Documentation split into `docs/*.md`, README shortened, guides rewritten |
 | #34 | CHANGELOG for 0.2.0 and the version bump; later commits added the CI integration job |
+| #44 to #52 | Option-name notes (B-39); a warning for ignored Cluster options (B-23); LeaveGroup reasons (B-29); pattern subscriptions (B-21); the coordinator lookup on `until_deadline` (B-26); the sticky assignor (B-19); Admin `create_partitions` and `alter_configs` (B-37); follower fetching (B-03); opt-in SASLprep (B-32). #53 (three flaky tests) and #54 (the reauth ordering test, B-47) were open when this was written |
 
 PRs #18 and #19 have no merge commit in the history this table was built from (not looked up).
 
@@ -264,4 +266,8 @@ behaviour, not open tasks; the entries that could become work are also in `BACKL
   union assertion relies on that. A client-side ASCII-only check for SCRAM user names was declined (other brokers may
   accept non-ASCII names).
 - `acks: 0` confirms only that bytes were written to the socket: see `INVESTIGATIONS.md` section 2 (B-11).
-- A `cluster:` passed to a client together with cluster options ignores those options (`client_lifecycle.rb:75,94`; B-23).
+- A `cluster:` passed to a client together with cluster options ignores those options and logs one warning per client
+  (`client_lifecycle.rb`, `warn_ignored_cluster_options`; B-23).
+- Eager sticky assignment is not verified against a Java member (B-19); follower fetching and pattern subscriptions were
+  tested against the fake broker only (B-03, B-21); SASLprep is off by default and NFKC uses Ruby's Unicode version
+  (B-32); a second Metadata round can follow a consumer's first one (B-48).

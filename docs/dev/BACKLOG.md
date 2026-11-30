@@ -1,6 +1,6 @@
 # Backlog
 
-One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`) plus the changes merged since (PRs #37 to #42, `ef88fbb`). It records facts, not priorities:
+One register of everything that is open or unverified, as of version 0.2.0 (`07c3069`) plus the changes merged since (PRs #37 to #52, `2b03b76`; PRs #53 and #54 were still open when this was written). It records facts, not priorities:
 the order is by area, the ids are stable (`B-01`, ...), and nothing here says what to do first. Flaky tests are not
 listed unless one was seen failing in CI (B-47): the test suite is otherwise treated as stable.
 
@@ -17,7 +17,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 |---|---|---|---|
 | B-01 | Fetch sessions | NOT BUILT | Protocol/Fetch |
 | B-02 | KIP-320 truncation detection | NOT BUILT | Protocol/Fetch |
-| B-03 | Follower fetching, rack-aware fetch | NOT BUILT | Protocol/Fetch |
+| B-03 | Follower fetching, rack-aware fetch | DONE | Protocol/Fetch |
 | B-04 | Fetch v13+ and Produce v12+ (topic ids) | NOT BUILT | Protocol/Fetch |
 | B-05 | A long poll is not interrupted when the assignment changes | PARTIAL | Protocol/Fetch |
 | B-06 | No lag metrics | PARTIAL | Protocol/Fetch |
@@ -33,20 +33,20 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-16 | `Partitioner::RoundRobin` cursor never shrinks and is not wired in | KNOWN LIMIT | Producer |
 | B-17 | Stale-leader handling was never audited | UNVERIFIED | Producer |
 | B-18 | KIP-848 (new group protocol) | NOT BUILT | Consumer/Groups |
-| B-19 | Sticky and cooperative-sticky assignors | NOT BUILT | Consumer/Groups |
+| B-19 | Sticky and cooperative-sticky assignors | PARTIAL | Consumer/Groups |
 | B-20 | Rack-aware assignment | NOT BUILT | Consumer/Groups |
-| B-21 | Pattern subscriptions | NOT BUILT | Consumer/Groups |
+| B-21 | Pattern subscriptions | DONE | Consumer/Groups |
 | B-22 | Only `Async::Kafka.consume` starts its own reactor | KNOWN LIMIT | Consumer/Groups |
-| B-23 | Cluster options passed together with `cluster:` are ignored | KNOWN LIMIT | Consumer/Groups |
+| B-23 | Cluster options passed together with `cluster:` are ignored (with a warning) | KNOWN LIMIT | Consumer/Groups |
 | B-24 | No shipped testing module; `Processor` needs a real consumer | PARTIAL | Consumer/Groups |
 | B-25 | `ConfigError` is not an `ArgumentError` | KNOWN LIMIT | Consumer/Groups |
-| B-26 | The coordinator lookup is the one retry loop not on `until_deadline` | PARTIAL | Consumer/Groups |
+| B-26 | The coordinator lookup is the one retry loop not on `until_deadline` | DONE | Consumer/Groups |
 | B-27 | Explicit rescue lists left on purpose | KNOWN LIMIT | Consumer/Groups |
 | B-28 | Several shutdown entry points and two wait sentinels remain | KNOWN LIMIT | Consumer/Groups |
-| B-29 | LeaveGroup reasons are fixed text | NOT BUILT | Consumer/Groups |
+| B-29 | LeaveGroup reasons are fixed text | DONE | Consumer/Groups |
 | B-30 | Accepted behaviour limits carried over from the 2026-11 handoff | KNOWN LIMIT / UNVERIFIED | Consumer/Groups |
 | B-31 | GSSAPI/Kerberos | NOT BUILT | Security |
-| B-32 | SASLprep for SCRAM | NOT BUILT | Security |
+| B-32 | SASLprep for SCRAM | DONE | Security |
 | B-33 | OAUTHBEARER: token acquisition (OIDC) and `authzid` | NOT BUILT | Security |
 | B-34 | TLS context reload, session resumption tuning, per-broker overrides, delegation tokens | NOT BUILT | Security |
 | B-35 | The re-authentication late-timer fix was tested with a CPU spin only | UNVERIFIED | Security |
@@ -61,7 +61,8 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 | B-44 | Snappy Xerial framing and the lz4 gem choice | UNVERIFIED | Compatibility |
 | B-45 | Default `group.version` for KIP-848 on 4.0 brokers | UNVERIFIED | Compatibility |
 | B-46 | Research sources not read in full | UNVERIFIED | Compatibility |
-| B-47 | A SASL re-authentication ordering test failed once in CI | UNVERIFIED | Security |
+| B-47 | A SASL re-authentication ordering test failed once in CI | UNVERIFIED (PR #54 open: test timing) | Security |
+| B-48 | A second Metadata round when the fetcher's "no leader yet" mark races the tracker's first round | KNOWN LIMIT | Protocol/Fetch |
 
 ## Protocol/Fetch
 
@@ -89,13 +90,28 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-03. Follower fetching, rack-aware fetch
 
-- **Status:** NOT BUILT
-- **What:** `rack_id` is sent as `""` and `preferred_read_replica` of the response is not used, so a consumer always
-  reads from the partition leader (KIP-392).
-- **Evidence:** `consumer/broker_fetcher.rb:106`.
+- **Status:** DONE (unreleased, PR #51), with the limits below
+- **What:** The consumer option `client_rack` (String, default nil, Java `client.rack`) is sent as the Fetch `rack_id`
+  (it was always `""`) and as `rack_id` in the group subscription (ConsumerProtocolSubscription v3, written only when the
+  option is set; without it the subscription is still v0). `preferred_read_replica` (Fetch v11+, we negotiate up to v12)
+  is honoured: the node a partition is fetched from is its preferred replica or its leader (`Positions::PartitionState#fetch_node`);
+  `Positions` indexes partitions by that node, so the per-broker fetch fibers, eviction and wake-ups are unchanged, and
+  positions and offsets are untouched. The consumer goes back to the leader when the replica is not in the metadata (at
+  once, or when a refresh drops it), when a request to it fails with a transient or connection error (after the usual
+  backoff), when it answers OFFSET_OUT_OF_RANGE (the position is not reset, the leader is asked), when the leader
+  changes, and when `metadata_max_age` has passed since the leader last named the replica (each answer that names it
+  renews that).
+- **Evidence:** `consumer/config.rb` (`client_rack`), `consumer/broker_fetcher.rb` (`rack_id: settings.client_rack || ""`),
+  `consumer/fetcher.rb` (`follow_preferred_replica`, `back_to_leader`, `expire_replicas`, `from_replica?`),
+  `consumer/positions.rb` (`prefer_replica`, `fetch_node`), `consumer/group/member.rb` (subscription blob),
+  `protocol/consumer_protocol.rb`; tests in `test/async/kafka/consumer_follower_fetching.rb` (the fake broker has replicas
+  that serve a shared log); the option guide section "Follower fetching" is in `docs/consumer.md`.
 - **Origin:** PLAN 6a and 6b notes.
-- **Known / not known:** Known: no code path uses a replica. Not known: nothing else.
-- **Repro:** n/a.
+- **Known / not known:** Known: nothing re-validates the position against the replica's log: no
+  `OffsetsForLeaderEpoch`, `last_fetched_epoch` is still -1 (B-02). Not verified: a real broker running
+  `replica.selector.class=RackAwareReplicaSelector` (the unit tests use the fake broker only). `rack_id` is sent in
+  subscriptions but no assignor uses it (B-20).
+- **Repro:** `bundle exec sus test/async/kafka/consumer_follower_fetching.rb`.
 
 ### B-04. Fetch v13+ and Produce v12+ (topic ids)
 
@@ -309,19 +325,32 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-19. Sticky and cooperative-sticky assignors
 
-- **Status:** NOT BUILT
-- **What:** Only `Range` and `RoundRobin` exist, and rebalances are eager (all partitions are revoked). A custom assignor
-  is any object with `#name` and `#assign(members, partitions)`; `Member` already carries owned partitions and the
-  generation of v1+ subscriptions "for a later sticky assignor".
-- **Evidence:** `consumer/assignors.rb:43,66`, `:18-26` (the `Member` data), `consumer/group/member.rb:569`.
+- **Status:** PARTIAL (unreleased, PR #49: the eager sticky assignor is built, cooperative-sticky is not)
+- **What:** `Assignors::Sticky` (protocol name `sticky`, eager, selected with `partition_assignors: [:sticky]` or a
+  `Sticky.new` instance) keeps each member's previous partitions while they are still valid (still subscribed, the
+  partition exists), settles conflicting claims by the highest generation (a tie goes to the smaller member id), gives
+  unowned partitions to the least-loaded eligible member, then moves partitions, directly or along a chain of members,
+  until the counts differ by at most one where the subscriptions allow. It is deterministic. `Group::Member` remembers
+  its last assignment and generation and, for an assignor that answers `#subscription_metadata`, sends them as owned
+  partitions and generation in a v2 subscription (v3 with a `client_rack`) plus a user-data blob in the layout of Java's
+  `StickyAssignor` (`Sticky.encode_user_data`), which the assignor also reads when a Java member sends no owned
+  partitions. Still missing: cooperative-sticky (incremental cooperative rebalancing; rebalances stay eager and revoke
+  everything), and the other assignors are unchanged (`Range`, `RoundRobin`).
+- **Evidence:** `consumer/assignors.rb` (`Sticky`, `Sticky.encode_user_data` / `.decode_user_data`, `Member`),
+  `consumer/group/member.rb` (`subscription_metadata` use), `protocol/consumer_protocol.rb` (`encode_subscription`
+  with `owned_partitions:`, `generation_id:`); tests `test/async/kafka/group_sticky_assignor.rb`, `group_assignors.rb`,
+  `group_basic.rb` (two-member sticky group).
 - **Origin:** PLAN milestones 6b notes and 9; README status line.
-- **Known / not known:** n/a.
-- **Repro:** n/a.
+- **Known / not known:** UNVERIFIED: the user-data layout was written from Java's `StickyAssignor` format and never
+  checked against a Java member or a real broker, so a mixed group of Java and Ruby sticky members is untested. Not
+  known how it behaves on a very large group (never measured).
+- **Repro:** `bundle exec sus test/async/kafka/group_sticky_assignor.rb`.
 
 ### B-20. Rack-aware assignment
 
 - **Status:** NOT BUILT
-- **What:** `rack_id` is read from subscriptions and carried in `Assignors::Member` but the assignors ignore it.
+- **What:** `rack_id` is read from subscriptions and carried in `Assignors::Member` but the assignors ignore it. Our own
+  members now send theirs when `client_rack` is set (B-03), so a rack-aware assignor would have the data.
 - **Evidence:** `consumer/assignors.rb:9,22-24`, `consumer/group/member.rb:569`.
 - **Origin:** PLAN milestone 6b notes.
 - **Known / not known:** n/a.
@@ -329,13 +358,23 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-21. Pattern subscriptions
 
-- **Status:** NOT BUILT
-- **What:** `subscribe` takes explicit topic names, each validated as a topic name; there is no regular-expression
-  subscription and no mechanism to follow new matching topics.
-- **Evidence:** `consumer.rb:197-209`; `docs/consumer-groups.md:204`.
+- **Status:** DONE (unreleased, PR #47), with the limits below
+- **What:** `Consumer#subscribe` takes Regexps, alone or mixed with topic names (`Processor` and `Async::Kafka.consume`
+  pass `topics` straight through). A Regexp must match the whole topic name like Java's `Pattern#matches` (an anchored
+  copy is built once per subscribe: `/orders/` does not match "orders-dlq", `/orders.*/` does). Patterns are resolved
+  against full cluster metadata (a forced refresh); internal topics (`is_internal`) and topics with an error never match.
+  The JoinGroup subscription lists concrete names: the matches plus the explicit names (kept even if that topic does
+  not exist yet), sorted. Patterns are resolved again on every join and at each `metadata_max_age` check of the topic
+  watch; a changed set of matches (topic created or deleted) requests a rejoin, a new non-matching or internal topic
+  does not. A pattern with no match joins with an empty subscription (no partitions) and keeps watching.
+- **Evidence:** `consumer.rb` (`subscribe`), `consumer/group/member.rb` (`anchored`, `resolve_topics`,
+  `pattern_changed?`), `processor.rb` (doc comments); tests in `test/async/kafka/group_patterns.rb` (fake broker);
+  `docs/consumer-groups.md` ("Pattern subscriptions").
 - **Origin:** PLAN milestone 6b notes.
-- **Known / not known:** n/a (found by a search; a differently named implementation is unlikely).
-- **Repro:** n/a.
+- **Known / not known:** Known: new matching topics are noticed at the next `metadata_max_age` check (default 300 s) or
+  join, not at once; every check is a forced refresh of all topics. Not run against a real broker (UNVERIFIED). A
+  Regexp is matched with Ruby semantics, not Java's `java.util.regex`; the dialects differ for some constructs.
+- **Repro:** `bundle exec sus test/async/kafka/group_patterns.rb`.
 
 ### B-22. Only `Async::Kafka.consume` starts its own reactor
 
@@ -350,18 +389,23 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
   the owner decides otherwise.
 - **Repro:** n/a.
 
-### B-23. Cluster options passed together with `cluster:` are ignored
+### B-23. Cluster options passed together with `cluster:` are ignored (with a warning)
 
-- **Status:** KNOWN LIMIT
-- **What:** `Producer.new` and `Consumer.new` (and so `Processor`) accept Cluster options (`connect_timeout:`,
+- **Status:** KNOWN LIMIT (unreleased, PR #45: a warning was added, the options are still ignored)
+- **What:** `Producer.new`, `Consumer.new` (and so `Processor`) and `Admin.new` accept Cluster options (`connect_timeout:`,
   `metadata_min_age:`, `socket_factory:`, `security_protocol:`, ...). With `cluster:` they are accepted by name (an
-  unknown name still raises with a "did you mean" hint) but their values are dropped without a warning: the shared
-  cluster keeps its own settings. The code comments say so.
-- **Evidence:** `client_lifecycle.rb:75,89-94`, `producer.rb:66-67`, `consumer.rb:81-82`, `options.rb:78-91`.
+  unknown name still raises with a "did you mean" hint) but their values are dropped: the shared cluster keeps its
+  own settings. Now one warning per client construction is logged through the client's logger (Console by default),
+  naming the ignored options and saying the shared cluster keeps its own settings. Only options passed explicitly
+  warn; options that are both client and cluster options (`client_id`, `clock`, `random`, `logger`) are treated as
+  client options and never reported. There is no raise.
+- **Evidence:** `client_lifecycle.rb` (`setup_cluster!`, `warn_ignored_cluster_options`), `options_reference.rb`,
+  `docs/OPTIONS.md`, `docs/admin.md`; tests in `test/async/kafka/ignored_cluster_options.rb` (producer, consumer,
+  no-warn cases; Admin goes through the same method, not covered by its own test there).
 - **Origin:** RECOMMENDATIONS A-L4 follow-up (re-verified in this audit).
 - **Known / not known:** Not known: whether the values of such options are validated (`Cluster.new` is not called when
   a cluster is given, so probably not; not tested).
-- **Repro:** n/a.
+- **Repro:** `bundle exec sus test/async/kafka/ignored_cluster_options.rb`.
 
 ### B-24. No shipped testing module; `Processor` needs a real consumer
 
@@ -386,13 +430,22 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-26. The coordinator lookup is the one retry loop not on `until_deadline`
 
-- **Status:** PARTIAL
-- **What:** `Retry.until_deadline` replaced the hand-written loops of I-M3; the coordinator lookup still uses
-  `Retry.run` (the original single use) with its own `rescue ConnectionError, NoBrokerAvailableError`.
-- **Evidence:** `consumer/group/coordinator.rb:145` (`Retry.run`), `:173`.
-- **Origin:** RECOMMENDATIONS I-M3 (remainder).
-- **Known / not known:** n/a.
-- **Repro:** n/a.
+- **Status:** DONE (unreleased, PR #48)
+- **What:** `Coordinator#lookup` now runs on `Retry.until_deadline` (absolute limit on the settings clock,
+  `Retry::Backoff.from(settings)`, jitter 0.2). Its classifier keeps the old policy: retry the broker's `retriable?`
+  answers and connection failures that are `maybe_delivered?` (the lookup is idempotent), raise anything else as it
+  is; `attempts` still bounds the attempts. `Retry.run`, `Retry::Annotation` (`retry_attempts`), `NEVER_RETRIED`,
+  `retryable?` and `retriable_error?` were removed (no callers left). The `on_retry` metadata refresh on
+  `NoBrokerAvailableError` and its explicit rescue are kept (B-27). Admin (3 attempts) and the heartbeat
+  (`attempts: 1`) use the same code and behave as before.
+- **Evidence:** `consumer/group/coordinator.rb` (`lookup`, `lookup_classifier`, `lookup_retry`), `retry.rb`;
+  tests in `test/async/kafka/coordinator_lookup.rb`,
+  `test/async/kafka/retry.rb`.
+- **Origin:** RECOMMENDATIONS I-M3 (remainder, now closed).
+- **Known / not known:** Behaviour difference: the re-raised error no longer carries `retry_attempts` (nothing read
+  it). PR #53 (open when this was written) makes two of the new tests independent of machine speed: they used a real
+  0.1 s deadline that also bounds dialling, which failed under CPU load.
+- **Repro:** `bundle exec sus test/async/kafka/coordinator_lookup.rb`.
 
 ### B-27. Explicit rescue lists left on purpose
 
@@ -400,7 +453,7 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 - **What:** The review proposed `rescue Error => e; raise unless e.transient?` everywhere. A few sites still list
   `ConnectionError, NoBrokerAvailableError, ...` explicitly, each with a comment explaining why a retriable
   `KafkaError` must (or must not) propagate there.
-- **Evidence:** `consumer/group/coordinator.rb:108-110,172-173`, `consumer/group/member.rb:703-704`,
+- **Evidence:** `consumer/group/coordinator.rb` (`rescue ConnectionError, NoBrokerAvailableError` in `request` and in `lookup_retry`; method names, the lines moved with PR #48), `consumer/group/member.rb:703-704`,
   `consumer/group/topic_watch.rb:51-52,66-67`, `consumer/offsets.rb:153,164-166`, `producer.rb:360`.
 - **Origin:** RECOMMENDATIONS I-H2 (remainder).
 - **Known / not known:** n/a.
@@ -422,12 +475,21 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-29. LeaveGroup reasons are fixed text
 
-- **Status:** NOT BUILT
-- **What:** LeaveGroup carries a fixed reason string such as "the consumer unsubscribed"; there is no richer reason.
-- **Evidence:** `consumer/group/member.rb:236`.
+- **Status:** DONE (unreleased, PR #46)
+- **What:** LeaveGroup now says why the member leaves. Defaults: `close` "the consumer is closing", `unsubscribe` "the
+  consumer unsubscribed", and a leave caused by the poll interval "poll interval exceeded: no poll call for <n>s
+  (max_poll_interval); ...". `Consumer#close(commit:, reason:)` and `Consumer#unsubscribe(reason:)` take an optional
+  String (a non-String raises `ArgumentError`); it is cut to 255 characters (a non-UTF-8 reason is converted first).
+  The fatal-error, `abandon!` and `orphaned!` paths send no LeaveGroup at all, so they have no reason. Found on the
+  way: `ClientVersions::PREFERRED_MAX` capped LeaveGroup at v4, so the reason field (v5+) was never on the wire; it is
+  now 5. Negotiation still takes the minimum with the broker's maximum, and below v5 no reason is sent.
+- **Evidence:** `consumer/group/member.rb` (`DEFAULT_REASONS`, `clamp_reason`, `leave_group`, `leave_idle`),
+  `consumer.rb` (`close`, `unsubscribe`, `check_reason!`), `versions.rb` (`"LeaveGroup" => 5`); tests in
+  `test/async/kafka/group_shutdown.rb` assert the reason on the wire (defaults, custom, poll interval, truncation, type
+  check, v4 without a reason, abandon without a LeaveGroup); `docs/consumer-groups.md` ("The LeaveGroup reason").
 - **Origin:** PLAN milestone 6b notes.
-- **Known / not known:** n/a.
-- **Repro:** n/a.
+- **Known / not known:** Not checked against a real broker's logs (UNVERIFIED); the fake broker records what was sent.
+- **Repro:** `bundle exec sus test/async/kafka/group_shutdown.rb`.
 
 ### B-30. Accepted behaviour limits carried over from the 2026-11 handoff
 
@@ -455,13 +517,26 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-32. SASLprep for SCRAM
 
-- **Status:** NOT BUILT
-- **What:** Passwords are used as UTF-8 bytes without SASLprep normalisation, so a non-ASCII password that the broker
-  stored in normalised form may not match.
-- **Evidence:** `security/sasl/scram.rb:16` (comment) and the SASL docs.
+- **Status:** DONE (unreleased, PR #52), as an opt-in, with the limits below
+- **What:** `sasl: {saslprep: true}` (SCRAM only; any other mechanism raises `ConfigError`) prepares the user name and
+  the password with SASLprep (RFC 4013) before use: map B.1 to nothing and C.1.2 to a space, NFKC, reject the
+  prohibited classes (C.2.1, C.2.2, C.3, C.4, C.6 to C.9) and apply the bidirectional rule. Prohibited input raises
+  `ConfigError` at configuration time (for a callable password, when it is resolved), naming the field and never the
+  value. The default is `false`, for parity with Kafka's Java client, which does not apply SASLprep: the raw UTF-8
+  bytes are used. (The PR's first commit applied it by default; a later commit of the same PR made it opt-in.)
+- **Evidence:** `security/sasl/saslprep.rb`, `security/sasl/saslprep/tables.rb` (generated from RFC 3454 tables),
+  `security/sasl.rb` (`Sasl.saslprep`, `Config` option `saslprep`), `security/sasl/scram.rb`; tests in
+  `test/async/kafka/security_saslprep.rb` (RFC 4013 section 3 examples, prohibited classes, bidi, unassigned code
+  points, ASCII identity, no value in messages, SCRAM proofs for non-ASCII passwords computed with Python);
+  `docs/SECURITY.md` ("SASLprep").
 - **Origin:** PLAN milestone 8 notes.
-- **Known / not known:** Not known: whether any real broker stores non-ASCII credentials in a way that needs it.
-- **Repro:** n/a.
+- **Known / not known:** Known limits: NFKC uses the Unicode version of the running Ruby, not Unicode 3.2 as the RFC
+  pins (a few rare characters normalise differently, as in most SASLprep libraries); the bidi tables D.1 and D.2
+  follow the current Unicode Bidi_Class (generated with Python's `stringprep`), not the 3.2 lists; unassigned code points
+  are allowed (the RFC's query-string rule). Not known: whether any real broker stores credentials in prepared form
+  (the original open question); not run against a real broker. With `saslprep: true` a credential that differs
+  after NFKC reaches a broker in prepared form, which fails against a broker that stored the raw form.
+- **Repro:** `bundle exec sus test/async/kafka/security_saslprep.rb`.
 
 ### B-33. OAUTHBEARER: token acquisition (OIDC) and `authzid`
 
@@ -492,7 +567,8 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
   a busy reactor was not exercised.
 - **Evidence:** `connection.rb:265,276,551-556`; `test/async/kafka/security_reauth.rb:475-512`.
 - **Origin:** PR #31 / INVESTIGATIONS section 5.
-- **Known / not known:** See the investigation.
+- **Known / not known:** See the investigation. The one CI failure of a re-authentication test (B-47) was traced by PR #54
+  to the fake's expiry timing, not to this code path; that does not exercise a real GC pause either.
 - **Repro:** `test/async/kafka/security_reauth.rb` (part of the unit suite).
 
 ## Admin
@@ -521,16 +597,26 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 ### B-37. Admin: everything beyond create/list/delete topic
 
 - **Status:** PARTIAL
-- **What:** `describe_configs(:topic | :broker, name, keys:)` exists (read-only, `ConfigEntry` per config, topics from
-  any broker, a broker's configs from that broker) and so do the group calls of B-36. Still not built: alter and
-  incremental-alter configs, partition changes (`CreatePartitions`), ACLs, group offsets (`OffsetFetch` /
-  `OffsetDelete` for a group), describing a cluster or log dirs, consumer-group member removal.
-- **Evidence:** `admin.rb:206` (`describe_configs`); `protocol/codegen/apis.rb:9-30` lists no message for the
-  missing ones.
+- **What:** Built: `describe_configs(:topic | :broker, name, keys:)` (read-only, `ConfigEntry` per config, topics from
+  any broker, a broker's configs from that broker), the group calls of B-36, and, unreleased (PR #50),
+  `create_partitions(topic, count, validate_only: false)` (CreatePartitions; `count` is the new total; the mapped
+  per-topic error is raised, for example `InvalidPartitions` or `UnknownTopicOrPartition`; it goes through the
+  controller and waits until the metadata shows the new count unless `validate_only`) and
+  `alter_configs(:topic | :broker, name, set: {}, delete: [])` (IncrementalAlterConfigs SET and DELETE; a topic via the
+  controller, a broker on that broker; `ConfigError` on bad input; the mapped error, for example `InvalidConfig`,
+  is raised). Both messages are generated from the Kafka 4.0.0 schemas (preferred max versions 3 and 1). Still not
+  built: APPEND and SUBTRACT operations of IncrementalAlterConfigs and the legacy `AlterConfigs`, partition
+  reassignment, ACLs, group offsets (`OffsetFetch` / `OffsetDelete` for a group), describing a cluster or log dirs,
+  consumer-group member removal, delegation tokens.
+- **Evidence:** `admin.rb` (`describe_configs`, `create_partitions`, `alter_configs`), `protocol/codegen/apis.rb`,
+  `versions.rb`, `protocol/messages/{create_partitions,incremental_alter_configs}_{request,response}.rb`; tests in
+  `test/async/kafka/admin.rb` (success, INVALID_PARTITIONS, INVALID_CONFIG, validate_only, broker routing, validation,
+  closed admin) against the fake broker (`fake_broker.rb` handles keys 37 and 44); `docs/admin.md`.
 - **Origin:** PLAN milestone 10b.
 - **Known / not known:** `describe_configs` does not request synonyms or documentation, and `:broker_logger`
-  resources are not offered. Not run against a real broker (UNVERIFIED).
-- **Repro:** n/a.
+  resources are not offered. Nothing was run against a real broker (UNVERIFIED): the unit tests use the fake broker.
+  The APPEND/SUBTRACT omission is read from the code (`set:` and `delete:` are the only parameters).
+- **Repro:** `bundle exec sus test/async/kafka/admin.rb`.
 
 ### B-38. Admin is outside `ClientLifecycle`, `Options` and `KAFKA_BOOTSTRAP_SERVERS`
 
@@ -549,11 +635,15 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
 
 ### B-39. Java option-name accuracy notes in the option schemas
 
-- **Status:** PARTIAL
+- **Status:** PARTIAL (rows 1 to 6 applied in PR #44; row 7 is left on purpose)
 - **What:** All 41 Java option names claimed in `docs/OPTIONS.md` exist; none is wrong. Seven optional accuracy fixes
   were found. Edit the schema source and regenerate with `bundle exec rake docs:options` (the checked-in file is
   generated and checked by a test). Line numbers re-checked on this tree; Java defaults are from the Kafka 4.0
   producer and consumer configuration pages as summarised second-hand (see INVESTIGATIONS section 4).
+
+Rows 1 to 6 are applied (the table keeps the original line numbers; the schemas now carry the new text). Row 7 (`linger`, ours
+10 ms against Java 4.0's 5 ms) was deliberately not changed: the entry stays PARTIAL until someone decides whether the
+default should follow Java. PR #44 did not re-fetch the Java defaults from kafka.apache.org.
 
 | # | File:line | Old | New or change |
 |---|---|---|---|
@@ -710,3 +800,41 @@ read-only audit that was not re-checked, it says so. Detailed findings with repr
   the recorded OffsetFetch request; failed on Ruby 3.3 for PR #38 and on 3.4 for PR #41), was fixed in PR #41 by waiting
   for the requests.
 - **Repro:** none; `bundle exec sus test/async/kafka/security_reauth.rb` repeatedly, ideally under CPU load.
+- **Update (PR #54, open when this was written):** the cause was found in the test and the fake, not in the client.
+  The test used `lifetime_ms: 300` with expiry enforced; re-authentication starts at 85 % of the lifetime (pinned),
+  which leaves a margin of 45 ms. `FakeSasl` judges expiry at the moment it *processes* a request, and the fake broker
+  runs in the same reactor as the client, so when the reactor stalls (loaded runner, GC, GVL contention) a request the
+  client wrote before the session ended is processed after `expires_at`: the fake disconnects and the client's read loop
+  raises `ConnectionClosedError ... closed the connection before a response frame` (`connection.rb`, `read_frame`). The
+  client gates requests correctly (`begin_reauth_if_due`, drain, replay). The PR creates the broker of that test with
+  `enforce: false` (the test's purpose, arrival order with at least two re-authentications, is unchanged; expiry
+  enforcement stays covered by other tests in the file). Evidence in the PR: 60 runs under natural load, 0 failures
+  (so it did not reproduce without injected stalls); with a thread holding the GVL in 200 ms bursts, 1 of 100 and 2 of 240
+  runs failed before the fix, with the fake having refused a Metadata request 3.8 and 4.4 ms past expiry, and 0 of 240
+  after it. Once #54 is merged this item is resolved as a test timing problem (B-35's question about a real race in the
+  replay path is not answered by it either way, see B-35).
+- **Not fixed by PR #54:** "re-authenticates before the session the last authentication started expires"
+  (`test/async/kafka/security_reauth.rb:306`) showed the same `ConnectionClosedError` under 80 ms stalls (3 of 24 runs; no
+  failures under natural load). It has the same fake-side-expiry sensitivity and was left alone; UNVERIFIED as a flake
+  of the same kind.
+
+### B-48. A second Metadata round when the fetcher's "no leader yet" mark races the tracker's first round
+
+- **Status:** KNOWN LIMIT (found while fixing flaky tests in PR #53, open when this was written; harmless, never checked
+  against a fix)
+- **What:** When a `Consumer::Fetcher` starts watching a topic, the tracker starts its first Metadata round, and the
+  fetcher's own "no leader yet" mark (`@tracker.stale!([topic])`, without `sent_at`, which always marks) can land while
+  that round is in flight. The tracker then runs a second round for the same topic. Both requests name the topic, never
+  single partitions, so the cost is one extra Metadata request per topic start, and only when the two race.
+- **Evidence:** `consumer/fetcher.rb` (`@tracker.watch` in the watch bookkeeping, `@tracker.stale!` in the routing path),
+  `cluster/metadata_tracker.rb`; the test that exposed it is "fetches each partition from its own leader" in
+  `test/async/kafka/consumer_errors.rb` (near line 210), which asserted exactly one Metadata request. PR #53's
+  measurement: 14 of 300 iterations under CPU load (8 busy processes) had 2 requests, always `["t"]`, never per
+  partition. The test now asserts that every request names exactly `["t"]` and that there are at most 2.
+- **Origin:** PR #53 body, 2026-11-30.
+- **Known / not known:** Known: the mechanism as the PR describes it, and that the count never exceeded 2 in the
+  measurement. Not known: whether the same race costs more on a consumer with many topics (not measured), and whether the
+  mark could skip the second round (a fix was not tried). UNVERIFIED by this audit: read from the PR text, the code was
+  not re-run.
+- **Repro:** `bundle exec sus test/async/kafka/consumer_errors.rb` under CPU load (8 or more busy `ruby -e 'loop{}'`
+  processes), before PR #53's assertion change.
