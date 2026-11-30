@@ -46,6 +46,7 @@ module Async
           @logs = Hash.new {|hash, tp| hash[tp] = []}
           @assigned = []
           @revoking = []
+          @held = []
           @positions = {}
           @paused = {}
           @committed = {}
@@ -68,6 +69,7 @@ module Async
           record = ConsumerRecord.build(topic: topic, partition: partition, offset: offset, key: key, value: value,
             headers: headers, timestamp: timestamp)
           @logs[record.topic_partition] << record
+          @held.delete(record.topic_partition)
           @arrived.signal
           record
         end
@@ -83,6 +85,7 @@ module Async
           return [] if tps.empty?
           tps.each do |tp|
             @assigned << tp
+            @held.delete(tp)
             @positions[tp] = @committed.fetch(tp, 0)
             @paused.delete(tp)
           end
@@ -92,7 +95,7 @@ module Async
         end
 
         # Takes partitions away (all of them without arguments), as a cooperative or eager rebalance would: they are
-        # no longer polled, `on_revoked` runs (and may still `commit`; a Processor commits its finished work here and
+        # not assigned again by `poll` until you call `assign` for them or push a new record to them. They are no longer polled, `on_revoked` runs (and may still `commit`; a Processor commits its finished work here and
         # waits for its running handlers first, so this call returns when they are done), then they are unassigned.
         # Returns the revoked partitions.
         def revoke(*partitions)
@@ -104,6 +107,7 @@ module Async
             @callbacks[:on_revoked]&.call(tps)
           ensure
             tps.each {|tp| unassign(tp)}
+            @held.concat(tps)
           end
           tps
         end
@@ -115,6 +119,7 @@ module Async
           tps = partitions.empty? ? @assigned.dup : wrap_all(partitions).select {|tp| @assigned.include?(tp)}
           return [] if tps.empty?
           tps.each {|tp| unassign(tp)}
+          @held.concat(tps)
           @callbacks[:on_lost]&.call(tps)
           tps
         end
@@ -146,7 +151,14 @@ module Async
         def subscribe(topics, on_assigned: nil, on_revoked: nil, on_lost: nil)
           check_open!
           topics = Array(topics)
+          old_subscription = @subscription
           raise ArgumentError, "subscribe needs at least one topic or pattern" if topics.empty?
+          # a changed subscription takes the partitions of topics that are no longer subscribed (on_revoked runs, with
+          # the callbacks of the earlier subscription), as the rebalance of a real consumer does
+          @subscription = topics
+          gone = @assigned.reject {|tp| subscribed?(tp.topic)}
+          @subscription = old_subscription
+          revoke(*gone) unless gone.empty?
           @subscription = topics
           @callbacks = {on_assigned: on_assigned, on_revoked: on_revoked, on_lost: on_lost}.compact
           @callbacks.each do |name, callback|
@@ -316,11 +328,19 @@ module Async
         # Partitions with records, of the subscribed topics, that are not assigned yet.
         def assign_pending
           return unless @subscription
-          fresh = @logs.select {|tp, log| !log.empty? && subscribed?(tp.topic) && !@assigned.include?(tp)}.keys
+          fresh = @logs.select {|tp, log| !log.empty? && subscribed?(tp.topic) && !@assigned.include?(tp) && !@held.include?(tp)}.keys
           assign(*fresh) unless fresh.empty?
         end
 
-        def subscribed?(topic) = @subscription.any? {|t| t.is_a?(Regexp) ? t.match?(topic) : t == topic}
+        # A Regexp must match the whole topic name, like Consumer#subscribe (Java's Pattern#matches).
+        def subscribed?(topic)
+          @subscription.any? {|t| t.is_a?(Regexp) ? anchored(t).match?(topic) : t == topic}
+        end
+
+        def anchored(pattern)
+          tail = (pattern.options & Regexp::EXTENDED).zero? ? "" : "\n"
+          Regexp.new("\\A(?:#{pattern.source}#{tail})\\z", pattern.options)
+        end
 
         def offsets_for(what)
           case what

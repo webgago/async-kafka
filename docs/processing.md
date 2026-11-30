@@ -225,6 +225,8 @@ end
 - Rebalances: `revoke(*partitions)` (all by default) runs `on_revoked`, which for a processor waits for running handlers and
   commits their watermarks; `assign(*partitions)` gives partitions back (they start at the committed offset, so
   unfinished records come again: at-least-once); `lose(*partitions)` is a lost membership (`on_lost`, no commit).
+  Revoked or lost partitions stay unassigned until you `assign` them or push a new record to them. Subscribing to other topics
+  revokes the partitions of topics that are no longer subscribed (`on_revoked` runs); a Regexp must match the whole topic name.
   `fail_next_commit` makes the next commit raise `CommitFailedError`, which shows up as `stale_commits`.
 - It also works as a consumer for your own code: `poll`, `pause`, `resume`, `seek`, `position`, `positions`,
   `assignment`, `paused`, `commit`, `committed`, `lag`, `close`. It does not model fetch buffers, transactions, deserializers

@@ -128,8 +128,10 @@ describe "Async::Kafka::Testing" do
           max_lane_records: 1, ordering: :partition)
         6.times {|i| consumer.push("orders", value: "a#{i}")}
         6.times {|i| consumer.push("orders", value: "b#{i}", partition: 1)}
+        pauses = []
+        consumer.define_singleton_method(:pause) {|*tps| pauses.concat(tps); super(*tps)}
         run = task.async {processor.run {|_m| gate.wait until open}}
-        expect(tk_until {!consumer.paused.empty?}).to be == true
+        expect(tk_until {!pauses.empty?}).to be == true
         open = true
         gate.signal
         expect(tk_until(5) {processor.stats.processed == 12}).to be == true
@@ -161,6 +163,58 @@ describe "Async::Kafka::Testing" do
         consumer.close
         expect {consumer.poll}.to raise_exception(TK::ConsumerClosedError)
         expect(consumer.fetched_lag).to be == {}
+      end
+    end
+
+    it "keeps revoked and lost partitions unassigned until assign or a new push" do
+      Sync do
+        consumer = consumer()
+        events = []
+        consumer.subscribe(["t"], on_assigned: ->(tps) {events << [:assigned, tps]}, on_revoked: ->(tps) {events << [:revoked, tps]},
+          on_lost: ->(tps) {events << [:lost, tps]})
+        consumer.push("t", value: "a")
+        consumer.push("t", value: "b", partition: 1)
+        expect(consumer.poll(timeout: 0.1).size).to be == 2
+        consumer.revoke(TKTP["t", 0])
+        consumer.lose(TKTP["t", 1])
+        expect(consumer.poll(timeout: 0.02)).to be == []
+        expect(consumer.assignment).to be == []
+        consumer.push("t", value: "c")
+        expect(consumer.poll(timeout: 0.1).map(&:value)).to be == ["a", "c"]
+        consumer.assign(["t", 1])
+        expect(consumer.poll(timeout: 0.1).map(&:value)).to be == ["b"]
+        expect(events.map(&:first)).to be == [:assigned, :revoked, :lost, :assigned, :assigned]
+      end
+    end
+
+    it "revokes the partitions of topics that a new subscription drops" do
+      Sync do
+        consumer = consumer()
+        events = []
+        consumer.subscribe(["a", "b"], on_revoked: ->(tps) {events << tps})
+        consumer.push("a", value: "1")
+        consumer.push("b", value: "2")
+        expect(consumer.poll(timeout: 0.1).size).to be == 2
+        consumer.subscribe(["a"])
+        expect(events).to be == [[TKTP["b", 0]]]
+        expect(consumer.assignment).to be == [TKTP["a", 0]]
+        consumer.push("b", value: "3")
+        consumer.push("a", value: "4")
+        expect(consumer.poll(timeout: 0.1).map(&:value)).to be == ["4"]
+      end
+    end
+
+    it "matches a Regexp subscription against the whole topic name" do
+      Sync do
+        consumer = consumer()
+        consumer.subscribe([/orders/])
+        consumer.push("orders-dlq", value: "x")
+        expect(consumer.poll(timeout: 0.02)).to be == []
+        consumer.push("orders", value: "y")
+        expect(consumer.poll(timeout: 0.1).map(&:value)).to be == ["y"]
+        consumer.subscribe([/orders.*/])
+        consumer.push("orders-dlq", value: "z")
+        expect(consumer.poll(timeout: 0.1).map(&:value)).to be == ["x", "z"]
       end
     end
 
