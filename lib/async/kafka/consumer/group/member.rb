@@ -135,6 +135,7 @@ module Async
             @leader = false
             @protocol_name = nil
             @cooperative = nil
+            @alive_at = nil # (real time) when the coordinator last answered this member
             @owned = []
             @owned_generation = -1
             @topics = nil
@@ -507,14 +508,23 @@ module Async
             @committer.forget(partitions)
           end
 
-          # A member whose id the broker no longer knows (UNKNOWN_MEMBER_ID) lost its partitions: others may own them
-          # now. Only cooperative members can still hold any here (an eager one gave them up before joining).
-          def lose_assignment_of_unknown_member
-            return unless cooperative? && @member_id.empty?
+          # A cooperative member keeps its partitions through a rejoin, so it must notice when it can no longer hold
+          # them: the broker no longer knows its id (UNKNOWN_MEMBER_ID), or a whole session_timeout passed without a
+          # sign of life from the coordinator (the heartbeat is stopped while joining, so nobody else would tell: the
+          # broker has expired the member and gave its partitions away). They are then reported as lost, and the member
+          # joins as a new one. An eager member gave its partitions up before joining and has none here.
+          def drop_assignment_if_membership_gone
+            return unless cooperative?
             return if @fetcher.positions.assignment.empty?
+            return unless @member_id.empty? || session_expired?
             give_up_assignment(callback: :on_lost, commit: false)
-            @owned = []
-            @owned_generation = -1
+            reset_identity
+          end
+
+          # Real time (the broker's session is), like the heartbeat's own check.
+          def session_expired?
+            alive = [@alive_at, @heartbeat&.last_success].compact.max
+            !alive.nil? && Runtime::CLOCK.call - alive >= @group.session_timeout
           end
 
           # Gives the assigned partitions up: stops fetching them, runs `callback` (:on_revoked, :on_lost or nil),
@@ -549,7 +559,11 @@ module Async
           def closing_callback = membership_lost? ? :on_lost : :on_revoked
 
           # Whether the member holds an assignment it can commit under (a manual one always).
-          def joined?(mode = @mode) = mode == :manual || (COMMIT_STATES.include?(@state) && @generation >= 0)
+          def joined?(mode = @mode)
+            return true if mode == :manual || (COMMIT_STATES.include?(@state) && @generation >= 0)
+            # a cooperative member that is rejoining still holds its partitions
+            cooperative? && MIDWAY_STATES.include?(@state) && !@fetcher.positions.assignment.empty?
+          end
 
           def reset_identity
             @lost = false
@@ -578,7 +592,7 @@ module Async
             end
             Retry.until_deadline(nil, backoff: @backoff, classify: classify, on_retry: on_retry) do
               check_closing!
-              lose_assignment_of_unknown_member
+              drop_assignment_if_membership_gone
               join = join_group
               sync = sync_group(join)
               finish_join(sync)
@@ -610,6 +624,7 @@ module Async
               @lost = false # a loss reported for the previous generation does not apply to this one
               @leader = response.leader == @member_id
               @protocol_name = response.protocol_name
+              @alive_at = Runtime::CLOCK.call
               @joins += 1
               response
             when Codes::MEMBER_ID_REQUIRED
@@ -665,7 +680,9 @@ module Async
             response = @coordinator.request(message, timeout: @group.rebalance_timeout)
             code = response.error_code
             case code
-            when 0 then response
+            when 0
+              @alive_at = Runtime::CLOCK.call
+              response
             when Codes::ILLEGAL_GENERATION then raise Rejoin
             else
               rejoin_on(code)
@@ -830,6 +847,7 @@ module Async
             @heartbeat = nil
             return unless heartbeat
             @heartbeats_total += heartbeat.beats
+            @alive_at = heartbeat.last_success if heartbeat.last_success
             heartbeat.stop
           end
 

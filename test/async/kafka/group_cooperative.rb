@@ -295,6 +295,47 @@ describe "Async::Kafka::Consumer groups: cooperative rebalancing (KIP-429)" do
     end
   end
 
+  it "reports the kept partitions as lost when the coordinator is out of reach for a whole session while rejoining" do
+    gt_run do |broker, coordinator, events|
+      c1 = coop(broker, "c1", session_timeout: 0.6, heartbeat_interval: 0.05)
+      c2 = coop(broker, "c2")
+      gt_subscribe(c1, "c1", events)
+      gt_subscribe(c2, "c2", events)
+      expect(settle([c1, c2])).to be == true
+      events.clear
+      coordinator.disconnect(11, times: 1000, only: ->(request) {request.client_id == "c1"}) # c1 cannot join any more
+      c3 = coop(broker, "c3")
+      gt_subscribe(c3, "c3", events)
+      expect(ct_until(8) {[c1, c2, c3].each {|c| c.poll(timeout: 0.01)}; events.any? {|e| e[0] == :lost && e[1] == "c1"}}).to be == true
+      expect(events.find {|e| e[0] == :lost && e[1] == "c1"}[2].size).to be == 3
+      expect(c1.assignment).to be == []
+      coordinator.clear_faults
+      expect(settle([c1, c2, c3])).to be == true
+      [c1, c2, c3].each(&:close)
+    end
+  end
+
+  it "gives up the partitions it kept, with callback and commit, when it is closed in the middle of a rejoin" do
+    gt_run do |broker, coordinator, events|
+      6.times {|p| gt_append(broker, "t", p, %w[a b])}
+      c1 = coop(broker, "c1", auto_commit_interval: 60)
+      gt_subscribe(c1, "c1", events)
+      expect(ct_collect(c1, 12).size).to be == 12
+      expect(gt_stable(c1, count: 6)).to be == true
+      events.clear
+      coordinator.delay(11, 5, times: 1, only: ->(request) {request.client_id == "c1" && !request.message.member_id.empty?})
+      c2 = coop(broker, "c2")
+      gt_subscribe(c2, "c2", events)
+      expect(ct_until(8) {c2.poll(timeout: 0.01); c1.group_state == :joining}).to be == true
+      expect(c1.assignment.size).to be == 6 # kept through the rejoin
+      c1.close
+      revoked = events.select {|e| e[0] == :revoked && e[1] == "c1"}
+      expect(revoked.map {|e| e[2].size}).to be == [6]
+      expect(coordinator.group("g").offsets.size).to be == 6
+      c2.close
+    end
+  end
+
   it "revokes the partitions of a topic that the subscription dropped, and keeps the others" do
     gt_run(topics: {"a" => 2, "b" => 2}) do |broker, _coordinator, events|
       c1 = coop(broker, "c1")
