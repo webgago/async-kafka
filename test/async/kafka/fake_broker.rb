@@ -297,6 +297,8 @@ class FakeBroker
     when 16 then list_groups(request)
     when 42 then delete_groups(request)
     when 32 then describe_configs(request)
+    when 37 then create_partitions(request)
+    when 44 then incremental_alter_configs(request)
     when 17, 36 then raise "SASL request without a FakeSasl on the broker"
     else raise "FakeBroker has no handler for api_key #{request.api_key}"
     end
@@ -481,6 +483,49 @@ class FakeBroker
       end)
     end
     Messages::DescribeConfigsResponse.new(results: results)
+  end
+
+  # Grows a topic to `count` partitions led by this broker: UNKNOWN_TOPIC_OR_PARTITION (3) for a missing topic,
+  # INVALID_PARTITIONS (37) unless the count is above the current one. `validate_only` changes nothing.
+  def create_partitions(request)
+    message = request.message
+    results = message.topics.map do |topic|
+      current = @directory.topics[topic.name]
+      code = if current.nil? then 3
+      elsif topic.count <= current.size then 37
+      else 0
+      end
+      @directory.topics[topic.name] = current + Array.new(topic.count - current.size) {@node_id} if code.zero? && !message.validate_only
+      Messages::CreatePartitionsResponse::CreatePartitionsTopicResult.new(name: topic.name, error_code: code,
+        error_message: (code.zero? ? nil : "fake broker says no"))
+    end
+    Messages::CreatePartitionsResponse.new(results: results)
+  end
+
+  # Applies SET (0) and DELETE (1) to directory.topic_configs (topics) or directory.broker_configs (this broker only,
+  # INVALID_REQUEST otherwise). A config named "bad.*" is INVALID_CONFIG (40) and nothing of the resource is applied.
+  # The requests are kept in directory.config_changes. `validate_only` checks without applying.
+  def incremental_alter_configs(request)
+    message = request.message
+    responses = message.resources.map do |resource|
+      reply = Messages::IncrementalAlterConfigsResponse::AlterConfigsResourceResponse
+      name = resource.resource_name
+      table = case resource.resource_type
+      when 2 then @directory.topics.key?(name) ? (@directory.topic_configs[name] ||= {}) : :unknown
+      when 4 then name == @node_id.to_s ? @directory.broker_configs[@node_id] : :wrong_broker
+      end
+      code = if table == :unknown then 3
+      elsif table == :wrong_broker || table.nil? then 42
+      elsif resource.configs.any? {|c| c.name.start_with?("bad.")} then 40
+      else 0
+      end
+      if code.zero? && !message.validate_only
+        resource.configs.each {|c| c.config_operation.zero? ? table[c.name] = c.value : table.delete(c.name)}
+      end
+      reply.new(error_code: code, error_message: (code.zero? ? nil : "fake broker says no"),
+        resource_type: resource.resource_type, resource_name: name)
+    end
+    Messages::IncrementalAlterConfigsResponse.new(responses: responses)
   end
 
   def init_producer_id(request)

@@ -47,8 +47,12 @@ require_relative "describe_configs_request"
 require_relative "describe_configs_response"
 require_relative "sasl_authenticate_request"
 require_relative "sasl_authenticate_response"
+require_relative "create_partitions_request"
+require_relative "create_partitions_response"
 require_relative "delete_groups_request"
 require_relative "delete_groups_response"
+require_relative "incremental_alter_configs_request"
+require_relative "incremental_alter_configs_response"
 
 module Async
   module Kafka
@@ -76,7 +80,9 @@ module Async
           22 => {name: "InitProducerId", request: InitProducerIdRequest, response: InitProducerIdResponse}.freeze,
           32 => {name: "DescribeConfigs", request: DescribeConfigsRequest, response: DescribeConfigsResponse}.freeze,
           36 => {name: "SaslAuthenticate", request: SaslAuthenticateRequest, response: SaslAuthenticateResponse}.freeze,
-          42 => {name: "DeleteGroups", request: DeleteGroupsRequest, response: DeleteGroupsResponse}.freeze
+          37 => {name: "CreatePartitions", request: CreatePartitionsRequest, response: CreatePartitionsResponse}.freeze,
+          42 => {name: "DeleteGroups", request: DeleteGroupsRequest, response: DeleteGroupsResponse}.freeze,
+          44 => {name: "IncrementalAlterConfigs", request: IncrementalAlterConfigsRequest, response: IncrementalAlterConfigsResponse}.freeze
         }.freeze
       end
     end
