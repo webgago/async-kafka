@@ -561,6 +561,8 @@ module Async
             @wakeup.set
             return
           end
+          # still UNKNOWN_LEADER_EPOCH after the tries: the cached epoch may be a deleted topic's (no topic ids to tell)
+          @cluster.forget_leader_epochs([state.topic]) if unknown_leader_epoch?(error)
           state.error_count += 1
           state.backoff_until = clock + backoff(state)
           if error.is_a?(Error) && error.transient?

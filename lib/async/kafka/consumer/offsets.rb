@@ -109,6 +109,7 @@ module Async
           pending = timestamps.dup
           results = {}
           deadline = @clock.call + @api_timeout
+          unknown_epochs = Hash.new(0) # tp => UNKNOWN_LEADER_EPOCH answers so far
           last_error = nil # kept across attempts: running out of time must not hide the broker's real answer
           # Nothing the attempt raises is retried (every failure it can recover from is handled inside, because the
           # attempt keeps its partial results): it asks for another round with Retry::Again, carrying `last_error`.
@@ -147,6 +148,11 @@ module Async
                   error = Errors.exception_for(answer.error_code, "ListOffsets for #{tp}")
                   raise error unless error.retriable?
                   last_error = error
+                  # The broker keeps saying that our cached epoch is newer than its own: it may be a deleted topic's (no
+                  # topic ids to tell), so the refresh that follows may take any epoch.
+                  if answer.error_code == Errors::Code::UNKNOWN_LEADER_EPOCH && (unknown_epochs[tp] += 1) >= 3
+                    @cluster.forget_leader_epochs([tp.topic])
+                  end
                 end
               end
             end

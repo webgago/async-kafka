@@ -103,6 +103,47 @@ describe "Async::Kafka stale metadata handling" do
     end
   end
 
+  describe "a topic created again without topic ids to tell (epochs restart below the cached one)" do
+    def with_old_topic
+      directory = FakeBroker::Directory.new({"t" => [1]})
+      directory.log("t", 0).leader_epoch = 5
+      FakeBroker.run(directory: directory, node_id: 1) do |one, _task|
+        yield one, directory
+      end
+    end
+
+    it "lets the consumer recover after repeated UNKNOWN_LEADER_EPOCH" do
+      with_old_topic do |one, directory|
+        consumer = SM::Consumer.new(bootstrap_servers: one.address, **ct_options)
+        begin
+          directory.log("t", 0).append(%w[a])
+          consumer.assign([SM::TopicPartition["t", 0]], offsets: {SM::TopicPartition["t", 0] => 0})
+          expect(ct_values(ct_collect(consumer, 1))).to be == %w[a]
+          directory.log("t", 0).leader_epoch = 0 # deleted and created again
+          directory.log("t", 0).append(%w[b])
+          expect(ct_values(ct_collect(consumer, 1, seconds: 5))).to be == %w[b]
+          expect(consumer.cluster.cached_metadata.topics["t"].partition(0).leader_epoch).to be == 0
+        ensure
+          consumer.close
+        end
+      end
+    end
+
+    it "lets a ListOffsets lookup recover" do
+      with_old_topic do |one, directory|
+        consumer = SM::Consumer.new(bootstrap_servers: one.address, **ct_options(api_timeout: 4))
+        begin
+          consumer.cluster.refresh_metadata!(force: true)
+          directory.log("t", 0).leader_epoch = 0
+          tp = SM::TopicPartition["t", 0]
+          expect(consumer.end_offsets([tp])).to be == {tp => 0}
+        ensure
+          consumer.close
+        end
+      end
+    end
+  end
+
   describe "producer" do
     it "refreshes the metadata after KAFKA_STORAGE_ERROR (it is a stale-leader error)" do
       FakeBroker.run(topics: {"t" => 1}) do |broker|

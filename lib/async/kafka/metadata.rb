@@ -67,12 +67,14 @@ module Async
       # client's Metadata cache). A partition without an epoch (-1: old broker, or no leader known) is taken as it
       # is, and so is every partition of a topic that now has another topic id (deleted and created again: its epochs
       # start over) or an error. Returns self when nothing had to be kept; a kept leader that this snapshot's
-      # broker list lacks is added to the list.
-      def without_epoch_regressions(previous)
+      # broker list lacks is added to the list. The topics in `except` are taken as they are (see
+      # Cluster#forget_leader_epochs: on brokers without topic ids a re-created topic cannot be told apart).
+      def without_epoch_regressions(previous, except: nil)
         return self if previous.nil?
         known = nil
         kept = topics.to_h do |name, topic|
           old = previous.topics[name]
+          next [name, topic] if except&.include?(name)
           next [name, topic] unless old && old.topic_id == topic.topic_id && topic.error_code.zero?
           changed = false
           partitions = topic.partitions.map do |part|
