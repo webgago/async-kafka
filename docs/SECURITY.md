@@ -74,7 +74,7 @@ protocol; `ssl: {}` means the system trust store, no client certificate) takes `
 `min_version` (`:TLS1_2` default, or `:TLS1_3`), `ciphers`, and `ssl_context` (a ready `OpenSSL::SSL::SSLContext`
 replaces all the others except `hostname_verification`, which also applies to it when it has `verify_hostname` set; it stays your
 object, is not copied, frozen or changed, and its live `verify_mode` decides whether the broker is verified). `sasl:` (required with a SASL protocol) takes `mechanism`,
-`username`/`password`/`authzid` (PLAIN, SCRAM; OAUTHBEARER rejects all three), `token`/`extensions` (OAUTHBEARER; the extensions of a returned `Token`
+`username`/`password` (PLAIN, SCRAM; OAUTHBEARER rejects both), `authzid` (all mechanisms; for OAUTHBEARER it goes into the GS2 header, see below), `token`/`extensions` (OAUTHBEARER; the extensions of a returned `Token`
 are validated like these, and the configuration keeps frozen copies), `saslprep` (SCRAM; default false, see SASLprep below), `scram_min_iterations` (default 4096) and
 `scram_max_iterations` (default 1_000_000, at most 2**31-1): a SCRAM server that asks for a count outside the range
 is refused before the key derivation runs, which would otherwise block the process. Contradictory combinations raise `Async::Kafka::ConfigError` (SASL options with a non-SASL protocol,
@@ -111,10 +111,49 @@ raise `ConfigError` when the configuration is built (for a callable `password:`,
 (re)authentication); the message names the field, never the value. Unassigned code points are allowed (the RFC's
 "query string" rule). ASCII credentials without control characters are unchanged. `saslprep:` must be `true` or
 `false` and is refused with PLAIN. The right-to-left and left-to-right tables follow a recent Unicode version
-(Bidi_Class), not the Unicode 3.2 lists of the RFC, and NFKC uses the Unicode version of your Ruby: a handful of rare characters (for example CJK compatibility ideographs such as U+2F868) normalise differently from the Unicode 3.2 the RFC pins, as in most other SASLprep libraries. OAUTHBEARER never caches: `token:` is called on every
-(re)authentication, which is how you refresh; getting the token (OIDC, client credentials) is the application's job.
+(Bidi_Class), not the Unicode 3.2 lists of the RFC, and NFKC uses the Unicode version of your Ruby: a handful of rare characters (for example CJK compatibility ideographs such as U+2F868) normalise differently from the Unicode 3.2 the RFC pins, as in most other SASLprep libraries. See OAUTHBEARER below for tokens.
 Authorization failures (`TOPIC_/GROUP_/CLUSTER_/TRANSACTIONAL_ID_AUTHORIZATION_FAILED`) are non-retriable
 `Async::Kafka::Errors::*` errors from `produce`, `poll`, `commit` and the Processor.
+
+**OAUTHBEARER (OAuth 2.0 / OIDC).** `token:` is any callable returning the JWT (a String, or `Sasl::Token.new(value:, extensions:)`); it is called on every
+(re)authentication and nothing is cached by the library itself, so a plain callable decides for itself when to refresh. For the common
+OIDC client-credentials flow (Kafka's `sasl.oauthbearer.token.endpoint.url`) use the bundled provider, which is such a callable:
+
+```ruby
+provider = Async::Kafka::Security::OAuth::ClientCredentials.new(
+  token_endpoint_url: "https://idp.example.com/oauth2/token", client_id: "billing", client_secret: -> {read_secret},
+  scope: "kafka", ca_file: "/etc/kafka/idp-ca.pem")
+Async::Kafka::Producer.new(bootstrap_servers: "broker:9095", security_protocol: :sasl_ssl, ssl: {ca_file: "/etc/kafka/ca.pem"},
+  sasl: {mechanism: :oauthbearer, token: provider})
+```
+
+It POSTs `grant_type=client_credentials` (plus `scope` and `params:`) to the endpoint with HTTP Basic client authentication
+(RFC 6749 section 2.3.1; `client_auth: :body` sends `client_id`/`client_secret` as form fields instead), reads `access_token` and
+`expires_in` (falling back to the token's own `exp`; a token of unknown lifetime is never cached), and keeps the token. It is fetched
+again once 80% of its lifetime has passed (`refresh_ratio:`, Java's `sasl.login.refresh.window.factor`), and straight away after the broker rejects it
+(the SASL layer calls `provider.invalidate(token)`; only that token is dropped, never a newer one). Concurrent connections that need a token
+share one request (single flight). `token_type`, when present, must be `bearer`. The request uses Net::HTTP, whose socket I/O the Ruby fiber
+scheduler runs without blocking other fibers under Async (outside a reactor it blocks the caller); it never follows redirects. A plain `http://` endpoint is only accepted
+for localhost, because the client secret is sent in the request. A failure (unreachable endpoint, timeout, 4xx/5xx, an `error` response, a missing `access_token`) raises
+`Async::Kafka::AuthenticationError` ("could not obtain a token: the token endpoint answered 401 invalid_client ...") with no secret in it (the secret is
+masked even if the endpoint echoes it), no `cause`, and nothing logged.
+
+| Kafka (Java) setting | async-kafka |
+| --- | --- |
+| `sasl.oauthbearer.token.endpoint.url` | `token_endpoint_url:` |
+| `sasl.oauthbearer.client.credentials.client.id` / `.client.secret` | `client_id:` / `client_secret:` (String or callable) |
+| `sasl.oauthbearer.scope` | `scope:` |
+| `sasl.login.connect.timeout.ms` / `sasl.login.read.timeout.ms` | `open_timeout:` / `read_timeout:` (seconds; also `write_timeout:`, and `timeout:` for the whole request) |
+| `sasl.login.refresh.window.factor` | `refresh_ratio:` (default 0.8) |
+| `sasl.login.retry.backoff.ms` | not needed: the next authentication retries the request |
+| truststore of the endpoint | `ca_file:`, `ca_path:`, `verify:` |
+
+JWT helpers: `Async::Kafka::Security::OAuth::Jwt.claims(token)`, `.expires_at(token)` and `.subject(token)` base64-decode the payload. They do
+**not** verify the signature (the broker validates the token; the client only needs `exp` to schedule a refresh and `sub` for display), so never use them to trust a token.
+`provider.principal` is the `sub` of the cached token.
+
+`authzid:` with OAUTHBEARER is sent in the GS2 header of RFC 7628 / RFC 5801, `n,a=<authzid>,`, with `=` written `=3D` and `,` written `=2C`. Kafka's
+broker may refuse an authorization id that differs from the token's principal.
 
 **Mismatches.** A TLS client against a plaintext listener, or a plaintext client against a TLS listener, fails fast
 with `Async::Kafka::SecurityProtocolMismatchError` (a `ConnectionError`, because a restarting broker looks the same)

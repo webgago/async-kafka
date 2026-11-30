@@ -28,7 +28,9 @@ Sync do
 end
 ```
 
-The group uses the classic protocol with eager rebalancing. The `range` and `roundrobin` assignors are byte-for-byte
+The group uses the classic protocol. Rebalancing is eager (every member gives up all of its partitions) unless every
+assignor in `partition_assignors:` is cooperative, as with `:cooperative_sticky`; see
+[Cooperative rebalancing](#cooperative-rebalancing-kip-429). The `range` and `roundrobin` assignors are byte-for-byte
 compatible with the Java client, so Java consumers can share a group with this one.
 
 `auto_offset_reset:` applies to partitions that have no committed offset.
@@ -38,6 +40,11 @@ compatible with the Java client, so Java consumers can share a group with this o
 - `on_assigned` runs when the partitions are assigned. The positions are known, and fetching has not started.
 - `on_revoked` runs before the partitions are taken away. The commit follows it.
 - `on_lost` runs when the membership is gone. Nothing is committed.
+
+With an eager protocol the callbacks always get the whole assignment: `on_revoked` every partition the member held,
+`on_assigned` the complete new assignment. With cooperative rebalancing they get only the difference (see below):
+`on_revoked` the partitions that leave this member, `on_assigned` the partitions that are new to it. A partition that
+stays gets no callback and keeps being fetched.
 
 Callbacks run in the member fiber, one at a time, and each is bounded by `rebalance_timeout`. An exception in a callback
 is logged and does not stop the member.
@@ -52,7 +59,7 @@ Async::Kafka::Consumer.open(
   group_id: "billing",
   group_instance_id: "billing-1",                # optional: static membership
   session_timeout: 45, heartbeat_interval: 3, rebalance_timeout: 300,
-  partition_assignors: [:range, :roundrobin],    # also :sticky, or objects with #name and #assign(members, partitions)
+  partition_assignors: [:range, :roundrobin],    # also :sticky, :cooperative_sticky, or objects with #name and #assign(members, partitions)
   enable_auto_commit: true, auto_commit_interval: 5
 ) do |consumer|
   # ...
@@ -64,7 +71,8 @@ end
 ### Assignors
 
 `partition_assignors:` lists assignors in order of preference; the group uses the first one every member supports.
-Each entry is `:range`, `:roundrobin`, `:sticky`, or an object with `#name` and `#assign(members, partitions)`.
+Each entry is `:range`, `:roundrobin`, `:sticky`, `:cooperative_sticky`, or an object with `#name` and
+`#assign(members, partitions)`.
 
 - `range` and `roundrobin` split partitions by a fixed rule and ignore what a member held before.
 - `sticky` (protocol name `sticky`, as in Java's `StickyAssignor`) keeps each member's previous partitions when they
@@ -96,9 +104,61 @@ the two-argument form keeps working and never sees it. `Assignors::Member#rack_i
 With `sticky` the member advertises the partitions it held and the generation in its subscription (consumer protocol v2,
 plus the Java user data, so Java members using `StickyAssignor` can share the group).
 
-The rebalance is still eager: every member gives up all of its partitions before it joins, so `sticky` only makes the
-new assignment mostly equal to the old one (partitions are revoked and assigned again, with the same position).
-`cooperative-sticky` (KIP-429, which revokes only the partitions that move) is not built.
+The `sticky` rebalance is still eager: every member gives up all of its partitions before it joins, so `sticky` only
+makes the new assignment mostly equal to the old one (partitions are revoked and assigned again, with the same
+position). `cooperative_sticky` removes that pause.
+
+### Cooperative rebalancing (KIP-429)
+
+`partition_assignors: [:cooperative_sticky]` (protocol name `cooperative-sticky`, the same as Java's
+`CooperativeStickyAssignor`) turns on incremental rebalancing. The assignment is the one `sticky` computes, with one
+extra rule, the two-phase rule of KIP-429: a partition never changes owner in the rebalance that takes it from the old
+owner. When the sticky result would give a partition to a member while another member still owns it (the owned
+partitions every member sends in its subscription say who owns what), that partition is left unassigned for now.
+
+A rebalance then goes like this, for example when a third member joins two:
+
+1. Every member rejoins and **keeps** its partitions: nothing is revoked up front, and the kept partitions are fetched
+   and delivered by `poll` all the time. The new member is assigned nothing (or only partitions nobody owned).
+2. The owners get an assignment that is missing some of their partitions. They compute `revoked = owned - assigned`,
+   run `on_revoked` with only those, commit only their offsets (with `enable_auto_commit`) and drop them. They run
+   `on_assigned` with only the partitions that are new to them (`assigned - owned`, empty here).
+3. Because something was revoked, they rejoin at once, and the follow-up rebalance gives the freed partitions to their
+   new owner. Members that revoked nothing and were given nothing start no extra rebalance.
+
+A member that leaves, or crashes, frees its partitions without anyone having to revoke them, so a single rebalance
+hands them over and the others only see an `on_assigned` for the new partitions. Partitions whose owner is gone, or
+that nobody claims (an eager member sends no owned partitions), are assigned directly.
+
+`on_lost` is unchanged: when the membership is gone (the heartbeat or JoinGroup says the member id is unknown, or the
+session expired) the member reports every partition it held as lost, commits nothing, and joins as a new member. If the
+subscription drops a topic, the partitions of that topic are revoked before the rejoin and the others are kept.
+
+`poll` returns `[]` once when the assignment changes, but nothing is dropped for the partitions that stay: their
+positions and buffered records are untouched. The `Processor` (see [processing.md](processing.md)) only drains and
+commits the revoked partitions' handlers and goes on processing the others. While a cooperative member rejoins it can
+still commit (under the generation it held), so the processing layer's commits keep flowing during the rebalance.
+
+#### Eager and cooperative members in one group (upgrades)
+
+Like Java, a member runs the cooperative protocol only when **every** assignor in its `partition_assignors:` is
+cooperative. The built-in cooperative assignor is `:cooperative_sticky`; a custom assignor opts in by answering
+`#cooperative?` with `true` (and must follow the two-phase rule itself). A member whose list also has an eager assignor
+(`[:range, :cooperative_sticky]`, `[:cooperative_sticky, :sticky]`) stays eager: it revokes everything before it
+rejoins and sends no owned partitions to the cooperative assignor.
+
+The broker picks the protocol, not the members: the first assignor in preference order that every member supports (the
+most voted when several qualify). That gives Java's rolling upgrade (KIP-429):
+
+1. All members run `[:range, :cooperative_sticky]` (or `[:sticky, :cooperative_sticky]`). Everybody supports both, and
+   everybody prefers the first, so the group keeps working eagerly with `range` (or `sticky`).
+2. Roll the members to `[:cooperative_sticky]`. As soon as one cooperative-only member joins, the only protocol all
+   support is `cooperative-sticky`. The members that are still on the two-assignor list rejoin eagerly (they give up
+   everything first, so nothing is owned twice), and the cooperative ones rebalance incrementally.
+3. When every member is cooperative-only, every rebalance is incremental.
+
+If the cooperative-only members leave while the remaining ones still list an eager assignor first, the group goes back
+to that eager protocol; as long as one cooperative-only member is in the group, an eager assignor cannot be chosen.
 
 ## Committing offsets
 
@@ -142,7 +202,11 @@ fail with `ConsumerClosedError`.
 consumer.generation
 consumer.member_id
 consumer.group_state   # :stable, :rebalancing, ...
+consumer.group_metadata # group id, generation, member id and group instance id, as one value
 ```
+
+`group_metadata` is what `Producer#send_offsets_to_transaction` takes to commit consumed offsets inside a transaction (see
+[Transactions](producer.md#read-process-write)).
 
 ## Leaving the group
 
@@ -189,6 +253,69 @@ id fences the first one, which is fatal for it.
 Static membership needs JoinGroup v5, which is Kafka 2.3 and newer. On an older broker the consumer fails with
 `UnsupportedVersionError` instead of joining as a dynamic member.
 
+## The consumer group protocol (KIP-848, experimental)
+
+Kafka 4.0 brought a second group protocol. Pass `group_protocol: :consumer` (Java's `group.protocol=consumer`) and the
+consumer joins with ConsumerGroupHeartbeat instead of JoinGroup/SyncGroup:
+
+```ruby
+consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", group_id: "billing",
+  group_protocol: :consumer, group_remote_assignor: "uniform") # the assignor is optional
+consumer.subscribe(["orders"], on_assigned: ->(parts) {...}, on_revoked: ->(parts) {...}, on_lost: ->(parts) {...})
+consumer.each_record {|record| handle(record)}
+```
+
+The default stays `:classic`; everything else on this page (callbacks, commits, `poll`, `close`, static membership,
+the Processor) works with both, and the member class behind it is a separate one (`Consumer::Group::ConsumerProtocolMember`).
+
+What changes:
+
+- **The broker assigns.** There is no leader and no client-side assignor: the broker computes the target assignment
+  (`group_remote_assignor: "uniform"` or `"range"`; `nil` is the broker's default, uniform) and sends it with the
+  heartbeat response. `partition_assignors` must not be set with `:consumer` (ConfigError), and `group_remote_assignor`
+  needs `:consumer`. `group_leader?` is always false.
+- **Rebalancing is incremental.** A member keeps fetching the partitions that stay. `on_revoked` gets only the
+  partitions that leave, then `on_assigned` only the ones that arrive, and the member tells the broker what it owns
+  with its next heartbeat; only then does the broker hand the revoked partitions to their new owners. No callback runs
+  for a rebalance that does not change this member's partitions. (The Processor handles this unchanged: its callbacks
+  already work per partition.)
+- **The member epoch replaces the generation.** `consumer.generation` is the member epoch; OffsetCommit and
+  OffsetFetch (v9) carry it, so a commit from a member whose partitions moved on fails with `CommitFailedError`.
+- **The broker sets the pace.** The heartbeat interval comes from the broker's response (Kafka 4.0: 5 s by default,
+  `group.consumer.heartbeat.interval.ms`) and the session timeout is the broker's `group.consumer.session.timeout.ms`
+  (45 s). `heartbeat_interval` only paces the first heartbeat and `session_timeout` only bounds how long the client
+  waits for any answer before it gives the membership up as lost. `rebalance_timeout` is sent when joining (how long a
+  revoke callback may take before the broker fences the member).
+- **Fencing.** FENCED_MEMBER_EPOCH or UNKNOWN_MEMBER_ID (and a heartbeat that gets no answer for `session_timeout`)
+  mean the membership is lost: the partitions stop at once, `on_lost` runs (nothing is committed), and the member joins
+  again with epoch 0. A heartbeat that is answered with a loading or moved coordinator is retried with backoff.
+- **Leaving.** `close` and `unsubscribe` send a heartbeat with epoch -1 (honouring `leave_on_close`). A static member
+  (`group_instance_id`) sends -2 on close instead: the broker keeps its place until the session expires, so a restart
+  with the same instance id gets the same partitions without any rebalance. A second live member with the same
+  instance id fails with UNRELEASED_INSTANCE_ID (fatal for it).
+- **No broker support** (an older broker, or one without `consumer` in `group.coordinator.rebalance.protocols`): the
+  consumer fails with a ConfigError (the `cause` of the ConsumerFatalError that `poll` raises) that suggests
+  `group_protocol: :classic`.
+
+Broker requirements: Kafka 4.0 serves the protocol out of the box (`group.version` finalized at level 1 and
+`group.coordinator.rebalance.protocols=classic,consumer` are the defaults of 4.0.0, checked against the `apache/kafka:4.0.0`
+image). Kafka 3.9 has it only as an early access feature behind `group.coordinator.rebalance.protocols=classic,consumer`.
+A group runs one protocol at a time: give all members of a group the same `group_protocol`. (Kafka 4.0 can convert a
+group between the protocols, `group.consumer.migration.policy` defaults to `bidirectional`, but this client neither
+supports nor tests mixing the two in one live group.)
+
+Limits of phase 1 (no plan to hide them):
+
+- Client-side assignors (sticky, roundrobin, custom objects) do not apply; only the broker's `uniform` and `range`.
+- Pattern subscriptions (`subscribe([/orders.*/])`) are resolved client-side, as with the classic protocol: the member
+  matches the pattern against the cluster's topics every `metadata_max_age` and sends the topic *names* (it does not use
+  the server-side regex subscription of ConsumerGroupHeartbeat v1).
+- The `LeaveGroup` reason is not sent (the heartbeat has no such field; it is only logged).
+- Upgrading or downgrading a live group between the protocols is not supported.
+- Rack-aware assignment follows the broker's assignor; `client_rack` is sent as the member's rack.
+- `Admin` does not describe consumer-protocol groups beyond what DescribeGroups returns (ConsumerGroupDescribe is
+  generated but not used yet).
+
 ## Things to know
 
 ### Fibers
@@ -212,6 +339,7 @@ for that long, the member runs its revoke path, sends LeaveGroup (not for static
 
 ### The rebalance sequence
 
+This is the eager sequence; the cooperative one is described under [Cooperative rebalancing](#cooperative-rebalancing-kip-429).
 Any of these triggers a rebalance: a Heartbeat answer of REBALANCE_IN_PROGRESS, an unknown member or generation, a
 subscribed topic that gained partitions, or a new subscription. The member then:
 
@@ -280,13 +408,14 @@ Async::Kafka.consume([/orders-.*/], group_id: "g") {|message| ...}  # Processor 
 
 ### Protocol versions
 
-The consumer uses FindCoordinator v4, JoinGroup v7, SyncGroup v5, Heartbeat v4, LeaveGroup v4, OffsetCommit v8 and
-OffsetFetch v8 (with `require_stable`). Each is negotiated down for older brokers.
+The consumer uses FindCoordinator v4, JoinGroup v7, SyncGroup v5, Heartbeat v4, LeaveGroup v4, OffsetCommit v9 and
+OffsetFetch v9 (with `require_stable`). Each is negotiated down for older brokers.
 
-Subscriptions are written as consumer protocol v0 (v2 with the `sticky` assignor), and assignments of any version up to 3 are read.
+Subscriptions are written as consumer protocol v0 (v2 with the `sticky` and `cooperative-sticky` assignors), and assignments of any version up to 3 are read.
 
 ### Not yet supported
 
-The cooperative-sticky assignor and incremental (cooperative) rebalancing and the new group protocol (KIP-848).
+The new group protocol (KIP-848) is available as an experiment, see
+[below](#the-consumer-group-protocol-kip-848-experimental).
 
 The `commit:` modes and `ordering:` belong to the [processing layer](processing.md), not to the consumer.

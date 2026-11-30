@@ -20,7 +20,10 @@ Nothing was published before, so no released API is broken. Compared with the 0.
   `Retry.until_deadline`.
 - `Admin` now validates its options: a misspelled or unknown option raises `ConfigError` (with a "did you mean" hint),
   and the messages of an invalid `request_timeout:` or `metadata_wait:` changed.
-- Consumers open up to one more Fetch connection per broker (see "Changed").
+- Behaviour changes an upgrader from the draft can notice (details under "Changed"): up to two Fetch connections per
+  broker (one more handshake and authentication with TLS or SASL), `OffsetCommit` and `OffsetFetch` negotiated up to v9
+  for every consumer, and a producer that bumps its epoch (KIP-360) on `OUT_OF_ORDER_SEQUENCE_NUMBER` instead of
+  resending unchanged. None changes a method signature.
 
 ### Added
 
@@ -47,12 +50,13 @@ Nothing was published before, so no released API is broken. Compared with the 0.
   and a topic created or deleted that changes the matches makes the member rejoin. Backlog B-21.
 - **Consumer: the `sticky` assignor** (`partition_assignors: [:sticky]`): eager rebalancing that keeps each member's
   partitions where it can and moves as few as possible. It sends the owned partitions and generation in its
-  subscription and a Java `StickyAssignor` user-data blob, which has not been checked against a Java member.
-  Cooperative-sticky is still not built. Backlog B-19.
+  subscription and a Java `StickyAssignor` user-data blob, which a Java member accepted in both join orders when it was
+  run against Kafka 4.0.0 (the cooperative variant is listed below). Backlog B-19.
 - **Consumer: follower fetching (KIP-392) with the new `client_rack:` option.** The rack is sent as the Fetch `rack_id`
   and in the group subscription; when the brokers name a preferred read replica the consumer fetches from it and falls
   back to the leader when the replica disappears, fails, answers OFFSET_OUT_OF_RANGE or after `metadata_max_age`.
-  Not verified against a real broker. Backlog B-03.
+  Run against three real Kafka 4.0.0 brokers with `RackAwareReplicaSelector` (Fetch requests go to the follower of the
+  consumer's rack, and to the leader after the follower stops). Backlog B-03.
 - **Consumer: LeaveGroup reasons.** `Consumer#close(reason:)` and `Consumer#unsubscribe(reason:)` take an optional text
   for the broker's logs; the defaults say "the consumer is closing", "the consumer unsubscribed" and, when the poll
   interval was exceeded, how long there was no `poll`. Backlog B-29.
@@ -68,17 +72,52 @@ Nothing was published before, so no released API is broken. Compared with the 0.
   and, after a leader change, checks its position with OffsetsForLeaderEpoch. When the new leader's log is shorter than
   what was read, the position moves back to the truncation point (with a warning); with `auto_offset_reset: :none`,
   `poll` raises the new `Errors::LogTruncationError` (a subclass of `OffsetOutOfRangeError`, with `divergent_offset`).
-  A position restored from a committed offset is checked only after its first fetched batch. Backlog B-02.
+  A position restored from a committed offset is checked only after its first fetched batch. An unclean leader election
+  on three real brokers produced the truncation as described. Backlog B-02.
 - **Consumer: rack-aware `range` and `sticky` assignment (KIP-881 style).** With `client_rack:` set on the members, the
   group leader prefers a member whose rack holds a replica of the partition, after balance (and, for `sticky`, after
   stickiness). A custom assignor can take an optional `partition_racks:` keyword. The matching is this project's own
   and may differ from Java's tie-breaking. Backlog B-20.
 - **Producer: leader hints (KIP-951).** A `NOT_LEADER_OR_FOLLOWER` answer to Produce v10+ names the new leader; the
-  producer updates its cached leader and resends without a Metadata round. Adaptive partitioning is not built.
+  producer updates its cached leader and resends without a Metadata round. Adaptive partitioning is not built. A leader
+  change on three real brokers loses and duplicates nothing, but that test does not show that the hint itself was used.
   Backlog B-14.
 - **`async/kafka/testing` (experimental).** `require "async/kafka/testing"` gives `Testing::Consumer` and
   `Testing::Producer`, in-memory doubles to test handlers and a whole `Processor` without a broker; `Processor.new(topics,
   consumer:)` now accepts any object with the methods it calls. Backlog B-24.
+- **Producer transactions (phase 1).** New options `transactional_id:` and `transaction_timeout:` (default 60 s), and
+  `init_transactions`, `begin_transaction`, `commit_transaction`, `abort_transaction`, `transaction { ... }` (aborts and
+  re-raises on an error), `send_offsets_to_transaction(offsets, group_metadata)` for consume-transform-produce loops,
+  `transaction_state` and `transactional?`. New `Async::Kafka::GroupMetadata` and `Consumer#group_metadata`; new errors
+  `ProducerFencedError` (a `ProducerFatalError`), `TransactionAbortableError` and `TransactionAbortedError`. A
+  transactional id implies idempotence and requires `acks: :all` (other settings raise `ConfigError`); `produce` outside
+  a transaction raises `StateError`. This is transaction protocol v1 (all brokers); the KIP-890 part 2 protocol is not
+  implemented, and only Kafka 4.0.0 was tested. Backlog B-12.
+- **Consumer: the cooperative-sticky assignor and incremental rebalancing (KIP-429).** `partition_assignors:
+  [:cooperative_sticky]` (protocol name `cooperative-sticky`, as in Java). When every configured assignor is
+  cooperative, a rebalance only revokes the partitions that move: `on_revoked` and `on_assigned` receive just those, the
+  partitions a member keeps are never paused or seeked, and `Processor` keeps processing them. One eager assignor in
+  the list keeps the group eager. The upgrade path from `range` (`[:range, :cooperative_sticky]`, then
+  `[:cooperative_sticky]`) is documented. Run against Kafka 4.0.0 with three of our members and with a Java console
+  consumer. Backlog B-19.
+- **Consumer: the next-generation group protocol (KIP-848), opt-in.** `Consumer.new(group_protocol: :consumer,
+  group_remote_assignor: nil | "uniform" | "range")` (Java `group.protocol`, `group.remote.assignor`); the default is
+  still `:classic`. Needs a broker that offers the API (Kafka 4.0 does; a broker without it gives a `ConfigError` that suggests `:classic`).
+  Rebalances are incremental and the broker assigns the partitions, so `partition_assignors` cannot be combined with it.
+  Experimental, phase 1: no client-side assignors, regex patterns are resolved by the client, a live group cannot be
+  migrated between protocols, and it emits no instrumentation events yet. `ConsumerGroupHeartbeat` and
+  `ConsumerGroupDescribe` are generated. Backlog B-18, B-45.
+- **Client instrumentation and metrics.** The `instrumentation:` option of `Producer`, `Consumer`, `Processor`, `Admin`
+  and `Cluster` takes anything with `call(event, payload)` or `instrument(event, payload)` (a lambda,
+  `ActiveSupport::Notifications`). Events (`request.async_kafka`, `producer.batch_sent.async_kafka`,
+  `consumer.fetch.async_kafka`, `processor.handler.async_kafka`, ...) are emitted per request, batch, fetch, commit or
+  handler, never per record, and nothing is built without the option. `Async::Kafka::Metrics` is an opt-in subscriber
+  with counters, gauges and histograms and a `#snapshot`. New guide `docs/metrics.md`. Backlog B-06.
+- **SASL: an OAuth 2.0 client-credentials token provider for OAUTHBEARER.**
+  `Security::OAuth::ClientCredentials` (pass it as `token:`) fetches a token from the token endpoint, caches it and
+  refreshes it at 80 % of its lifetime, and drops a token the broker rejected. `Security::OAuth::Jwt` reads claims
+  without verifying the signature. `authzid:` is now accepted for OAUTHBEARER (it used to raise). Not tested against a
+  TLS token endpoint. Backlog B-33.
 - A warning is now logged once per client when Cluster options (`connect_timeout:`, `socket_factory:`, ...) are passed
   together with `cluster:`; they were already ignored without a message. Backlog B-23.
 
@@ -91,6 +130,18 @@ Nothing was published before, so no released API is broken. Compared with the 0.
 - **Producer: retries wait for the metadata round.** After a stale-leader error (`NOT_LEADER_OR_FOLLOWER` and the like)
   the batch is held until the metadata round it asked for is done, then sent to the new leader, instead of being resent
   to the old one after `retry_backoff` and using up `retries`. `delivery_timeout` still applies. Backlog B-49.
+- **`OffsetCommit` and `OffsetFetch` are negotiated up to v9 for every consumer** (they were v8), so a consumer that
+  uses the classic protocol sends v9 to brokers that support it. Nothing else about the classic commit path changed.
+- **Producer: `OUT_OF_ORDER_SEQUENCE_NUMBER` no longer stalls a partition.** A batch the broker rejects with error 45 that
+  no earlier unacknowledged batch explains used to be resent unchanged until `delivery_timeout`, with every later batch
+  of the partition queued behind it. The producer now bumps its epoch (KIP-360, `InitProducerId` with the current id and
+  epoch) and resends the queued batches in order, falling back to a new producer id when the broker refuses or is too
+  old. A batch an earlier attempt had started to write is failed with the broker's error instead of being resent.
+  Backlog B-10.
+- **A Metadata answer with an older leader epoch is ignored for that partition** (KIP-320), so a lagging broker can no
+  longer take the producer, consumer and admin back to a previous leader. On Fetch, `UNKNOWN_LEADER_EPOCH` (the broker
+  is behind) is retried on the same leader instead of refreshing metadata; a partition whose metadata names another
+  leader at a newer epoch stops being fetched from the old one at once. Backlog B-17.
 - **`Admin` is built like `Producer` and `Consumer`**: it reads `KAFKA_BOOTSTRAP_SERVERS` when neither
   `bootstrap_servers:` nor `cluster:` is given, validates its options against a schema (`Admin::OPTIONS`, with a
   "did you mean" hint for a misspelling) and is listed in `docs/OPTIONS.md`. New options: `retry_backoff:` and
@@ -107,6 +158,12 @@ Nothing was published before, so no released API is broken. Compared with the 0.
   `alter_group_offsets`, `delete_group_offsets`, `reset_group_offsets`, `describe_group` and `delete_group` is repeated up
   to 8 times with an exponential backoff (about 4.5 s with the default `retry_backoff:`), up from 3 attempts. The first
   call for a new group on Kafka 4.0 could fail with `NotCoordinator` while `__consumer_offsets` was being created.
+- **Producer: `KAFKA_STORAGE_ERROR` refreshes the metadata.** It was retried to the same broker without a refresh.
+  Backlog B-17.
+- **ListOffsets sends the cached leader epoch** (it sent -1), so a stale view gets `FENCED_LEADER_EPOCH` or
+  `UNKNOWN_LEADER_EPOCH` as in Java. Backlog B-17.
+- **Admin: `NOT_CONTROLLER` is retried up to 5 times with a growing pause** (0.1 s to 1 s), and so is a connection
+  failure to the controller when nothing was sent; it was one retry with no pause. Backlog B-17.
 - Consumer: one Metadata round, not two, when a topic starts being watched.
 - **LeaveGroup is negotiated up to v5.** The preferred maximum was v4, so the reason field (v5+) was never sent to
   brokers that support it.

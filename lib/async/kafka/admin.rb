@@ -25,7 +25,8 @@ module Async
     #
     # Like the other clients it must be used inside an Async reactor (`Sync { ... }`), and it closes the Cluster it
     # created itself (with `bootstrap_servers:`) but not one it was given (`cluster:`). Requests go to the cluster's
-    # controller; when a broker answers NOT_CONTROLLER the metadata is refreshed and the request sent once more.
+    # controller; when a broker answers NOT_CONTROLLER (or the controller cannot be reached) the metadata is refreshed and the
+    # request sent again, up to five attempts with a growing pause.
     # Group requests go to the group's coordinator (FindCoordinator, looked up again when it moves), `list_groups`
     # asks every broker.
     class Admin
@@ -78,7 +79,7 @@ module Async
         schema.option :client_id, default: "async-kafka-admin", unit: "string", java: "client.id",
           doc: "sent to the brokers in every request"
         schema.import Options::COMMON, :request_timeout, :retry_backoff, :retry_backoff_max, :metadata_wait, :clock,
-          :random, :logger
+          :random, :logger, :instrumentation
         schema.amend :request_timeout, doc: "how long the broker may take to carry out one request"
         schema.amend :retry_backoff, doc: "first delay before the coordinator of a group is looked up again " \
           "(jittered, exponential up to retry_backoff_max)"
@@ -102,7 +103,7 @@ module Async
       #                    (default 30); the call fails with the topic's own error when it does not
       def initialize(bootstrap_servers: nil, cluster: nil, **options)
         resolved = setup_cluster!("Admin", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
-          options: options, forward: %i[client_id clock random logger])
+          options: options, forward: %i[client_id clock random logger instrumentation])
         @request_timeout = resolved[:request_timeout]
         @request_timeout_ms = (@request_timeout * 1000).to_i
         @metadata_wait = resolved[:metadata_wait]
@@ -588,6 +589,8 @@ module Async
         end
       end
 
+      CONTROLLER_ATTEMPTS = 5
+
       def with_controller
         attempts = 0
         begin
@@ -599,9 +602,12 @@ module Async
           raise Errors.exception_for(Errors::Code::NOT_CONTROLLER, "node #{node}") if
             results.any? {|r| r.error_code == Errors::Code::NOT_CONTROLLER}
           response
-        rescue Errors::NotController
-          retry if attempts < 2
-          raise
+        rescue Errors::NotController, ConnectionError => e
+          # A controller election takes longer than one metadata round: retry with a growing pause, and also when the
+          # controller could not be reached at all (nothing was sent, so resending is safe).
+          raise if attempts >= CONTROLLER_ATTEMPTS || e.is_a?(ConnectionError) && !e.safe_to_resend?
+          sleep([0.1 * (2**(attempts - 1)), 1.0].min)
+          retry
         end
       end
 

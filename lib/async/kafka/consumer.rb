@@ -4,6 +4,7 @@ require "set"
 require "async"
 
 require_relative "errors"
+require_relative "group_metadata"
 require_relative "topic_partition"
 require_relative "owner_watch"
 require_relative "client_lifecycle"
@@ -47,7 +48,8 @@ module Async
     # fiber, including from inside `each_record`.
     #
     # Consumer groups (`group_id:` + `subscribe`): the classic protocol with eager rebalancing, range and roundrobin
-    # assignors, static membership, offset commit/fetch (see Consumer::Group). Membership runs in fibers of its own
+    # assignors, static membership, offset commit/fetch (see Consumer::Group). `group_protocol: :consumer` selects the
+    # next-generation protocol of KIP-848 instead (experimental: broker-side assignment, incremental rebalancing). Membership runs in fibers of its own
     # (a member fiber and a heartbeat fiber), never in `poll`:
     #
     #   consumer = Async::Kafka::Consumer.new(bootstrap_servers: "localhost:9092", group_id: "billing")
@@ -108,6 +110,9 @@ module Async
       #
       # Groups:
       # group_id::                  enables `subscribe`, and `commit` / `committed` (also with `assign`)
+      # group_protocol::            :classic (default) or :consumer, the KIP-848 protocol (experimental, see
+      #                             docs/consumer-groups.md); group_remote_assignor:: the broker-side assignor of :consumer
+      #                             ("uniform", "range"; default: the broker's)
       # group_instance_id::         static membership: restarting with the same id within session_timeout keeps the
       #                             partitions without a rebalance (and the member does not send LeaveGroup on close
       #                             unless leave_on_close is true)
@@ -118,7 +123,7 @@ module Async
       #                             also bounds every callback
       # max_poll_interval::         seconds without any `poll` call after which the member leaves the group on its own
       #                             (default: rebalance_timeout; nil turns it off)
-      # partition_assignors::       :range, :roundrobin, :sticky or objects with #name and #assign, in order of preference
+      # partition_assignors::       :range, :roundrobin, :sticky, :cooperative_sticky or objects with #name and #assign, in order of preference
       #                             (see Consumer::Assignors)
       # enable_auto_commit, auto_commit_interval::  see above
       # leave_on_close::            send LeaveGroup on close (default: true, false for static members)
@@ -136,7 +141,7 @@ module Async
       #                             connections by itself (a group member without LeaveGroup)
       def initialize(bootstrap_servers: nil, cluster: nil, **options)
         resolved = setup_cluster!("Consumer", OPTIONS, bootstrap_servers: bootstrap_servers, cluster: cluster,
-          options: options, forward: %i[client_id clock random logger], unchecked: options[:group_id].nil? ? GROUP_ONLY : [])
+          options: options, forward: %i[client_id clock random logger instrumentation], unchecked: options[:group_id].nil? ? GROUP_ONLY : [])
         @key_deserializer = resolved[:key_deserializer]
         @value_deserializer = resolved[:value_deserializer]
         @settings = Config.settings(resolved)
@@ -156,7 +161,7 @@ module Async
           @committer = Group::Committer.new(coordinator: @coordinator, settings: @settings,
             identity: -> {@member ? @member.commit_identity : Group::ANONYMOUS},
             on_membership_error: ->(code, identity) {@member&.membership_error(code, identity)},
-            closed: -> {@closed})
+            closed: -> {@closed}, consumer_protocol: @group.consumer_protocol?)
         end
       end
 
@@ -313,6 +318,17 @@ module Async
         id.nil? || id.empty? ? nil : id
       end
 
+      # A snapshot of the consumer's group membership (group id, generation, member id, group instance id) for
+      # `Producer#send_offsets_to_transaction`. Take it right before the call: it goes stale when a rebalance moves
+      # the generation, and the group coordinator then rejects the transactional offset commit (the transaction can
+      # only be aborted). Raises ConfigError without a group_id.
+      def group_metadata
+        require_group!("group_metadata")
+        check_open!
+        GroupMetadata.new(group_id: @group.group_id, generation_id: generation, member_id: member_id.to_s,
+          group_instance_id: @group.group_instance_id)
+      end
+
       # :unjoined, :joining, :syncing, :stable, :rebalancing, :failed or :closed; nil without a group_id.
       def group_state
         return nil unless @group
@@ -382,7 +398,9 @@ module Async
           max_records.is_a?(Integer) && max_records.positive?
         check_open!
         @member&.polled!
+        started = @runtime.instrumenter && @runtime.now
         records = @fetcher.poll(timeout, max_records)
+        instrument_poll(started, timeout, records) if started
         @key_deserializer || @value_deserializer ? deserialize_records(records) : records
       end
 
@@ -502,6 +520,12 @@ module Async
 
       private
 
+      def instrument_poll(started, timeout, records)
+        @runtime.instrumenter.call(Instrumentation::Events::CONSUMER_POLL, {
+          duration: @runtime.now - started, timeout: timeout, records: records.size, empty: records.empty?
+        })
+      end
+
       def check_reason!(reason)
         raise ArgumentError, "reason must be a String or nil, got #{reason.class}" unless reason.nil? || reason.is_a?(String)
       end
@@ -569,8 +593,10 @@ module Async
         raise ConfigError, "#{what} needs a group_id (Consumer.new(group_id: ...))" unless @group
       end
 
+      # The membership of the protocol the options chose (group_protocol): both answer the same interface.
       def group_member
-        @member ||= Group::Member.new(fetcher: @fetcher, cluster: @cluster, coordinator: @coordinator,
+        klass = @group.consumer_protocol? ? Group::ConsumerProtocolMember : Group::Member
+        @member ||= klass.new(fetcher: @fetcher, cluster: @cluster, coordinator: @coordinator,
           committer: @committer, settings: @settings, group: @group, parent: @parent, on_abandon: method(:abandon))
       end
 

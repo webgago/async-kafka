@@ -28,6 +28,13 @@ module Async
           UNSTABLE_OFFSET_COMMIT = Errors::Code::UNSTABLE_OFFSET_COMMIT
           FENCED_INSTANCE_ID = Errors::Code::FENCED_INSTANCE_ID
           MEMBER_ID_REQUIRED = Errors::Code::MEMBER_ID_REQUIRED
+          UNSUPPORTED_VERSION = Errors::Code::UNSUPPORTED_VERSION
+          GROUP_ID_NOT_FOUND = Errors::Code::GROUP_ID_NOT_FOUND
+          UNKNOWN_TOPIC_ID = Errors::Code::UNKNOWN_TOPIC_ID
+          FENCED_MEMBER_EPOCH = Errors::Code::FENCED_MEMBER_EPOCH
+          UNRELEASED_INSTANCE_ID = Errors::Code::UNRELEASED_INSTANCE_ID
+          UNSUPPORTED_ASSIGNOR = Errors::Code::UNSUPPORTED_ASSIGNOR
+          STALE_MEMBER_EPOCH = Errors::Code::STALE_MEMBER_EPOCH
 
           def self.fence_message(group_id, instance_id)
             "group #{group_id.inspect}: the group instance id #{instance_id.inspect} is used by another consumer, " \
@@ -37,7 +44,8 @@ module Async
           # The coordinator moved or is not ready: look it up again, then retry.
           COORDINATOR_TROUBLE = [COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR, COORDINATOR_LOAD_IN_PROGRESS].freeze
           # The member's place in the group is gone (or the group is moving on without it).
-          MEMBERSHIP = [ILLEGAL_GENERATION, UNKNOWN_MEMBER_ID, REBALANCE_IN_PROGRESS, FENCED_INSTANCE_ID].freeze
+          MEMBERSHIP = [ILLEGAL_GENERATION, UNKNOWN_MEMBER_ID, REBALANCE_IN_PROGRESS, FENCED_INSTANCE_ID,
+            FENCED_MEMBER_EPOCH, STALE_MEMBER_EPOCH].freeze
         end
 
         # Finds and remembers the group coordinator (FindCoordinator) and talks to it over the `:group` connection
@@ -47,12 +55,17 @@ module Async
         class Coordinator
           FIND = Protocol::Messages::FindCoordinatorRequest
           GROUP_KEY = 0
+          TRANSACTION_KEY = 1
 
           attr_reader :group_id, :node_id
 
-          def initialize(cluster:, group_id:, settings:)
+          # `group_id` is the key to look up: a group id, or with `key_type: TRANSACTION_KEY` a transactional id (the
+          # coordinator of a transactional producer).
+          def initialize(cluster:, group_id:, settings:, key_type: GROUP_KEY)
             @cluster = cluster
             @group_id = group_id
+            @key_type = key_type
+            @what = key_type == TRANSACTION_KEY ? "transactional id #{group_id.inspect}" : "group #{group_id.inspect}"
             @settings = settings
             @logger = settings.logger
             @node_id = nil
@@ -90,7 +103,7 @@ module Async
           # The version the coordinator's broker speaks for `request_class`. The checkout (dial, ApiVersions) is
           # bounded by `budget` seconds when given.
           def version_for(request_class, budget: nil)
-            Deadline.within(budget, "negotiating the version with the coordinator of group #{@group_id.inspect} " \
+            Deadline.within(budget, "negotiating the version with the coordinator of #{@what} " \
               "exceeded #{budget}s") {connection.version_for(request_class)}
           end
 
@@ -99,9 +112,9 @@ module Async
           # overhead included (see Connection#request).
           def request(message, timeout: nil, version: nil, budget: nil)
             node = @node_id or raise Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE,
-              "the coordinator of group #{@group_id.inspect} is not known (it moved while the request was prepared)")
+              "the coordinator of #{@what} is not known (it moved while the request was prepared)")
             limit = budget && Deadline.now + budget
-            conn = Deadline.within(budget, "connecting to the coordinator of group #{@group_id.inspect} exceeded #{budget}s") do
+            conn = Deadline.within(budget, "connecting to the coordinator of #{@what} exceeded #{budget}s") do
               connection(node)
             end
             conn.request(message, version: version, timeout: timeout, budget: limit && limit - Deadline.now)
@@ -123,7 +136,7 @@ module Async
           def wait_for(flight, deadline)
             flight.wait(deadline) do
               raise Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE,
-                "still looking up the coordinator of group #{@group_id.inspect} after #{deadline}s")
+                "still looking up the coordinator of #{@what} after #{deadline}s")
             end
           end
 
@@ -157,7 +170,7 @@ module Async
               flight.finish(error: e)
               raise
             ensure
-              flight.finish(error: Error.new("looking up the coordinator of group #{@group_id.inspect} was interrupted")) unless done
+              flight.finish(error: Error.new("looking up the coordinator of #{@what} was interrupted")) unless done
               @flight = nil
             end
           end
@@ -176,10 +189,10 @@ module Async
 
           # The refresh between two attempts counts against the lookup's deadline (`limit`) like the attempts do.
           def lookup_retry(error, _attempt, _delay, limit = nil)
-            @logger.debug(self, "coordinator lookup for group #{@group_id.inspect} failed: #{error.class}: #{error.message}")
+            @logger.debug(self, "coordinator lookup for #{@what} failed: #{error.class}: #{error.message}")
             return unless error.is_a?(NoBrokerAvailableError)
             begin
-              Deadline.within(left(limit), "refreshing the metadata for the coordinator lookup of group #{@group_id.inspect}") do
+              Deadline.within(left(limit), "refreshing the metadata for the coordinator lookup of #{@what}") do
                 @cluster.refresh_metadata!(force: true)
               end
             # Not `rescue Error` + transient?: a retriable KafkaError from the refresh must still propagate.
@@ -191,7 +204,7 @@ module Async
           # `limit` (a Deadline.now reading, or nil) is the end of the caller's deadline: the checkout and the
           # request of every broker tried stay inside it.
           def find_once(limit = nil)
-            brokers = Deadline.within(left(limit), "looking up the coordinator of group #{@group_id.inspect}: metadata") do
+            brokers = Deadline.within(left(limit), "looking up the coordinator of #{@what}: metadata") do
               @cluster.brokers
             end
             failures = []
@@ -204,9 +217,9 @@ module Async
               version = conn.version_for(FIND)
               # v4+ carries the keys in coordinator_keys, older versions in key (the codec refuses the other one).
               request = if version >= 4
-                FIND.new(key_type: GROUP_KEY, coordinator_keys: [@group_id])
+                FIND.new(key_type: @key_type, coordinator_keys: [@group_id])
               else
-                FIND.new(key: @group_id, key_type: GROUP_KEY)
+                FIND.new(key: @group_id, key_type: @key_type)
               end
               response = conn.request(request, version: version, budget: left(limit))
               return coordinator_from(response, version)
@@ -220,9 +233,9 @@ module Async
 
           def coordinator_from(response, version)
             entry = version >= 4 ? response.coordinators.find {|c| c.key == @group_id} : response
-            raise Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE, "FindCoordinator for group #{@group_id.inspect}: no answer for the group") unless entry
+            raise Errors.exception_for(Codes::COORDINATOR_NOT_AVAILABLE, "FindCoordinator for #{@what}: no answer for the group") unless entry
             code = entry.error_code
-            Errors.raise_for(code, "FindCoordinator for group #{@group_id.inspect}")
+            Errors.raise_for(code, "FindCoordinator for #{@what}")
             entry.node_id
           end
         end

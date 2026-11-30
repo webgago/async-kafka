@@ -32,6 +32,13 @@ module Async
         schema.option :idempotent, nullable: true, default_label: "true (see acks and retries)", unit: "true/false",
           java: "enable.idempotence",
           doc: "acquire a producer id and number batches so retries cannot duplicate or reorder records"
+        schema.option :transactional_id, nullable: true, unit: "string", java: "transactional.id",
+          doc: "makes the producer transactional (`init_transactions`, `begin_transaction`, `commit_transaction`, ...); implies " \
+            "idempotence; every record must be produced inside a transaction. Producers with the same id fence each other"
+        schema.option :transaction_timeout, default: 60, check: Validate::POSITIVE, unit: "seconds",
+          java: "transaction.timeout.ms",
+          doc: "how long the transaction coordinator waits for a transaction to be committed or aborted before it aborts it itself " \
+            "(the broker's transaction.max.timeout.ms caps it); only with transactional_id"
         schema.option :linger, default: 0.01, check: Validate::NON_NEGATIVE, unit: "seconds", java: "linger.ms",
           doc: "how long a batch may wait for more records"
         schema.option :max_batch_bytes, default: 1_000_000, check: Validate::POSITIVE, unit: "bytes", java: "batch.size",
@@ -71,7 +78,7 @@ module Async
         schema.option :client_id, default: "async-kafka-producer", unit: "string", java: "client.id",
           doc: "sent to the brokers in every request"
         schema.import Options::COMMON, :request_timeout, :retry_backoff, :retry_backoff_max, :metadata_wait,
-          :owner_check_interval, :clock, :random, :logger
+          :owner_check_interval, :clock, :random, :logger, :instrumentation
         schema.amend :metadata_wait, java: "max.block.ms (Java also uses it for the metadata wait)", doc: "how long `produce` waits for the metadata of a topic it has not seen yet " \
           "(the first attempt always runs, so 0 means a single attempt)"
       end
@@ -80,7 +87,7 @@ module Async
       # ones that are not the cluster's), checks them (see OPTIONS) and resolves the derived values: acks as its
       # wire value, `idempotent` as a boolean (see `resolve_idempotence`), `max_message_bytes`, `partition_limit`,
       # the retry `backoff` and the `partitioner`. Every problem is a ConfigError.
-      Config = Data.define(:acks, :idempotent, :linger, :max_batch_bytes, :max_message_bytes, :max_buffered_records,
+      Config = Data.define(:acks, :idempotent, :transactional_id, :transaction_timeout, :linger, :max_batch_bytes, :max_message_bytes, :max_buffered_records,
         :max_buffered_bytes, :max_request_bytes, :retries, :delivery_timeout, :request_timeout, :compression,
         :partitioner, :max_in_flight, :partition_limit, :retry_backoff, :retry_backoff_max, :retry_ambiguous,
         :max_block, :metadata_wait, :runtime, :backoff, :owner_check_interval, :value_serializer,
@@ -95,7 +102,7 @@ module Async
         # From options already run through `OPTIONS.resolve`: the checks that involve several options, then the
         # derived values.
         def self.from_resolved(options)
-          options => {acks:, idempotent:, linger:, max_batch_bytes:, max_buffered_records:, max_buffered_bytes:,
+          options => {acks:, idempotent:, transactional_id:, transaction_timeout:, linger:, max_batch_bytes:, max_buffered_records:, max_buffered_bytes:,
             max_request_bytes:, retries:, delivery_timeout:, request_timeout:, compression:, max_in_flight:,
             retry_backoff:, retry_backoff_max:, retry_ambiguous:, max_block:, metadata_wait:, clock:, random:,
             owner_check_interval:, value_serializer:, key_serializer:, logger:, metadata_max_idle:}
@@ -107,11 +114,19 @@ module Async
             raise ConfigError, "delivery_timeout (#{delivery_timeout}) must be at least linger + request_timeout " \
               "(#{linger + request_timeout})"
           end
-          runtime = Runtime.new(logger: logger, clock: clock, random: random)
-          idempotent = resolve_idempotence(idempotent, retries, max_in_flight, acks_given, wire_acks, runtime.logger)
+          runtime = Runtime.new(logger: logger, clock: clock, random: random,
+            instrumenter: Instrumentation.build(options[:instrumentation], logger))
+          unless transactional_id.nil?
+            raise ConfigError, "transactional_id must be a non-empty String (got #{transactional_id.inspect})" unless
+              transactional_id.is_a?(String) && !transactional_id.empty?
+            transactional_id = transactional_id.dup.freeze
+          end
+          idempotent = resolve_idempotence(idempotent, retries, max_in_flight, acks_given, wire_acks, runtime.logger,
+            transactional: !transactional_id.nil?)
           partitioner = options[:partitioner] || Partitioner::Default.new
 
-          new(acks: wire_acks, idempotent: idempotent, linger: linger, max_batch_bytes: max_batch_bytes,
+          new(acks: wire_acks, idempotent: idempotent, transactional_id: transactional_id,
+            transaction_timeout: transaction_timeout, linger: linger, max_batch_bytes: max_batch_bytes,
             max_message_bytes: max_message_bytes, max_buffered_records: max_buffered_records,
             max_buffered_bytes: max_buffered_bytes, max_request_bytes: max_request_bytes, retries: retries,
             delivery_timeout: delivery_timeout, request_timeout: request_timeout, compression: compression,
@@ -127,7 +142,13 @@ module Async
         # order: retries 0 and an acks other than :all disable idempotence when `idempotent:` was not given (one
         # info log line each) and raise ConfigError when it was true; then max_in_flight above 5 raises in both
         # cases, even if a conflict above already disabled idempotence. A default acks never conflicts.
-        def self.resolve_idempotence(requested, retries, max_in_flight, acks_given, acks, logger)
+        # With a transactional_id idempotence is implied (as in Java): the same checks apply but a conflict always
+        # raises, and `idempotent: false` is refused.
+        def self.resolve_idempotence(requested, retries, max_in_flight, acks_given, acks, logger, transactional: false)
+          if transactional
+            raise ConfigError, "idempotent: false cannot be combined with transactional_id (transactions need idempotence)" if requested == false
+            requested = true
+          end
           return false if requested == false
           disable = false
           unless retries.positive?

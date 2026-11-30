@@ -171,7 +171,7 @@ module Async
           doc: "applied to message keys (see Consumer)"
         schema.option :value_deserializer, nullable: true, check: Validate::CALLABLE, unit: "callable",
           doc: "applied to message values (see Consumer)"
-        schema.import Options::COMMON, :logger, :clock, :random
+        schema.import Options::COMMON, :logger, :clock, :random, :instrumentation
       end
 
       # Everything the processor knows about one assigned partition.
@@ -243,10 +243,11 @@ module Async
         @keepalive_interval = resolved[:keepalive_interval]
         @runtime = Runtime.from(resolved)
         @logger = @runtime.logger
+        @instrumenter = @runtime.instrumenter
         @policy = Processing::CommitPolicy.build(@commit_mode, interval: resolved[:commit_interval],
           threshold: resolved[:commit_threshold], clock: @runtime.clock)
         # the runtime the processor was given reaches the consumer it builds (a consumer: passed in keeps its own)
-        @consumer = build_consumer(consumer, consumer_options, own.slice(:logger, :clock, :random))
+        @consumer = build_consumer(consumer, consumer_options, own.slice(:logger, :clock, :random, :instrumentation))
         # a poll that waits longer than max_poll_interval would itself make the member leave
         if (interval = @consumer.max_poll_interval)
           @poll_timeout = [@poll_timeout, interval / 4.0].min
@@ -482,7 +483,10 @@ module Async
             next
           end
           records = @consumer.poll(timeout: @poll_timeout, max_records: [free, @poll_batch].min)
-          route(records) unless records.empty?
+          unless records.empty?
+            route(records)
+            instrument_queue
+          end
         end
       rescue ConsumerClosedError
         raise unless @stopping
@@ -599,11 +603,14 @@ module Async
         return if part.closed || @stop_requested
         resolved = false
         handled = false
+        started = @instrumenter && @runtime.now
         begin
           @handler.call(record.deserialize(key_deserializer: @key_deserializer, value_deserializer: @value_deserializer))
           handled = true
           resolved = true
+          instrument_handler(record, started, nil) if started
         rescue StandardError => e
+          instrument_handler(record, started, e) if started
           # A failure after the partition was lost (a cleanup that raises while the handler is cancelled, a handler
           # that could not be cancelled) is part of the discarded result: no on_error, no stop.
           return if part.lost || @cancelled.key?(task)
@@ -692,6 +699,23 @@ module Async
       end
 
       def describe(record) = "#{record.topic}-#{record.partition} offset #{record.offset}"
+
+      # `processor.handler`: the outcome is :ok, or :error when the handler raised (what on_error then decides is
+      # not part of it).
+      def instrument_handler(record, started, error)
+        @instrumenter.call(Instrumentation::Events::PROCESSOR_HANDLER, {
+          topic: record.topic, partition: record.partition, offset: record.offset, duration: @runtime.now - started,
+          outcome: error ? :error : :ok, error: error&.class&.name
+        })
+      end
+
+      # `processor.queue`: the depth of the work queue, after every polled batch was routed to it.
+      def instrument_queue
+        @runtime.instrument(Instrumentation::Events::PROCESSOR_QUEUE) do
+          {queued: @queued, in_flight: @in_flight, capacity: @max_queued, concurrency: @concurrency,
+           delivered: @delivered, processed: @processed}
+        end
+      end
 
       def log_error(message, error) = @logger.error(self, message, error)
 

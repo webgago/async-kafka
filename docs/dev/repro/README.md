@@ -10,7 +10,7 @@ For `bundle exec` to resolve the optional `runner` group from `gems.rb`, see "Th
 
 | Script | Needs | Proves | Run |
 |---|---|---|---|
-| `oosn_repro.rb` | fake broker (in-process), a sus test file | An idempotent batch answered with OUT_OF_ORDER_SEQUENCE_NUMBER (45) for a sequence that is not `queue.acked_sequence` is resent verbatim until the delivery timeout (B-10) | `bundle exec sus docs/dev/repro/oosn_repro.rb` |
+| `oosn_repro.rb` | fake broker (in-process), a sus test file | No longer reproduces the stall (fixed by PR #72, B-10): an idempotent batch answered with OUT_OF_ORDER_SEQUENCE_NUMBER (45) for a sequence that is not `queue.acked_sequence` used to be resent verbatim until the delivery timeout. Now it asserts the recovery attempt: an epoch bump, sequences `[1]` then `[0]`, `ProducerFatalError` after 5 resets against a broker that answers 45 forever | `bundle exec sus docs/dev/repro/oosn_repro.rb` |
 | `acks0_fake_repro.rb` | fake broker (in-process) | With acks 0, a broker that drops one Produce and closes the connection loses records while every handle resolves and `flush`/`close` return normally (B-11) | `bundle exec ruby -Ilib docs/dev/repro/acks0_fake_repro.rb` (exit status 1 = loss shown) |
 | `acks0.rb` | real broker plus `docker exec` into its container | The loss on a real broker: a topic created milliseconds before the first Produce loses whole batches in about 2 to 3 of 60 iterations (B-11) | `KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec ruby -Ilib docs/dev/repro/acks0.rb 60` |
 | `acks0_trace.rb` | real broker plus `docker exec` | Same flow with the sender's view at close (always 120 of 120) and the broker's end offsets polled for 10 s afterwards: lost records never appear later | `KAFKA_CONTAINER=... bundle exec ruby -Ilib docs/dev/repro/acks0_trace.rb 30` |
@@ -26,8 +26,8 @@ Notes:
 - The loss on a real broker is intermittent (about 2 to 3 of 60 iterations in the recorded runs, depending on how far
   the broker's partition setup lags the first Produce on the machine), so run 60 or more iterations before concluding
   anything. `acks0_trace.rb` and `acks0_trace2.rb` stop at or report the first loss.
-- `oosn_repro.rb` and `acks0_fake_repro.rb` need no network and no Docker. The first one takes about 4 s (two cases
-  wait for a 2 s delivery timeout); the second about 1 s. `oosn_repro.rb` forces the state it studies through a hook
+- `oosn_repro.rb` and `acks0_fake_repro.rb` need no network and no Docker. The first one takes under 2 s (each
+  case ends after about 0.2 s); the second about 1 s. `oosn_repro.rb` forces the state it studies through a hook
   (see the header), it does not show that a real broker sends error 45 in that situation.
 - `acks0_fake_repro.rb` and `oosn_repro.rb` load the helpers in `test/async/kafka/producer_support.rb`
   (`FakeBroker`, `pt_run`, `pt_options`, ...); if those helpers change, the scripts have to follow.

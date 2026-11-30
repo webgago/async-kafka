@@ -8,7 +8,8 @@ protocol itself and runs all I/O on fibers, so there is no librdkafka and no nat
 
 ## Features
 
-- A producer with batching, compression, Java-compatible partitioning and idempotence.
+- A producer with batching, compression, Java-compatible partitioning, idempotence and transactions (including
+  `send_offsets_to_transaction`, so read-process-write loops can be exactly-once).
 - A consumer with manual assignment or consumer groups, rebalance callbacks and static membership.
 - A processor that runs your block for every message, with ordering, a concurrency limit and offset commits.
 - TLS and SASL (PLAIN, SCRAM, OAUTHBEARER).
@@ -72,6 +73,7 @@ Using it:
 
 Operating it:
 
+- [Instrumentation and metrics](docs/metrics.md): events for requests, batches, fetches, commits, rebalances and handlers, and an in-memory `Metrics` to export.
 - [Errors](docs/errors.md): which classes the library raises and which ones to retry.
 - [Security](docs/SECURITY.md): connect with TLS and SASL.
 - [Options](docs/OPTIONS.md): every option with its default, unit and Java equivalent.
@@ -86,8 +88,8 @@ Reference:
 ## Status
 
 This is work in progress; the internal notes (current status, backlog, design plan) are indexed in
-[`docs/dev/`](docs/dev/README.md). Not supported yet: the cooperative-sticky
-assignor, the new group protocol (KIP-848), and GSSAPI/Kerberos.
+[`docs/dev/`](docs/dev/README.md). Not supported yet: GSSAPI/Kerberos. The new group protocol
+(KIP-848) is an experiment (`group_protocol: :consumer`, see [Consumer groups](docs/consumer-groups.md)).
 
 ## Contributing
 

@@ -3,6 +3,12 @@
 # Reproduction of the OUT_OF_ORDER_SEQUENCE_NUMBER (45) retry behaviour (docs/dev/INVESTIGATIONS.md, section 1;
 # backlog B-10). This is a sus test file that uses the in-process fake broker; no real broker, no Docker.
 #
+# STATUS: the stall this script was written for NO LONGER REPRODUCES (fixed by PR #72). Before that PR, an
+# idempotent batch answered with 45 whose base_sequence was not queue.acked_sequence was resent unchanged until the
+# delivery timeout (2.0 s, 40 or 41 Produce requests, only base_sequence 1 ever sent, one InitProducerId). The file is
+# kept as the record of that state, and its assertions now describe what happens today. The regression tests of the
+# fix, including a broker that stops answering 45, are in test/async/kafka/producer_epoch_bump.rb.
+#
 # Setup: an idempotent producer with delivery_timeout 2 and tiny batches. A first batch (sequence 0) is
 # acknowledged, so queue.acked_sequence is 1. The fake broker then answers every Produce with error 45, and on the
 # first request seen the hook forces queue.acked_sequence to a chosen value. A second batch (base_sequence 1) is
@@ -17,15 +23,11 @@
 #
 #   bundle exec sus docs/dev/repro/oosn_repro.rb
 #
-# Expected: 3 tests pass (7 assertions) and print, for each case, how it settled:
-#   BEHIND (acked forced to 3, base 1): settles after about 2.0 s with DeliveryTimeoutError, 40 or 41 Produce
-#     requests, only base_sequence 1 ever sent, one InitProducerId request in total (no producer id renewal
-#     before the timeout);
-#   GAP (acked forced to 0, base 1): the same, 40 or 41 requests;
-#   CONTROL (acked 1, base 1, the equal case): resets and renumbers; the scripted broker keeps answering 45 so the
-#     run ends in ProducerFatalError after 5 resets, which is expected here.
-# The request counts depend on timing (backoff with jitter); the outcome (DeliveryTimeoutError after the delivery
-# timeout, identical base_sequence every time) does not.
+# Expected: 3 tests pass and print, for each case, how it settled. The scripted broker answers 45 forever, so every
+# case ends the same way, after about 0.2 s: the first request carries base_sequence 1, the producer bumps its epoch
+# (an InitProducerId with the current id and epoch; the fake broker hands out a new id), the batch is resent as
+# sequence 0 ([[1], [0]]), and after 5 resets without progress the producer fails with ProducerFatalError; 6 Produce
+# requests and 6 InitProducerId requests in total. The request count can vary by timing; the outcome does not.
 require_relative "../../../test/async/kafka/producer_support"
 
 TINY = {max_batch_bytes: 250, linger: 0}.freeze unless defined?(TINY)
@@ -57,27 +59,26 @@ def oosn_run(acked_to:, delivery_timeout: 2)
   end
 end
 
-describe "OOSN for a sequence that is not the next expected one" do
-  it "BEHIND acked (base 1 < acked 3): retried verbatim until DeliveryTimeoutError" do
-    oosn_run(acked_to: 3) do |result, elapsed, stamps, broker|
-      expect(result).to be_a(PK::DeliveryTimeoutError)
-      expect(elapsed).to be >= 1.9
-      expect(stamps.map {|s| s[1]}.uniq).to be == [[1]]
-      expect(broker.directory.init_requests.size).to be == 1
-    end
+describe "OOSN for a sequence that is not the next expected one (fixed by PR #72: epoch bump, no stall)" do
+  def expect_epoch_bump_then_fatal(result, elapsed, stamps, broker)
+    expect(result).to be_a(PK::ProducerFatalError) # a broker that never stops answering 45
+    expect(elapsed).to be < 1.5 # before PR #72: >= 1.9 s and DeliveryTimeoutError
+    expect(stamps.map {|s| s[1]}.uniq).to be == [[1], [0]] # before PR #72: only [[1]]
+    expect(broker.directory.init_requests.size).to be > 1 # before PR #72: 1
   end
 
-  it "GAP (base 1 > acked 0): same" do
-    oosn_run(acked_to: 0) do |result, elapsed, stamps, broker|
-      expect(result).to be_a(PK::DeliveryTimeoutError)
-      expect(stamps.map {|s| s[1]}.uniq).to be == [[1]]
-      expect(broker.directory.init_requests.size).to be == 1
-    end
+  it "BEHIND acked (base 1 < acked 3): the epoch is bumped and the batch resent as sequence 0" do
+    oosn_run(acked_to: 3) {|*args| expect_epoch_bump_then_fatal(*args)}
   end
 
-  it "CONTROL (base 1 == acked 1): resets the producer id and recovers" do
+  it "GAP (base 1 > acked 0): the same" do
+    oosn_run(acked_to: 0) {|*args| expect_epoch_bump_then_fatal(*args)}
+  end
+
+  it "CONTROL (base 1 == acked 1): resets the producer id, as before PR #72" do
     oosn_run(acked_to: 1) do |result, elapsed, stamps, broker|
       puts "control result: #{result.class}"
+      expect_epoch_bump_then_fatal(result, elapsed, stamps, broker)
     end
   end
 end

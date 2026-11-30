@@ -172,4 +172,5 @@ A misspelled option raises `ConfigError` with a "did you mean" hint. See [Securi
 `Admin` closes the `Cluster` it created itself with `bootstrap_servers:`, but not one you gave it with `cluster:`.
 
 Requests go to the controller of the cluster. When a broker answers NOT_CONTROLLER, the admin refreshes the metadata and
-sends the request once more.
+sends the request again, up to five attempts with a growing pause (also when the controller cannot be reached and
+nothing was sent).

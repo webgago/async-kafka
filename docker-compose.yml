@@ -20,3 +20,8 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       # The group tests use session timeouts of 3-4 s; Kafka 4.0's default minimum is 6000 ms (INVALID_SESSION_TIMEOUT).
       KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS: 1000
+      # KIP-848 (group_protocol: :consumer) needs no setting here: Kafka 4.0 serves ConsumerGroupHeartbeat out of the box
+      # (group.version level 1, group.coordinator.rebalance.protocols=classic,consumer). Its heartbeat interval defaults
+      # to 5 s (minimum 5 s), which makes rebalances of the integration tests slow; the classic tests ignore these.
+      KAFKA_GROUP_CONSUMER_MIN_HEARTBEAT_INTERVAL_MS: 500
+      KAFKA_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS: 1000

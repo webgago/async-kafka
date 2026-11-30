@@ -3,6 +3,7 @@
 require "async"
 
 require_relative "../errors"
+require_relative "../instrumentation"
 require_relative "../retry"
 require_relative "delivery"
 require_relative "../wakeup"
@@ -23,7 +24,7 @@ module Async
         STALE_METADATA_CODES = [
           Code::UNKNOWN_TOPIC_OR_PARTITION, Code::LEADER_NOT_AVAILABLE, Code::NOT_LEADER_OR_FOLLOWER,
           Code::BROKER_NOT_AVAILABLE, Code::REPLICA_NOT_AVAILABLE, Code::FENCED_LEADER_EPOCH,
-          Code::UNKNOWN_LEADER_EPOCH, Code::UNKNOWN_TOPIC_ID
+          Code::UNKNOWN_LEADER_EPOCH, Code::UNKNOWN_TOPIC_ID, Code::KAFKA_STORAGE_ERROR
         ].freeze
         # Retriable errors the broker answers after it may already have appended the batch, so resending without
         # idempotence can duplicate it.
@@ -42,16 +43,23 @@ module Async
         # on_fatal::      ->(error) the producer cannot go on
         # wake::          -> the dispatcher should look again
         # timeout_error:: ->(batch) the DeliveryTimeoutError for a batch that used up its delivery_timeout
+        # transaction::   the Transaction of a transactional producer (nil otherwise): which partitions may be sent to,
+        #                 and what a fencing answer means
         Context = Data.define(:config, :accumulator, :idempotence, :cluster, :owner, :on_refresh, :on_fatal,
-          :wake, :timeout_error)
+          :wake, :timeout_error, :transaction) do
+          def initialize(transaction: nil, **rest) = super(transaction: transaction, **rest)
+        end
 
         attr_reader :node_id
 
         def initialize(context, node_id)
           @context = context
           @config = context.config
+          @runtime = @config.runtime
           @accumulator = context.accumulator
           @idempotence = context.idempotence
+          @transaction = context.transaction
+          @gate = @transaction&.method(:partition_ready?)
           @node_id = node_id
           @wakeup = Wakeup.new
           @requests = 0
@@ -99,7 +107,7 @@ module Async
           return [] if @requests >= @config.max_in_flight
           return [] if @idempotence.enabled? && !@idempotence.ready?
           @accumulator.drain(@node_id, now: clock, max_bytes: @config.max_request_bytes,
-            partition_limit: @config.partition_limit, identity: identity)
+            partition_limit: @config.partition_limit, identity: identity, gate: @gate)
         end
 
         def identity = @idempotence.enabled? ? @idempotence : nil
@@ -109,17 +117,21 @@ module Async
           connection, version = connect_for(batches)
           return unless connection
           request = build_request(batches)
+          started = @runtime.instrumenter && clock
           written = false # set once the connection starts writing the frame: from then on the broker may have it
-          on_write = -> {written = true; batches.each {|batch| batch.written = true}}
+          on_write = -> {written = true; batches.each {|batch| batch.written = true; batch.sends += 1}}
           if @config.acks.zero?
             within_delivery_budget(batches) do
               connection.request(request, version: version, response: false, on_write: on_write)
             end
+            instrument_sent(batches, node_id, started) if started
             acknowledge_unconfirmed(batches)
           else
-            handle_response(batches, within_delivery_budget(batches) do
+            response = within_delivery_budget(batches) do
               connection.request(request, version: version, on_write: on_write)
-            end)
+            end
+            instrument_sent(batches, node_id, started) if started
+            handle_response(batches, response)
           end
         rescue DeliveryBudgetExceeded
           budget_exhausted(batches, sent: written)
@@ -135,6 +147,21 @@ module Async
           end
         rescue StandardError => e
           @context.on_fatal.call(e)
+        end
+
+        # One batch_sent event per batch of a Produce request that was answered (or, with acks=0, written).
+        # `compression_ratio` is the encoded size over the estimated size of the records (an upper bound), so it is a
+        # little pessimistic; 1.0 and above means compression did not help.
+        def instrument_sent(batches, node_id, started)
+          duration = clock - started
+          batches.each do |batch|
+            bytes = batch.encoded.bytesize
+            @runtime.instrumenter.call(Instrumentation::Events::PRODUCER_BATCH_SENT, {
+              topic: batch.topic, partition: batch.partition, node_id: node_id, records: batch.size, bytes: bytes,
+              uncompressed_bytes: batch.bytes, compression_ratio: bytes.fdiv(batch.bytes),
+              compression: @config.compression, attempt: batch.sends, acks: @config.acks, duration: duration
+            })
+          end
         end
 
         # The leader connection (dial, API versions, SASL), within the delivery budget of the batches. Nothing
@@ -192,7 +219,7 @@ module Async
             end
             PRODUCE::TopicProduceData.new(name: name, partition_data: data)
           end
-          PRODUCE.new(transactional_id: nil, acks: @config.acks, timeout_ms: (@config.request_timeout * 1000).to_i,
+          PRODUCE.new(transactional_id: @config.transactional_id, acks: @config.acks, timeout_ms: (@config.request_timeout * 1000).to_i,
             topic_data: topics)
         end
 
@@ -236,16 +263,18 @@ module Async
 
           error = broker_error(batch, result)
           queue = @accumulator.queue_of(batch)
-          if RESET_CODES.include?(code) && idempotent?
+          if @transaction && Transaction::FENCED_CODES.include?(code)
+            # Another producer took over the transactional id: nothing this producer sends can be accepted again.
+            @transaction.batch_failed(error)
+            fail_batch(batch, error, applied: :unknown)
+          elsif @transaction && RESET_CODES.include?(code)
+            # The producer id is gone (the transaction cannot go on): fail the batch now, the transaction is aborted
+            # and the epoch bumped (Transaction#sequence_error!, called through the idempotence state).
+            fail_batch(batch, error, applied: :unknown)
+          elsif RESET_CODES.include?(code) && idempotent?
             reset_and_retry(batch, error)
           elsif code == OUT_OF_ORDER_SEQUENCE_NUMBER && idempotent?
-            # An earlier batch of this partition has not been acknowledged yet (it failed or is being resent):
-            # ours simply arrived too early. Otherwise the broker disagrees with us about the sequence.
-            if batch.base_sequence == queue.acked_sequence
-              reset_and_retry(batch, error)
-            else
-              retry_or_fail(batch, error)
-            end
+            out_of_order(batch, error, queue)
           elsif code == MESSAGE_TOO_LARGE && @accumulator.split_rejected(batch)
             @context.wake.call # the halves are sent as soon as the sender looks again
           elsif AMBIGUOUS_CODES.include?(code) && !idempotent? && !@config.retry_ambiguous
@@ -258,6 +287,35 @@ module Async
         end
 
         def idempotent? = @idempotence.enabled?
+
+        # OUT_OF_ORDER_SEQUENCE_NUMBER for an idempotent batch: the broker expects another sequence than the batch has.
+        #
+        # * An earlier batch of the partition is still unacknowledged (failed, or being resent) and the batch is not
+        #   the next one we expect to be stored: it simply arrived too early. Retried unchanged; the earlier batch's
+        #   own outcome (acknowledged, or an error that renews the producer state) settles it.
+        # * Otherwise nothing can explain the difference (the batch is the next one we expect, or it is behind or
+        #   ahead of what we think the broker holds with nothing in front of it): the sequence state of this partition
+        #   is lost, and resending the same bytes can only repeat the answer until delivery_timeout, with every later
+        #   batch of the partition queued behind it. The producer epoch is bumped (KIP-360): all partitions restart
+        #   at sequence 0 and every batch still queued is resent in its old order under the new epoch.
+        #
+        # Which records are resent. The answer says this attempt was rejected before anything was appended. So a
+        # batch that was never written by an earlier attempt is certainly not stored and is resent with its new
+        # sequence. A batch an earlier attempt had started to write may be stored already (its answer was lost, and
+        # the broker's duplicate window no longer remembers it): it is failed with the broker's error instead of being
+        # resent, because resending could store it twice. Other batches keep the rule of every producer id renewal:
+        # resent in order, a batch whose earlier attempt's outcome is unknown can be stored a second time.
+        # A broker without InitProducerId v3 cannot bump: the producer id is renewed instead (as it always was for
+        # the next-batch case) and the same batch rule applies.
+        def out_of_order(batch, error, queue)
+          next_expected = batch.base_sequence == queue.acked_sequence
+          return retry_or_fail(batch, error) if !next_expected && @accumulator.earlier_unacknowledged?(batch)
+          @idempotence.bump_epoch!(error) # first: failing the batch below must not count as a reset of its own
+          return retry_or_fail(batch, error) unless batch.written_before
+          @accumulator.inflight_done(batch)
+          @accumulator.settle_batch(batch, error: error)
+          @context.wake.call
+        end
 
         # KIP-951 (Produce v10+): NOT_LEADER_OR_FOLLOWER may carry the new leader and its epoch, and the endpoints of
         # brokers we may not know. When that is newer than the cached leader the cache is updated at once and the
@@ -322,11 +380,18 @@ module Async
         def retry_or_fail(batch, error, refresh: false)
           batch.attempts += 1
           batch.last_error = error
+          batch.written_before = batch.written?
           if batch.attempts > @config.retries
             fail_batch(batch, error, applied: :unknown)
             return
           end
-          batch.retry_at = clock + @config.backoff.delay(batch.attempts)
+          delay = @config.backoff.delay(batch.attempts)
+          batch.retry_at = clock + delay
+          @runtime.instrument(Instrumentation::Events::PRODUCER_RETRY) do
+            {topic: batch.topic, partition: batch.partition, node_id: @node_id, attempt: batch.attempts,
+             reason: error.class.name, error_code: error.respond_to?(:code) ? error.code : nil, backoff: delay,
+             refresh: refresh}
+          end
           @accumulator.requeue(batch)
           if refresh
             # Hold the batch until the metadata round it asked for has completed: sent sooner, it would reach the old

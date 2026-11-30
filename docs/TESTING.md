@@ -24,7 +24,8 @@ the repo's `docker-compose.yml`, with `KAFKA_CONTAINER` set and the `runner` bun
 `.github/workflows/test.yaml`. The same workflow has three more jobs with the same triggers, each on its own runner
 (so the brokers do not clash on port 9092): `examples` (`rake test:integration:examples` against
 `examples/docker-compose.yml`; locally `EXAMPLES_RUNNER=1` also runs `examples/consume.rb` with async-runner),
-`security` (`security/up.sh` and `rake test:integration:security`) and `restart` (`rake test:integration:restart`).
+`security` (`security/up.sh` and `rake test:integration:security`), `restart` (`rake test:integration:restart`) and
+`cluster` (`rake test:integration:cluster`, see "The cluster suite" below).
 
 To run against another broker version, set `KAFKA_VERSION` (an `apache/kafka` image tag; default `4.0.0`), for
 example `KAFKA_VERSION=3.9.2 docker compose up -d`, then run the tests as above with `KAFKA_VERSION` still exported
@@ -45,6 +46,12 @@ The consumer group tests (`test/integration/consumer_groups.rb`) compare the gro
 answers `INVALID_SESSION_TIMEOUT` (code 26) to the 3-4 s session timeouts, so recreate it); some of them wait 15 s
 on purpose (a handler much longer than the session timeout). With the examples file the container is
 `async-kafka-examples-kafka-1`, so pass `KAFKA_CONTAINER` explicitly.
+
+One of the group tests runs two of our `group_protocol: :consumer` members (KIP-848) together with the Java console
+consumer (`--consumer-property group.protocol=consumer`). Kafka 4.0 serves that protocol with no configuration, but its
+heartbeat interval defaults to 5 s (minimum 5 s), so `docker-compose.yml` sets
+`KAFKA_GROUP_CONSUMER_MIN_HEARTBEAT_INTERVAL_MS=500` and `KAFKA_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS=1000` (classic
+groups ignore them). The test skips itself on a broker that does not advertise ConsumerGroupHeartbeat (3.9).
 
 The consumer integration tests (`test/integration/consumer.rb`) compare what the consumer returns with the broker's
 `kafka-console-consumer.sh` and `kafka-get-offsets.sh`, generate transactions with `kafka-producer-perf-test.sh` (one
@@ -77,3 +84,39 @@ KAFKA_RESTART_TEST=1 KAFKA_CONTAINER=$(docker compose ps -q kafka) bundle exec r
 
 `KAFKA_LOG_DIR` (default `/tmp/kafka-logs`, the apache/kafka image's) tells the tests where the segments live;
 segments are copied into a temporary directory and removed afterwards.
+
+## The cluster suite
+
+The single-broker tests cannot show what a leader change, a rack-aware replica selector or an unclean election do to
+the clients, so `test/integration/cluster/` runs against three brokers. `cluster/docker-compose.yml` starts a dedicated
+KRaft controller (`kafka-cluster-controller`; a separate node, so stopping brokers never costs the metadata quorum)
+and three Kafka brokers (`kafka-cluster-b1` to `b3`, node ids 1 to 3, `broker.rack` r1 to r3,
+`replica.selector.class=RackAwareReplicaSelector`, replication factor 3, `min.insync.replicas=2`,
+`replica.lag.time.max.ms=5000`), advertised on `localhost:19092`, `29092` and `39092`. It does not touch port 9092.
+
+```sh
+docker compose -f test/integration/cluster/docker-compose.yml up -d --wait
+bundle exec rake test:integration:cluster   # sets KAFKA_CLUSTER=1, one process per file
+docker compose -f test/integration/cluster/docker-compose.yml down -v
+```
+
+The tests stop and start the broker containers with `docker stop` / `docker start` and leave all three running (each
+test restores them and waits for the full ISR in `ensure`). CI runs them in the `cluster` job, with the same triggers as
+the other integration jobs. The files are inert unless `KAFKA_CLUSTER` is set.
+
+* `producer_leader_change.rb`: an idempotent `acks: :all` producer writes about 900 records to a 3-partition,
+  3-replica topic at roughly 200 records/s while the container of partition 0's leader is stopped. Every record
+  must be acknowledged, read back exactly once (in offset order per partition) and the producer id must not be reset.
+  The test prints the number of Metadata requests before and after the stop (the Produce NOT_LEADER_OR_FOLLOWER hint of
+  KIP-951 spares the refresh when the old leader is still alive to answer; a stopped broker is noticed by the closed
+  connection).
+* `follower_fetching.rb`: a consumer with `client_rack` set to the rack of a follower reads from that follower (the
+  position's `preferred_replica` is the follower and, counted through the connections, the Fetch requests for new records
+  go to the follower and none to the leader); after the follower is stopped it keeps reading, from the leader.
+* `log_truncation.rb` (KIP-320): a topic with `min.insync.replicas=1` and `unclean.leader.election.enable=true`.
+  The two followers are stopped and the ISR shrinks to the leader, 30 more records go to it only, two consumers read
+  everything (position 50), then the leader is stopped and one stale follower (log end 20) is started and elected.
+  The consumer with `auto_offset_reset: :none` gets `LogTruncationError` (offset 50, divergent offset 20), the one with
+  `:earliest` logs the truncation warning and reads the new records from offset 20. The recipe is deterministic because
+  the ISR is checked at each step (the test waits for the ISR to be exactly the leader before producing and for the
+  election before reading).

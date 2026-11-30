@@ -6,6 +6,7 @@ require_relative "../../errors"
 require_relative "../../retry"
 require_relative "../../deadline"
 require_relative "../../wakeup"
+require_relative "../../instrumentation"
 require_relative "../../protocol"
 require_relative "../assignors"
 require_relative "settings"
@@ -18,14 +19,15 @@ module Async
   module Kafka
     class Consumer
       module Group
-        # Membership in one consumer group (the classic protocol, eager rebalancing) and everything that has to
+        # Membership in one consumer group (the classic protocol, eager or cooperative rebalancing) and everything that has to
         # happen on a timer for the consumer: auto-commit, the poll-interval check, topic-change detection. All of
         # it runs in ONE fiber (`run`), never in the application's `poll`; only the heartbeat has a fiber of its
         # own (see Heartbeat), so a slow handler never delays either.
         #
         # States (`state`), with the moves TRANSITIONS allows (anything else raises IllegalTransition):
         # :unjoined -> :rebalancing (the previous assignment is being given up: callbacks, commit) -> :joining ->
-        # :syncing -> :stable. :failed after a fatal error, :closed once the member is shut down. `closed?` is not
+        # :syncing -> :stable (a cooperative member goes :syncing -> :rebalancing -> :stable when its new assignment
+        # revokes partitions, see finish_cooperative). :failed after a fatal error, :closed once the member is shut down. `closed?` is not
         # `state == :closed`: it is true from the moment `close` starts (a latch, @closing), while the state only
         # becomes :closed when close is over, so that commits from on_revoked still see the state they need.
         # The other instance variables are data, not states: @mode (what the application asked for), @idle (poll
@@ -42,6 +44,13 @@ module Async
         #      assign them held, run on_assigned, start fetching.
         # The Fetcher is told with `assign`/`revoke`, so a poll in progress returns [] and records of revoked
         # partitions are never returned.
+        #
+        # Cooperative rebalancing (KIP-429, when every configured assignor is cooperative, see `cooperative?`): the
+        # member keeps its partitions through the rebalance (steps 1 to 3 are skipped; they keep being fetched and are
+        # sent as owned partitions), and after SyncGroup (`finish_cooperative`) it revokes only owned - assigned
+        # (on_revoked, commit of those) and assigns only assigned - owned (on_assigned). If it revoked anything it
+        # rejoins at once: the assignor left those partitions unassigned for the next rebalance to hand to their new
+        # owner. A lost membership is handled as above (on_lost for everything).
         class Member
           JOIN = Protocol::Messages::JoinGroupRequest
           SYNC = Protocol::Messages::SyncGroupRequest
@@ -71,7 +80,7 @@ module Async
           # `unsubscribe` forgetting the subscription; :failed -> :closed is an orphaned member.
           TRANSITIONS = {
             unjoined: %i[rebalancing failed closed],
-            rebalancing: %i[joining unjoined failed closed],
+            rebalancing: %i[joining stable unjoined failed closed],
             joining: %i[syncing unjoined failed closed],
             syncing: %i[joining stable rebalancing unjoined failed closed],
             stable: %i[rebalancing unjoined failed closed],
@@ -114,6 +123,7 @@ module Async
             @coordinator = coordinator
             @committer = committer
             @settings = settings
+            @instrumenter = settings.runtime.instrumenter if settings.respond_to?(:runtime)
             @backoff = Retry::Backoff.from(settings)
             @group = group
             @parent = parent
@@ -126,6 +136,8 @@ module Async
             @generation = -1
             @leader = false
             @protocol_name = nil
+            @cooperative = nil
+            @alive_at = nil # (real time) when the coordinator last answered this member
             @owned = []
             @owned_generation = -1
             @topics = nil
@@ -201,7 +213,7 @@ module Async
           # The identity commits are made under, or CommitFailedError when this member cannot commit now.
           def commit_identity
             return ANONYMOUS if @mode != :subscribed
-            if !@lost && COMMIT_STATES.include?(@state) && @generation >= 0
+            if !@lost && (COMMIT_STATES.include?(@state) || (@state == :joining && cooperative?)) && @generation >= 0
               return identity
             end
             raise CommitFailedError.new(
@@ -458,9 +470,77 @@ module Async
             @rejoin_reason = nil
             transition!(:rebalancing)
             lost = reason == :lost
-            give_up_assignment(callback: lost ? :on_lost : :on_revoked, commit: !lost && @group.enable_auto_commit)
-            reset_identity if lost
+            instrumenter = @instrumenter
+            @rebalance_started = instrumenter && @clock.call
+            held = instrumenter ? @fetcher.positions.assignment.size : 0
+            if cooperative? && !lost
+              # incremental: the partitions stay (and keep being fetched) through the rebalance; only those of topics
+              # that are no longer subscribed go now, the rest is decided by the new assignment (finish_cooperative)
+              revoke_unsubscribed
+            else
+              give_up_assignment(callback: lost ? :on_lost : :on_revoked, commit: !lost && @group.enable_auto_commit)
+              reset_identity if lost
+            end
+            instrument_rebalance(:revoked, reason, revoked: held - @fetcher.positions.assignment.size) if instrumenter
             join_and_sync
+            instrument_rebalance(:assigned, reason, assigned: @owned.size) if instrumenter
+          end
+
+          # `consumer.rebalance` at the end of each phase: `duration` is the time since the rebalance began.
+          def instrument_rebalance(phase, reason, revoked: 0, assigned: 0)
+            @instrumenter.call(Instrumentation::Events::CONSUMER_REBALANCE, {
+              group_id: @group.group_id, phase: phase, reason: reason, generation: @generation, member_id: @member_id,
+              leader: @leader, cooperative: cooperative?, revoked: revoked, assigned: assigned,
+              duration: @clock.call - @rebalance_started
+            })
+          end
+
+          # Whether this member runs the cooperative protocol (KIP-429): every configured assignor does. As in Java, one
+          # eager assignor in the list (say [range, cooperative-sticky], the first step of an upgrade) keeps the
+          # member eager: the group may then choose the eager one, and a member that kept its partitions would own
+          # them twice.
+          def cooperative?
+            return @cooperative unless @cooperative.nil?
+            @cooperative = @group.assignors.all? {|a| Assignors.cooperative?(a)}
+          end
+
+          # Cooperative rejoin: gives up the partitions whose topic the subscription no longer covers.
+          def revoke_unsubscribed
+            stale = @fetcher.positions.assignment.reject do |tp|
+              @names.include?(tp.topic) || @patterns.any? {|pattern| pattern.match?(tp.topic)}
+            end
+            return if stale.empty?
+            give_up_partitions(stale, callback: :on_revoked, commit: @group.enable_auto_commit)
+          end
+
+          # Gives up some of the assigned partitions (cooperative rebalance): stops fetching them, runs `callback`
+          # with them, commits their delivered positions and drops them from the fetcher and the committer. The
+          # others are not touched.
+          def give_up_partitions(partitions, callback:, commit:)
+            @fetcher.hold(partitions)
+            invoke_callback(callback, partitions) if callback
+            safe_commit("commit before the rebalance", only: partitions) if commit
+            @fetcher.revoke(partitions)
+            @committer.forget(partitions)
+          end
+
+          # A cooperative member keeps its partitions through a rejoin, so it must notice when it can no longer hold
+          # them: the broker no longer knows its id (UNKNOWN_MEMBER_ID), or a whole session_timeout passed without a
+          # sign of life from the coordinator (the heartbeat is stopped while joining, so nobody else would tell: the
+          # broker has expired the member and gave its partitions away). They are then reported as lost, and the member
+          # joins as a new one. An eager member gave its partitions up before joining and has none here.
+          def drop_assignment_if_membership_gone
+            return unless cooperative?
+            return if @fetcher.positions.assignment.empty?
+            return unless @member_id.empty? || session_expired?
+            give_up_assignment(callback: :on_lost, commit: false)
+            reset_identity
+          end
+
+          # Real time (the broker's session is), like the heartbeat's own check.
+          def session_expired?
+            alive = [@alive_at, @heartbeat&.last_success].compact.max
+            !alive.nil? && Runtime::CLOCK.call - alive >= @group.session_timeout
           end
 
           # Gives the assigned partitions up: stops fetching them, runs `callback` (:on_revoked, :on_lost or nil),
@@ -479,8 +559,10 @@ module Async
           end
 
           # Commits what was delivered and changed. A failure is only logged: `context` names the occasion.
-          def safe_commit(context)
-            offsets = @committer.changed(@fetcher.committable_positions)
+          def safe_commit(context, only: nil)
+            positions = @fetcher.committable_positions
+            positions = positions.slice(*only) if only
+            offsets = @committer.changed(positions)
             return if offsets.empty?
             @committer.commit(offsets)
           rescue CommitFailedError => e
@@ -493,7 +575,11 @@ module Async
           def closing_callback = membership_lost? ? :on_lost : :on_revoked
 
           # Whether the member holds an assignment it can commit under (a manual one always).
-          def joined?(mode = @mode) = mode == :manual || (COMMIT_STATES.include?(@state) && @generation >= 0)
+          def joined?(mode = @mode)
+            return true if mode == :manual || (COMMIT_STATES.include?(@state) && @generation >= 0)
+            # a cooperative member that is rejoining still holds its partitions
+            cooperative? && MIDWAY_STATES.include?(@state) && !@fetcher.positions.assignment.empty?
+          end
 
           def reset_identity
             @lost = false
@@ -522,6 +608,7 @@ module Async
             end
             Retry.until_deadline(nil, backoff: @backoff, classify: classify, on_retry: on_retry) do
               check_closing!
+              drop_assignment_if_membership_gone
               join = join_group
               sync = sync_group(join)
               finish_join(sync)
@@ -553,6 +640,7 @@ module Async
               @lost = false # a loss reported for the previous generation does not apply to this one
               @leader = response.leader == @member_id
               @protocol_name = response.protocol_name
+              @alive_at = Runtime::CLOCK.call
               @joins += 1
               response
             when Codes::MEMBER_ID_REQUIRED
@@ -586,9 +674,12 @@ module Async
           def protocols
             plain = Protocol::ConsumerProtocol.encode_subscription(@topics, rack_id: @settings.client_rack)
             @group.assignors.map do |a|
-              # An assignor that wants to know what this member owns (sticky) builds its own subscription.
+              # An assignor that wants to know what this member owns (sticky) builds its own subscription. A
+              # cooperative one is told what is held right now (an eager member has given everything up before it
+              # joins, so nothing), the eager sticky one the previous assignment.
               blob = if a.respond_to?(:subscription_metadata)
-                a.subscription_metadata(@topics, owned: @owned, generation: @owned_generation, rack_id: @settings.client_rack)
+                owned = Assignors.cooperative?(a) ? @fetcher.positions.assignment : @owned
+                a.subscription_metadata(@topics, owned: owned, generation: @owned_generation, rack_id: @settings.client_rack)
               else
                 plain
               end
@@ -605,7 +696,9 @@ module Async
             response = @coordinator.request(message, timeout: @group.rebalance_timeout)
             code = response.error_code
             case code
-            when 0 then response
+            when 0
+              @alive_at = Runtime::CLOCK.call
+              response
             when Codes::ILLEGAL_GENERATION then raise Rejoin
             else
               rejoin_on(code)
@@ -661,6 +754,7 @@ module Async
           def finish_join(sync)
             assignment = Protocol::ConsumerProtocol.decode_assignment(sync.assignment)
             partitions = assignment.partitions.map {|tp| TopicPartition.wrap(tp)}.uniq
+            return finish_cooperative(partitions) if cooperative?
             @owned = partitions
             @owned_generation = @generation
             start_heartbeat
@@ -686,6 +780,52 @@ module Async
             invoke_callback(:on_assigned, partitions)
             return if membership_lost? # lost during on_assigned: stay held, the rebalance runs on_lost
             @fetcher.release(partitions)
+          end
+
+          # The cooperative version of finish_join: `partitions` is the whole new assignment, the member may still hold
+          # some of its old one. What it holds and is not assigned again is revoked (on_revoked, commit), what is new
+          # is assigned (on_assigned), what stays is neither told nor interrupted: no callback, and its positions and
+          # buffers are never touched. After a revocation the member rejoins at once, because the revoked partitions
+          # are left for the next rebalance to give to their new owners.
+          def finish_cooperative(partitions)
+            held = @fetcher.positions.assignment
+            revoked = held - partitions
+            added = partitions - held
+            start_heartbeat
+            begin
+              committed = @committer.fetch(added)
+            rescue Error => e
+              raise unless e.transient?
+              raise Rejoin.new("fetching committed offsets failed: #{e.message}", backoff: true)
+            end
+            stop_if_failed
+            return if membership_lost?
+            known = committed.compact
+            @committer.seed(added, known)
+            if revoked.empty?
+              transition!(:stable)
+            else
+              # still rebalancing while the revoked partitions are given up (their commit is made under the new
+              # generation, which the committer accepts in this state)
+              transition!(:rebalancing)
+              give_up_partitions(revoked, callback: :on_revoked, commit: @group.enable_auto_commit)
+              instrument_rebalance(:revoked, :rebalance, revoked: revoked.size) if @instrumenter
+              return if membership_lost? # the rebalance that follows runs on_lost for what is left
+              transition!(:stable)
+            end
+            now = @clock.call
+            @next_commit_at = now + @group.auto_commit_interval
+            @next_check_at = now + @group.metadata_check_interval
+            @fetcher.assign(partitions, known, hold: true) # (only the new ones are held, and only they are seeked)
+            @owned = partitions
+            @owned_generation = @generation
+            @topic_watch.record(@topics) unless @leader && @topic_watch.known?
+            stop_if_failed
+            return if membership_lost?
+            invoke_callback(:on_assigned, added)
+            return if membership_lost?
+            @fetcher.release(added)
+            request_rejoin(:rebalance) unless revoked.empty?
           end
 
           def membership_lost? = @lost || @rejoin_reason == :lost
@@ -724,6 +864,7 @@ module Async
             @heartbeat = nil
             return unless heartbeat
             @heartbeats_total += heartbeat.beats
+            @alive_at = heartbeat.last_success if heartbeat.last_success
             heartbeat.stop
           end
 

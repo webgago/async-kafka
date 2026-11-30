@@ -17,6 +17,22 @@ Contents:
 
 ## 1. OUT_OF_ORDER_SEQUENCE_NUMBER retry loop
 
+### Answer (PR #72, B-10)
+
+**Resolved in the code; the record below is the state at 0.2.0.** `Sender#out_of_order` now separates the two cases the
+old code lumped together. When an earlier sequenced batch of the partition is still unacknowledged and the batch is not
+the next expected one, the batch arrived too early and is retried unchanged. Otherwise the sequence state is lost: the
+epoch is bumped (`Idempotence#bump_epoch!`, InitProducerId v3+ with the current producer id and epoch, KIP-360), every
+partition restarts at sequence 0 and the queued batches are re-encoded and resent in order; a refused bump (47, 90, 59)
+falls back to a new producer id, and a broker without InitProducerId v3 gets the id renewal. A batch that an earlier
+attempt had started to write is failed with the broker's error instead of being resent (it may be stored already).
+Re-run on `388d28c`: `docs/dev/repro/oosn_repro.rb` no longer stalls. All three cases settle after about 0.17 s with
+`ProducerFatalError` after 5 resets (6 Produce requests, base sequences `[1]` then `[0]`, 6 InitProducerId requests,
+because the scripted broker answers 45 forever); the script was rewritten to assert that, and the recovery with a
+broker that does stop answering 45 is covered by `test/async/kafka/producer_epoch_bump.rb`. Still not established: that a
+real broker sends 45 in the "behind" case, and any run of the fix against a real broker. The sections below are kept as
+written at 0.2.0; where a line says "today" in the past tense of the old code it describes the code before PR #72.
+
 ### Summary
 
 For an idempotent producer, when the broker answers a batch with `OUT_OF_ORDER_SEQUENCE_NUMBER` (error code 45) and the
@@ -88,7 +104,8 @@ a duplicate. Treat as unverified.
 ### Not established
 
 - That a real broker sends 45 for an already acknowledged sequence in practice (only reasoned scenarios above).
-- Whether the behaviour matters for transactional producers (none exist here, B-12).
+- Whether the behaviour matters for transactional producers (none existed at 0.2.0; since PR #76 a transactional producer
+  bumps the epoch through `Transaction#sequence_error!` instead of `Sender#out_of_order`, B-12).
 - The exact behaviour of the Java client (above).
 - Whether the later batches queued behind the stuck batch are in fact blocked in every configuration: the investigation
   states it from the design (batches leave a partition queue from its head, PLAN milestone 5 notes); the measurements
@@ -97,14 +114,16 @@ a duplicate. Treat as unverified.
 ### Reproduction
 
 ```sh
-ASYNC_RUNNER_PATH=/path/to/async-runner bundle exec sus docs/dev/repro/oosn_repro.rb   # fake broker, about 4 s
+ASYNC_RUNNER_PATH=/path/to/async-runner bundle exec sus docs/dev/repro/oosn_repro.rb   # fake broker, under 2 s
 ```
 
-(`ASYNC_RUNNER_PATH` is only needed when the bundle cannot resolve the optional runner group, see `STATUS.md`.) Expected:
-3 tests pass (7 assertions) and the output lists, per case, the settle time, the request count, the distinct base
-sequences and the `InitProducerId` count. The script's header explains the forced state.
+(`ASYNC_RUNNER_PATH` is only needed when the bundle cannot resolve the optional runner group, see `STATUS.md`.) Since
+PR #72 the script asserts the fixed behaviour, not the stall: 3 tests pass and the output lists, per case, the settle
+time (about 0.17 s), the request count (6), the distinct base sequences (`[1]`, `[0]`) and the `InitProducerId` count
+(6). Before PR #72 (at 0.2.0) the same script showed the 2.0 s `DeliveryTimeoutError` of the table above; to see that,
+check out `755f13d^1` (main before the merge of #72). The script's header explains the forced state.
 
-### Ideas (recorded, not decided)
+### Ideas (recorded at 0.2.0; the first, second and third were taken in PR #72, in a different form)
 
 - On 45 where `Sequence.later?(queue.acked_sequence, batch.base_sequence)` holds (the batch is behind what was
   acknowledged), reset at once as in the equal case, or fail the batch with an ambiguous error when resending is not
@@ -116,7 +135,7 @@ sequences and the `InitProducerId` count. The script's header explains the force
 
 ### Related backlog ids
 
-B-10 (this behaviour), B-17 (stale-leader handling, the neighbouring retry classification), B-12.
+B-10 (this behaviour, DONE), B-17 (stale-leader handling, the neighbouring retry classification, DONE), B-12 (transactions).
 
 ---
 
@@ -253,7 +272,9 @@ timeouts of 3 to 4 s, below Kafka 4.0's default `group.min.session.timeout.ms` o
   `group.consumer.session.timeout.ms=45000`, `group.consumer.max.session.timeout.ms=60000`,
   `group.consumer.min.heartbeat.interval.ms=5000`, `group.consumer.heartbeat.interval.ms=5000`,
   `group.consumer.max.heartbeat.interval.ms=15000`, `group.coordinator.rebalance.protocols=classic,consumer`. The
-  `group.consumer.*` settings only matter for the new protocol (B-18); this client uses the classic protocol.
+  `group.consumer.*` settings only matter for the new protocol (B-18); this client uses the classic protocol unless
+  `group_protocol: :consumer` is given (PR #77; the same values were then read from the 4.0.0 container and are listed in
+  B-45, and `docker-compose.yml` shortens the heartbeat interval for the KIP-848 tests).
 - Causality check on a temporary broker (apache/kafka 4.0.0, one KRaft node, environment mirroring the root compose file
   with `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000`, an extra listener so the tests' in-container CLI calls to
   `localhost:9092` still worked while the client used another host port): `consumer_groups.rb` 8 of 8 passed (91
@@ -304,7 +325,7 @@ clients lose the connection and any group members rebalance); `down -v` addition
 
 ### Related backlog ids
 
-B-42; B-18 (the unused `group.consumer.*` settings).
+B-42; B-18 and B-45 (the `group.consumer.*` settings, used only with `group_protocol: :consumer`).
 
 ---
 
