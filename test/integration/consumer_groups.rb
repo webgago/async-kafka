@@ -118,11 +118,11 @@ if ENV["KAFKA_BOOTSTRAP"] && ENV["KAFKA_CONTAINER"]
   def ig_state(group)
     out = ig_cli("kafka-consumer-groups.sh", "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
       "--state", allow_failure: true)
-    lines = out.lines(chomp: true).reject(&:empty?)
-    # Kafka 3.x pads the coordinator as "host:port  (id)", 4.0 as "host:port (id)": keep "(id)" with its host.
-    cells = ->(line) {line.to_s.gsub(/\s+\((-?\d+)\)/, " (\\1)").split(/\s{2,}/)}
-    header = cells.call(lines.shift)
-    header.zip(cells.call(lines.first)).to_h
+    # The last three columns are ASSIGNMENT-STRATEGY, STATE and #MEMBERS. The first ones run together when the group
+    # name fills its column ("name host:port  (id)"), so only the end of the row is parsed.
+    row = out.lines(chomp: true).reject(&:empty?).last.to_s
+    match = row.match(/(\S+)\s+(\S+)\s+(\d+)\s*\z/) or return {}
+    {"ASSIGNMENT-STRATEGY" => match[1], "STATE" => match[2], "#MEMBERS" => match[3]}
   end
 
   def ig_consumer(group, client, **options)
