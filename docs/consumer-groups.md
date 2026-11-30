@@ -52,7 +52,7 @@ Async::Kafka::Consumer.open(
   group_id: "billing",
   group_instance_id: "billing-1",                # optional: static membership
   session_timeout: 45, heartbeat_interval: 3, rebalance_timeout: 300,
-  partition_assignors: [:range, :roundrobin],    # or objects with #name and #assign(members, partitions)
+  partition_assignors: [:range, :roundrobin],    # also :sticky, or objects with #name and #assign(members, partitions)
   enable_auto_commit: true, auto_commit_interval: 5
 ) do |consumer|
   # ...
@@ -60,6 +60,25 @@ end
 ```
 
 [OPTIONS.md](OPTIONS.md#groups) has the full table with defaults and Java equivalents.
+
+### Assignors
+
+`partition_assignors:` lists assignors in order of preference; the group uses the first one every member supports.
+Each entry is `:range`, `:roundrobin`, `:sticky`, or an object with `#name` and `#assign(members, partitions)`.
+
+- `range` and `roundrobin` split partitions by a fixed rule and ignore what a member held before.
+- `sticky` (protocol name `sticky`, as in Java's `StickyAssignor`) keeps each member's previous partitions when they
+  are still valid (the member still subscribes to the topic and the partition exists), then evens out the counts so
+  that they differ by at most one wherever the subscriptions allow it, moving as few partitions as possible. Unowned
+  partitions go to the least loaded eligible member. If two members claim the same partition, the claim with the
+  highest generation wins (equal generations: the smaller member id). The result is deterministic.
+
+With `sticky` the member advertises the partitions it held and the generation in its subscription (consumer protocol v2,
+plus the Java user data, so Java members using `StickyAssignor` can share the group).
+
+The rebalance is still eager: every member gives up all of its partitions before it joins, so `sticky` only makes the
+new assignment mostly equal to the old one (partitions are revoked and assigned again, with the same position).
+`cooperative-sticky` (KIP-429, which revokes only the partitions that move) is not built.
 
 ## Committing offsets
 
@@ -114,6 +133,29 @@ consumer stays usable for a new `subscribe` or `assign`, and `poll` returns `[]`
 members without `leave_on_close`. It also clears a manual assignment. It is idempotent. Do not call it from a callback.
 
 `close` does the same: `on_revoked`, a commit with auto-commit and LeaveGroup. It is idempotent and works from any fiber.
+
+### The LeaveGroup reason
+
+LeaveGroup carries a reason that brokers write to their logs, so an operator can tell why a member left. The client
+fills it in:
+
+| Way out | Reason |
+|---|---|
+| `close` | `the consumer is closing` |
+| `unsubscribe` | `the consumer unsubscribed` |
+| no `poll` for `max_poll_interval` | `poll interval exceeded: no poll call for <n>s (max_poll_interval); ...` |
+
+`close` and `unsubscribe` take an optional `reason:` String that replaces the default text:
+
+```ruby
+consumer.unsubscribe(reason: "switching to the replay topic")
+consumer.close(reason: "deploy 42 draining")
+```
+
+The reason is cut to 255 characters; a value that is not a String (or nil) raises `ArgumentError`. Only LeaveGroup v5
+and newer (Kafka 3.2+ brokers) has a reason field: against an older broker the request is sent without one and
+`reason:` has no effect. A member that fails with a fatal error, is abandoned, or loses its owner task sends no
+LeaveGroup at all, so it has no reason; the broker evicts it after `session_timeout`.
 
 ## Static membership
 
@@ -192,15 +234,39 @@ If that task was stopped, or ended without `close`, all fibers and sockets are s
 without LeaveGroup, so the broker evicts it after `session_timeout`. A producer fails what is pending with
 `ProducerClosedError`.
 
+### Pattern subscriptions
+
+`subscribe` accepts Regexps, alone or mixed with topic names:
+
+```ruby
+consumer.subscribe([/orders-.*/])                      # every topic starting with "orders-"
+consumer.subscribe(["audit", /orders-.*/, /.*-events/]) # explicit names and patterns together
+Async::Kafka.consume([/orders-.*/], group_id: "g") {|message| ...}  # Processor and consume pass them through
+```
+
+- A pattern must match the whole topic name, like Java's `Pattern.matcher(topic).matches()`: `/orders/` matches only
+  the topic `orders`, not `orders-dlq`; use `/orders.*/` for a prefix. (The consumer anchors a copy of the pattern
+  with `\A(?:...)\z`, keeping its options.)
+- Internal topics (`__consumer_offsets`, `__transaction_state`, anything the broker flags as internal) and topics whose
+  metadata has an error never match.
+- The JoinGroup subscription lists the concrete topic names: the matches plus the explicit names, sorted. Explicit
+  names stay in the subscription even when the topic does not exist yet; only patterns are resolved.
+- The patterns are resolved again on every join and every `metadata_max_age` (the same check that notices new
+  partitions). When the set of matching topics changed (a topic was created or deleted), the member rejoins and the
+  assignment is recomputed. Topics that do not match, or new internal topics, cause no rebalance.
+- A pattern without any match joins with an empty subscription, holds no partitions (`poll` returns `[]`) and picks up
+  the first matching topic at a later check. All members of a group should use the same patterns, as with Java.
+- Topic creation is noticed at most `metadata_max_age` (default 300 s) later; lower it for faster discovery.
+
 ### Protocol versions
 
 The consumer uses FindCoordinator v4, JoinGroup v7, SyncGroup v5, Heartbeat v4, LeaveGroup v4, OffsetCommit v8 and
 OffsetFetch v8 (with `require_stable`). Each is negotiated down for older brokers.
 
-Subscriptions are written as consumer protocol v0, and assignments of any version up to 3 are read.
+Subscriptions are written as consumer protocol v0 (v2 with the `sticky` assignor), and assignments of any version up to 3 are read.
 
 ### Not yet supported
 
-Cooperative and sticky assignors, rack awareness, the new group protocol (KIP-848) and pattern subscriptions.
+The cooperative-sticky assignor and incremental (cooperative) rebalancing, rack awareness and the new group protocol (KIP-848).
 
 The `commit:` modes and `ordering:` belong to the [processing layer](processing.md), not to the consumer.

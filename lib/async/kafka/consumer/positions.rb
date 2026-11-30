@@ -17,13 +17,13 @@ module Async
       # that is still in flight would no longer be valid (seek, pause, resume, revoke, the leader moved, ...), so
       # a late response is recognised and dropped.
       class PartitionState
-        attr_reader :topic, :partition, :buffer, :tp, :leader
+        attr_reader :topic, :partition, :buffer, :tp, :leader, :preferred_replica, :preferred_until
         attr_accessor :position, :fetch_offset, :reset_strategy, :token, :paused, :leader_epoch,
           :backoff_until, :error_count, :error, :halted, :deferred, :await_epoch, :fetch_size, :unavailable_since,
           :reset_inflight, :revoked, :high_watermark, :held, :committable
 
         # `on_buffered` is called with (self, true/false) when the buffer starts or stops holding data,
-        # `on_leader` with (self, old node, new node) when the leader changes.
+        # `on_leader` with (self, old node, new node) when the node to fetch from changes (see `fetch_node`).
         def initialize(topic, partition, fetch_size:, on_change: nil, on_buffered: nil, on_leader: nil)
           @topic = topic
           @on_leader = on_leader
@@ -43,13 +43,38 @@ module Async
           @committable = false
         end
 
-        # The broker (node id) to fetch from, or nil when unrouted.
+        # The leader broker (node id), or nil when unrouted. A new leader ends any preferred read replica.
         def leader=(node)
           return if @leader == node
-          previous = @leader
+          previous = fetch_node
           @leader = node
-          @on_leader&.call(self, previous, node)
+          @preferred_replica = @preferred_until = nil
+          fetch_node_changed(previous, invalidate: false) # as before: routing alone never drops what is in flight
         end
+
+        # The broker to send Fetch requests to: the preferred read replica (KIP-392) while there is one, else the
+        # leader; nil when unrouted.
+        def fetch_node = @leader && (@preferred_replica || @leader)
+
+        # Reads from `node` (a follower the leader named) until `expires_at` (a clock reading); nil goes back to
+        # the leader.
+        def prefer_replica(node, expires_at)
+          return unless @leader
+          previous = fetch_node
+          @preferred_replica = node == @leader ? nil : node
+          @preferred_until = @preferred_replica && expires_at
+          fetch_node_changed(previous, invalidate: true)
+        end
+
+        def clear_preferred_replica = prefer_replica(nil, nil)
+
+        def fetch_node_changed(previous, invalidate:)
+          current = fetch_node
+          return if previous == current
+          invalidate! if invalidate # a request in flight to the old node must not be answered into the new routing
+          @on_leader&.call(self, previous, current)
+        end
+        private :fetch_node_changed
 
         def to_s = "#{topic}-#{partition}"
 
@@ -118,7 +143,7 @@ module Async
           @fetch_size = fetch_size
           @default_reset = default_reset
           @states = {}
-          @by_leader = {} # node => {state => true}: the partitions to fetch from that broker (ordered sets)
+          @by_leader = {} # node => {state => true}: the partitions to fetch from that broker: it leads them or is their preferred replica (ordered sets)
           @buffered = {} # the states whose buffer holds data (an ordered set), kept by the buffers' callbacks
           @order = []
           @cursor = 0
@@ -232,7 +257,7 @@ module Async
           state.revoked = true
           state.buffer.clear
           @buffered.delete(state)
-          unindex_leader(state, state.leader)
+          unindex_leader(state, state.fetch_node)
           state.invalidate!
           @cursor = 0
           state

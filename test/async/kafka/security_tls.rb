@@ -171,7 +171,9 @@ describe "Async::Kafka TLS" do
     tls_broker(context) do |broker|
       attempts = 0
       error = sec_outcome do
-        AKS::Retry.run(retries: 2, initial_backoff: 0.001, max_backoff: 0.001, jitter: 0, idempotent: true) do
+        backoff = AKS::Retry::Backoff.new(initial: 0.001, maximum: 0.001, jitter: 0)
+        classify = ->(error, attempt) {attempt < 3 && error.retriable? ? :retry : :raise}
+        AKS::Retry.until_deadline(nil, backoff: backoff, classify: classify) do
           attempts += 1
           conn = sec_connection(broker, security: sec_tls(min_version: :TLS1_3))
           conn.connect

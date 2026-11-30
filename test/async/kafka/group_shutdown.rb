@@ -285,4 +285,111 @@ describe "Async::Kafka::Consumer groups: shutdown paths" do
       end
     end
   end
+
+  describe "the LeaveGroup reason" do
+    LEAVE_API = 13
+
+    def reasons(broker) = broker.requests_for(LEAVE_API).map {|r| r.message.members.first.reason}
+
+    def joined_consumer(broker, events, **options)
+      consumer = gt_consumer(broker, "c1", auto_commit_interval: 60, **options)
+      gt_subscribe(consumer, "c1", events)
+      expect(gt_stable(consumer)).to be == true
+      consumer
+    end
+
+    it "says the consumer is closing by default and takes a custom reason from close" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, events|
+        joined_consumer(broker, events).close
+        expect(reasons(broker)).to be == ["the consumer is closing"]
+      end
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, events|
+        joined_consumer(broker, events).close(reason: "deploy 42 draining")
+        expect(reasons(broker)).to be == ["deploy 42 draining"]
+      end
+    end
+
+    it "says the consumer unsubscribed by default and takes a custom reason from unsubscribe" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, events|
+        consumer = joined_consumer(broker, events)
+        consumer.unsubscribe
+        expect(reasons(broker)).to be == ["the consumer unsubscribed"]
+        gt_subscribe(consumer, "c1", events)
+        expect(gt_stable(consumer)).to be == true
+        consumer.unsubscribe(reason: "switching topics")
+        expect(reasons(broker)).to be == ["the consumer unsubscribed", "switching topics"]
+        consumer.close
+      end
+    end
+
+    it "names the poll interval when the member leaves because poll was not called" do
+      clock = Class.new do
+        def initialize = @t = 1000.0
+        def call = @t
+        def advance(seconds) = @t += seconds
+      end.new
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, events|
+        consumer = joined_consumer(broker, events, clock: clock, max_poll_interval: 10)
+        clock.advance(11)
+        consumer.member.wake
+        expect(ct_until {consumer.group_state == :unjoined}).to be == true
+        expect(reasons(broker).size).to be == 1
+        expect(reasons(broker).first).to be =~ /poll interval exceeded.*10/
+        consumer.close
+      end
+    end
+
+    it "cuts a long reason and rejects a reason that is not a String" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, events|
+        consumer = joined_consumer(broker, events)
+        expect {consumer.close(reason: :symbol)}.to raise_exception(ArgumentError)
+        expect {consumer.unsubscribe(reason: 5)}.to raise_exception(ArgumentError)
+        consumer.close(reason: "x" * 1000)
+        sent = reasons(broker).first
+        expect(sent.length).to be == 255
+        expect(sent.end_with?("...")).to be == true
+      end
+    end
+
+    it "converts a long reason in another encoding to UTF-8 before cutting it" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, events|
+        joined_consumer(broker, events).close(reason: ("a" * 300).encode("UTF-16LE"))
+        sent = reasons(broker).first
+        expect(sent.length).to be == 255
+        expect(sent.encoding).to be == Encoding::UTF_8
+        expect(sent).to be == "#{"a" * 252}..."
+      end
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, events|
+        joined_consumer(broker, events).close(reason: ("b" * 300).b)
+        expect(reasons(broker).first.length).to be == 255
+      end
+    end
+
+    it "sends no reason on LeaveGroup versions below 5" do
+      ranges = FakeBroker::Messages::REGISTRY.to_h {|key, e| [key, e[:request]::VALID_VERSIONS]}
+      ranges[LEAVE_API] = (0..4)
+      FakeBroker.run(topics: {"t" => 1}, ranges: ranges) do |broker, task|
+        events = []
+        coordinator = FakeGroupCoordinator.new([broker], parent: task, log: events, initial_delay: 0.05)
+        begin
+          consumer = joined_consumer(broker, events)
+          consumer.close(reason: "ignored on v4")
+          request = broker.requests_for(LEAVE_API).first
+          expect(request.version).to be == 4
+          expect(request.message.members.first.reason).to be_nil
+        ensure
+          coordinator.stop
+        end
+      end
+    end
+
+    it "sends no LeaveGroup (so no reason) after an abandon" do
+      gt_run(topics: {"t" => 1}) do |broker, _coordinator, events|
+        consumer = joined_consumer(broker, events)
+        consumer.member.abandon!
+        consumer.close
+        expect(reasons(broker)).to be == []
+      end
+    end
+  end
 end

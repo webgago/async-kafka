@@ -8,7 +8,7 @@ require_relative "../wakeup"
 module Async
   module Kafka
     class Consumer
-      # The fetch fiber of one broker: asks for the partitions it leads that are ready, one Fetch request at a
+      # The fetch fiber of one broker: asks for the partitions it serves (leads, or is the preferred read replica of) that are ready, one Fetch request at a
       # time, and hands each answer to the Fetcher.
       class BrokerFetcher
         FETCH = Protocol::Messages::FetchRequest
@@ -72,7 +72,7 @@ module Async
             @fetcher.fetch_halted(entries, e)
             return
           rescue Error => e
-            @fetcher.fetch_failed(entries, e, sent_at)
+            @fetcher.fetch_failed(entries, e, sent_at, node_id: @node_id)
             return
           end
           throttle = response.throttle_time_ms
@@ -103,7 +103,7 @@ module Async
           end
           FETCH.new(max_wait_ms: (settings.fetch_max_wait * 1000).round, min_bytes: settings.fetch_min_bytes,
             max_bytes: settings.fetch_max_bytes, isolation_level: settings.isolation_level, session_id: 0,
-            session_epoch: -1, topics: topics, forgotten_topics_data: [], rack_id: "")
+            session_epoch: -1, topics: topics, forgotten_topics_data: [], rack_id: settings.client_rack || "")
         end
       end
     end

@@ -170,12 +170,14 @@ describe "Async::Kafka::Consumer::Assignors" do
     it "builds the built-in assignors from symbols or names and accepts objects with #name and #assign" do
       expect(GAssignors.resolve(:range)).to be_a(GAssignors::Range)
       expect(GAssignors.resolve("roundrobin")).to be_a(GAssignors::RoundRobin)
+      expect(GAssignors.resolve(:sticky)).to be_a(GAssignors::Sticky)
       custom = Struct.new(:name) {def assign(*) = {}}.new("mine")
       expect(GAssignors.resolve(custom)).to be_equal(custom)
     end
 
     it "rejects unknown names and objects without the interface" do
-      expect {GAssignors.resolve(:sticky)}.to raise_exception(Async::Kafka::ConfigError, message: be(:include?, "sticky"))
+      expect {GAssignors.resolve(:"cooperative-sticky")}.to raise_exception(Async::Kafka::ConfigError,
+        message: be(:include?, "cooperative-sticky"))
       expect {GAssignors.resolve(Object.new)}.to raise_exception(Async::Kafka::ConfigError)
     end
   end

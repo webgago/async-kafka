@@ -75,7 +75,7 @@ protocol; `ssl: {}` means the system trust store, no client certificate) takes `
 replaces all the others except `hostname_verification`, which also applies to it when it has `verify_hostname` set; it stays your
 object, is not copied, frozen or changed, and its live `verify_mode` decides whether the broker is verified). `sasl:` (required with a SASL protocol) takes `mechanism`,
 `username`/`password`/`authzid` (PLAIN, SCRAM; OAUTHBEARER rejects all three), `token`/`extensions` (OAUTHBEARER; the extensions of a returned `Token`
-are validated like these, and the configuration keeps frozen copies), and `scram_min_iterations` (default 4096) and
+are validated like these, and the configuration keeps frozen copies), `saslprep` (SCRAM; default false, see SASLprep below), `scram_min_iterations` (default 4096) and
 `scram_max_iterations` (default 1_000_000, at most 2**31-1): a SCRAM server that asks for a count outside the range
 is refused before the key derivation runs, which would otherwise block the process. Contradictory combinations raise `Async::Kafka::ConfigError` (SASL options with a non-SASL protocol,
 SSL options with `:plaintext`, unknown mechanism or option, missing credentials). `verify: false` is allowed and logs
@@ -96,8 +96,22 @@ Advertised listeners must therefore carry names your certificates cover. A failu
 `code`, the broker's `server_message`; never the secret). It is not retriable: `produce`/`poll`/`commit` raise it, a
 producer batch fails with it. A mechanism the broker did not enable lists the ones it did. SCRAM verifies the server
 signature (a server that does not know the password is refused) and refuses fewer than `scram_min_iterations`.
-Non-ASCII passwords and user names are sent as UTF-8 without SASLprep: a String in another encoding (say ISO-8859-1)
-is transcoded, a binary String is taken to hold UTF-8 bytes, and text that is invalid in its encoding is refused. OAUTHBEARER never caches: `token:` is called on every
+Credentials are sent as UTF-8: a String in another encoding (say ISO-8859-1) is transcoded, a binary String is taken
+to hold UTF-8 bytes, and text that is invalid in its encoding is refused.
+
+**SASLprep (`saslprep: true`, SCRAM only, off by default).** By default SCRAM user names and passwords are used as raw
+UTF-8 bytes, exactly like Kafka's Java client and `kafka-configs`, which do not apply SASLprep: the broker stores
+credentials derived from the raw bytes, so preparing them here would make a login fail where the Java client
+succeeds (an NFD user name, a password with a compatibility character such as U+2168). Set `saslprep: true` only if
+your credentials were created with a SASLprep-ing tool (RFC 5802/7677 style). Then the text goes through RFC 4013
+(the stringprep profile of RFC 3454): non-ASCII spaces become U+0020, soft hyphens and other "mapped to nothing"
+characters vanish, and the text is normalised to NFKC. Control characters, private-use and non-character code
+points, tagging and display-changing characters, and strings that break the bidirectional rule (RFC 3454 section 6)
+raise `ConfigError` when the configuration is built (for a callable `password:`, when it is called on
+(re)authentication); the message names the field, never the value. Unassigned code points are allowed (the RFC's
+"query string" rule). ASCII credentials without control characters are unchanged. `saslprep:` must be `true` or
+`false` and is refused with PLAIN. The right-to-left and left-to-right tables follow a recent Unicode version
+(Bidi_Class), not the Unicode 3.2 lists of the RFC, and NFKC uses the Unicode version of your Ruby: a handful of rare characters (for example CJK compatibility ideographs such as U+2F868) normalise differently from the Unicode 3.2 the RFC pins, as in most other SASLprep libraries. OAUTHBEARER never caches: `token:` is called on every
 (re)authentication, which is how you refresh; getting the token (OIDC, client credentials) is the application's job.
 Authorization failures (`TOPIC_/GROUP_/CLUSTER_/TRANSACTIONAL_ID_AUTHORIZATION_FAILED`) are non-retriable
 `Async::Kafka::Errors::*` errors from `produce`, `poll`, `commit` and the Processor.
