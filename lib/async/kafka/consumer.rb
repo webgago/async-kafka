@@ -218,10 +218,13 @@ module Async
       # enable_auto_commit) and sends LeaveGroup (by the rules of `close`: not for a static member unless
       # leave_on_close is true); a consumer with manual assignment just drops its partitions. Buffered records are
       # discarded, so `poll` returns [] until the next `subscribe` or `assign`. Idempotent. Not callable from a
-      # rebalance callback (StateError).
-      def unsubscribe
+      # rebalance callback (StateError). `reason:` (a String, default nil) is the text LeaveGroup carries for the
+      # broker's logs instead of the default "the consumer unsubscribed" (only LeaveGroup v5+ has a reason; it is
+      # cut to 255 characters).
+      def unsubscribe(reason: nil)
         check_open!
-        @member&.unsubscribe
+        check_reason!(reason)
+        @member&.unsubscribe(reason: reason)
         @fetcher.revoke(@fetcher.positions.assignment)
         @mode = nil
         self
@@ -459,7 +462,10 @@ module Async
       # A second `close` (from another fiber) waits until the first one has finished, like Producer#close, so
       # after any `close` returned the consumer is closed; only a rebalance callback that the first close is waiting
       # for returns at once instead (see `tracked`).
-      def close(commit: nil)
+      # `reason:` (a String, default nil) is the text LeaveGroup carries for the broker's logs instead of the default
+      # "the consumer is closing" (only LeaveGroup v5+ has a reason; it is cut to 255 characters).
+      def close(commit: nil, reason: nil)
+        check_reason!(reason)
         closer = close_once(reentrant: -> {@callback_tasks.include?(Async::Task.current?)}) do
           @closing = true
           @watch&.stop
@@ -469,7 +475,7 @@ module Async
             # One absolute deadline for both steps: close_timeout is the bound of the whole close, like Java's close(Timer).
             deadline = @runtime.now + @group.close_timeout if @group
             settle_async_commits(wait: true, deadline: deadline)
-            @member&.close(commit: commit, deadline: deadline)
+            @member&.close(commit: commit, deadline: deadline, reason: reason)
           ensure
             @closed = true
             @closing = false
@@ -486,6 +492,10 @@ module Async
       end
 
       private
+
+      def check_reason!(reason)
+        raise ArgumentError, "reason must be a String or nil, got #{reason.class}" unless reason.nil? || reason.is_a?(String)
+      end
 
       # The task that owns the consumer ended without close (see Group::Member#orphaned!): no group traffic any more.
       # Never waits for, nor races with, a close that is running.

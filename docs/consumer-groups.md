@@ -115,6 +115,29 @@ members without `leave_on_close`. It also clears a manual assignment. It is idem
 
 `close` does the same: `on_revoked`, a commit with auto-commit and LeaveGroup. It is idempotent and works from any fiber.
 
+### The LeaveGroup reason
+
+LeaveGroup carries a reason that brokers write to their logs, so an operator can tell why a member left. The client
+fills it in:
+
+| Way out | Reason |
+|---|---|
+| `close` | `the consumer is closing` |
+| `unsubscribe` | `the consumer unsubscribed` |
+| no `poll` for `max_poll_interval` | `poll interval exceeded: no poll call for <n>s (max_poll_interval); ...` |
+
+`close` and `unsubscribe` take an optional `reason:` String that replaces the default text:
+
+```ruby
+consumer.unsubscribe(reason: "switching to the replay topic")
+consumer.close(reason: "deploy 42 draining")
+```
+
+The reason is cut to 255 characters; a value that is not a String (or nil) raises `ArgumentError`. Only LeaveGroup v5
+and newer (Kafka 3.2+ brokers) has a reason field: against an older broker the request is sent without one and
+`reason:` has no effect. A member that fails with a fatal error, is abandoned, or loses its owner task sends no
+LeaveGroup at all, so it has no reason; the broker evicts it after `session_timeout`.
+
 ## Static membership
 
 Set `group_instance_id` to give a member a stable identity. A member that restarts with the same id within
