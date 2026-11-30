@@ -32,7 +32,10 @@ module Async
 
         attr_reader :topic, :partition, :created_at, :bytes, :entries
         attr_accessor :serial, :gap, :attempts, :retry_at, :last_error, :sent_at, :encoded, :producer_id,
-          :producer_epoch, :base_sequence
+          :producer_epoch, :base_sequence,
+          :await_epoch
+        # The metadata round (MetadataTracker epoch) a failed attempt asked for: the batch is not sent again before it
+        # has completed (nil: not waiting).
         # Set once a Produce request holding this batch started to be written: from then on the broker may have
         # stored it (with the sequence it carries) even if no answer ever came back.
         attr_writer :written
