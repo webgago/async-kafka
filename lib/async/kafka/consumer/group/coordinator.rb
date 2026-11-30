@@ -142,9 +142,8 @@ module Async
             done = false
             limit = deadline && Deadline.now + deadline
             begin
-              node = Retry.run(retries: attempts ? attempts - 1 : Float::INFINITY, deadline: deadline,
-                initial_backoff: @settings.retry_backoff, max_backoff: @settings.retry_backoff_max, jitter: 0.2,
-                idempotent: true, clock: @settings.clock, random: @settings.random,
+              node = Retry.until_deadline(limit, backoff: Retry::Backoff.from(@settings), classify: lookup_classifier(attempts),
+                clock: @settings.clock,
                 on_retry: ->(error, attempt, delay) {lookup_retry(error, attempt, delay, limit)}) {find_once(limit)}
               @node_id = node
               @lookups += 1
@@ -161,6 +160,18 @@ module Async
             end
           end
 
+          # Which lookup failures are tried again: the broker's retriable answers, and (the lookup is idempotent)
+          # connection failures after the request was sent. Anything else is raised as it is, as is the failure of the
+          # last of `attempts` attempts (nil: no limit).
+          def lookup_classifier(attempts)
+            lambda do |error, attempt|
+              return :raise if attempts && attempt >= attempts
+              retry_worthy = error.respond_to?(:retriable?) && error.retriable? ||
+                error.respond_to?(:maybe_delivered?) && error.maybe_delivered?
+              retry_worthy ? :retry : :raise
+            end
+          end
+
           # The refresh between two attempts counts against the lookup's deadline (`limit`) like the attempts do.
           def lookup_retry(error, _attempt, _delay, limit = nil)
             @logger.debug(self, "coordinator lookup for group #{@group_id.inspect} failed: #{error.class}: #{error.message}")
@@ -171,7 +182,7 @@ module Async
               end
             # Not `rescue Error` + transient?: a retriable KafkaError from the refresh must still propagate.
             rescue ConnectionError, NoBrokerAvailableError
-              nil # includes Deadline::Exceeded: Retry.run sees the spent deadline and stops
+              nil # includes Deadline::Exceeded: Retry.until_deadline sees the spent deadline and stops
             end
           end
 

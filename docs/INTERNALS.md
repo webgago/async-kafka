@@ -70,8 +70,6 @@ Sync do
   conn.request(Async::Kafka::Protocol::Messages::MetadataRequest.new(topics: nil)) # version negotiated
   cluster.close
 end
-
-Async::Kafka::Retry.run(retries: 5, deadline: 30) {|attempt| cluster.refresh_metadata!(force: true)}
 ```
 
 `Async::Kafka::Connection` is one TCP connection: pipelined requests (`max_in_flight`, default 5), one reader
