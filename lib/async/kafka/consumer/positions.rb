@@ -27,7 +27,7 @@ module Async
         attr_accessor :position, :fetch_offset, :reset_strategy, :token, :paused, :leader_epoch,
           :backoff_until, :error_count, :error, :halted, :deferred, :await_epoch, :fetch_size, :unavailable_since,
           :reset_inflight, :revoked, :high_watermark, :held, :committable, :fetch_epoch, :position_epoch, :validate,
-          :validating
+          :validating, :topic_id
 
         # `on_buffered` is called with (self, true/false) when the buffer starts or stops holding data,
         # `on_leader` with (self, old node, new node) when the node to fetch from changes (see `fetch_node`).
