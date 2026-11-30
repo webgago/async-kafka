@@ -110,6 +110,29 @@ describe "Async::Kafka::Consumer groups: membership" do
     end
   end
 
+  it "sends its owned partitions and generation under the sticky assignor and keeps them when a member joins" do
+    gt_run(topics: {"t" => 4}) do |broker, coordinator, events|
+      a = gt_consumer(broker, "a", partition_assignors: [:sticky])
+      gt_subscribe(a, "a", events)
+      expect(ct_until(5) {a.poll(timeout: 0.01); a.group_state == :stable && a.assignment.size == 4}).to be == true
+      before = a.assignment.sort
+      b = gt_consumer(broker, "b", partition_assignors: [:sticky])
+      gt_subscribe(b, "b", events)
+      ok = ct_until(5) do
+        [a, b].each {|c| c.poll(timeout: 0.01)}
+        [a, b].all? {|c| c.group_state == :stable && c.assignment.size == 2} && a.generation == b.generation
+      end
+      expect(ok).to be == true
+      expect(coordinator.group("g").protocol).to be == "sticky"
+      expect((a.assignment - before)).to be == []
+      sub = broker.requests_for(11).select {|r| r.message.member_id.start_with?("a-")}.last
+      meta = Async::Kafka::Protocol::ConsumerProtocol.decode_subscription(sub.message.protocols.first.metadata)
+      expect(meta.owned_partitions.sort).to be == before.map(&:to_ary)
+      expect(meta.generation_id).to be >= 1
+      [a, b].each(&:close)
+    end
+  end
+
   it "rebalances when a member joins: revoke, then commit, then JoinGroup" do
     gt_run do |broker, _coordinator, events|
       6.times {|p| gt_append(broker, "t", p, %w[a b c])}
@@ -295,7 +318,7 @@ describe "Async::Kafka::Consumer groups: membership" do
       bad = [{group_id: ""}, {group_id: 1}, {group_instance_id: "i"}, {group_id: "g", group_instance_id: ""},
              {group_id: "g", session_timeout: 0}, {group_id: "g", heartbeat_interval: 50, session_timeout: 45},
              {group_id: "g", rebalance_timeout: -1}, {group_id: "g", partition_assignors: []},
-             {group_id: "g", partition_assignors: [:sticky]}, {group_id: "g", partition_assignors: %i[range range]},
+             {group_id: "g", partition_assignors: [:"cooperative-sticky"]}, {group_id: "g", partition_assignors: %i[range range]},
              {group_id: "g", enable_auto_commit: "yes"}, {group_id: "g", auto_commit_interval: 0},
              {group_id: "g", max_poll_interval: 0}]
       bad.each do |options|

@@ -52,7 +52,7 @@ Async::Kafka::Consumer.open(
   group_id: "billing",
   group_instance_id: "billing-1",                # optional: static membership
   session_timeout: 45, heartbeat_interval: 3, rebalance_timeout: 300,
-  partition_assignors: [:range, :roundrobin],    # or objects with #name and #assign(members, partitions)
+  partition_assignors: [:range, :roundrobin],    # also :sticky, or objects with #name and #assign(members, partitions)
   enable_auto_commit: true, auto_commit_interval: 5
 ) do |consumer|
   # ...
@@ -60,6 +60,25 @@ end
 ```
 
 [OPTIONS.md](OPTIONS.md#groups) has the full table with defaults and Java equivalents.
+
+### Assignors
+
+`partition_assignors:` lists assignors in order of preference; the group uses the first one every member supports.
+Each entry is `:range`, `:roundrobin`, `:sticky`, or an object with `#name` and `#assign(members, partitions)`.
+
+- `range` and `roundrobin` split partitions by a fixed rule and ignore what a member held before.
+- `sticky` (protocol name `sticky`, as in Java's `StickyAssignor`) keeps each member's previous partitions when they
+  are still valid (the member still subscribes to the topic and the partition exists), then evens out the counts so
+  that they differ by at most one wherever the subscriptions allow it, moving as few partitions as possible. Unowned
+  partitions go to the least loaded eligible member. If two members claim the same partition, the claim with the
+  highest generation wins (equal generations: the smaller member id). The result is deterministic.
+
+With `sticky` the member advertises the partitions it held and the generation in its subscription (consumer protocol v2,
+plus the Java user data, so Java members using `StickyAssignor` can share the group).
+
+The rebalance is still eager: every member gives up all of its partitions before it joins, so `sticky` only makes the
+new assignment mostly equal to the old one (partitions are revoked and assigned again, with the same position).
+`cooperative-sticky` (KIP-429, which revokes only the partitions that move) is not built.
 
 ## Committing offsets
 
@@ -244,10 +263,10 @@ Async::Kafka.consume([/orders-.*/], group_id: "g") {|message| ...}  # Processor 
 The consumer uses FindCoordinator v4, JoinGroup v7, SyncGroup v5, Heartbeat v4, LeaveGroup v4, OffsetCommit v8 and
 OffsetFetch v8 (with `require_stable`). Each is negotiated down for older brokers.
 
-Subscriptions are written as consumer protocol v0, and assignments of any version up to 3 are read.
+Subscriptions are written as consumer protocol v0 (v2 with the `sticky` assignor), and assignments of any version up to 3 are read.
 
 ### Not yet supported
 
-Cooperative and sticky assignors, rack awareness and the new group protocol (KIP-848).
+The cooperative-sticky assignor and incremental (cooperative) rebalancing, rack awareness and the new group protocol (KIP-848).
 
 The `commit:` modes and `ordering:` belong to the [processing layer](processing.md), not to the consumer.

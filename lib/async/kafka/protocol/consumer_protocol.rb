@@ -11,7 +11,8 @@ module Async
       # ConsumerProtocolSubscription / ConsumerProtocolAssignment body, like Kafka's ConsumerProtocol.java.
       #
       # We write version 0 (eager rebalancing needs neither owned partitions nor a generation), or 3 when the
-      # consumer has a `client_rack` (the rack travels in the subscription). Java members write
+      # consumer has a `client_rack` (the rack travels in the subscription), except for the sticky assignor, which
+      # writes version 2 (3 with a rack) with the owned partitions and the generation. Java members write
       # 1-3; decoding accepts any version, and one newer than we know is read as the newest we know (so do the
       # Java readers).
       module ConsumerProtocol
@@ -24,10 +25,16 @@ module Async
 
         module_function
 
-        # `rack_id` needs version 3 (KIP-392: the member's rack, which rack-aware assignors may use).
-        def encode_subscription(topics, user_data: nil, version: 0, rack_id: nil)
+        # `owned_partitions` ([[topic, partition], ...] or TopicPartitions) and `generation_id` are only written from
+        # version 1 and 2 on; version 0 leaves them out. `rack_id` needs version 3 (KIP-392: the member's rack, which
+        # rack-aware assignors may use).
+        def encode_subscription(topics, user_data: nil, version: 0, rack_id: nil, owned_partitions: [], generation_id: -1)
           version = [version, 3].max if rack_id
-          body = SUBSCRIPTION.new(topics: topics.to_a, user_data: user_data, rack_id: rack_id)
+          owned = owned_partitions.map(&:to_ary).group_by(&:first).map do |topic, tps|
+            SUBSCRIPTION::TopicPartition.new(topic: topic, partitions: tps.map(&:last))
+          end
+          body = SUBSCRIPTION.new(topics: topics.to_a, user_data: user_data, rack_id: rack_id, owned_partitions: owned,
+            generation_id: generation_id)
           [version].pack("s>") + body.encode(version)
         end
 
