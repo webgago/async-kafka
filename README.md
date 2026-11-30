@@ -67,7 +67,7 @@ Using it:
 - [Consumer](docs/consumer.md): poll records yourself and manage partitions and offsets by hand.
 - [Consumer groups](docs/consumer-groups.md): share a topic between several consumers and commit offsets.
 - [Processing](docs/processing.md): handle messages with a block, with ordering, concurrency and error handling.
-- [Admin](docs/admin.md): create, list and delete topics, inspect and delete consumer groups, read configs from Ruby.
+- [Admin](docs/admin.md): create, list and delete topics, inspect and delete consumer groups, add partitions, read and change configs from Ruby.
 
 Operating it:
 

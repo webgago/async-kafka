@@ -26,8 +26,10 @@ module Async
           "DeleteTopics" => 20,
           "InitProducerId" => 22,
           "DescribeConfigs" => 32,
+          "CreatePartitions" => 37,
           "SaslAuthenticate" => 36,
-          "DeleteGroups" => 42
+          "DeleteGroups" => 42,
+          "IncrementalAlterConfigs" => 44
         }.freeze
 
         # Messages that are not requests: serialized inside other messages (the consumer group protocol's

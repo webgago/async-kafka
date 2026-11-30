@@ -13,6 +13,8 @@ describe "Async::Kafka::ClientVersions" do
     expect(AKV::ClientVersions.range(15)).to be == (0..5) # DescribeGroups (generated up to 6)
     expect(AKV::ClientVersions.range(16)).to be == (0..4) # ListGroups (generated up to 5)
     expect(AKV::ClientVersions.range(42)).to be == (0..2) # DeleteGroups
+    expect(AKV::ClientVersions.range(37)).to be == (0..3) # CreatePartitions
+    expect(AKV::ClientVersions.range(44)).to be == (0..1) # IncrementalAlterConfigs
   end
 
   it "has a preferred maximum for every generated API, never above what is generated" do

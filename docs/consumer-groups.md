@@ -134,6 +134,29 @@ members without `leave_on_close`. It also clears a manual assignment. It is idem
 
 `close` does the same: `on_revoked`, a commit with auto-commit and LeaveGroup. It is idempotent and works from any fiber.
 
+### The LeaveGroup reason
+
+LeaveGroup carries a reason that brokers write to their logs, so an operator can tell why a member left. The client
+fills it in:
+
+| Way out | Reason |
+|---|---|
+| `close` | `the consumer is closing` |
+| `unsubscribe` | `the consumer unsubscribed` |
+| no `poll` for `max_poll_interval` | `poll interval exceeded: no poll call for <n>s (max_poll_interval); ...` |
+
+`close` and `unsubscribe` take an optional `reason:` String that replaces the default text:
+
+```ruby
+consumer.unsubscribe(reason: "switching to the replay topic")
+consumer.close(reason: "deploy 42 draining")
+```
+
+The reason is cut to 255 characters; a value that is not a String (or nil) raises `ArgumentError`. Only LeaveGroup v5
+and newer (Kafka 3.2+ brokers) has a reason field: against an older broker the request is sent without one and
+`reason:` has no effect. A member that fails with a fatal error, is abandoned, or loses its owner task sends no
+LeaveGroup at all, so it has no reason; the broker evicts it after `session_timeout`.
+
 ## Static membership
 
 Set `group_instance_id` to give a member a stable identity. A member that restarts with the same id within
@@ -211,6 +234,30 @@ If that task was stopped, or ended without `close`, all fibers and sockets are s
 without LeaveGroup, so the broker evicts it after `session_timeout`. A producer fails what is pending with
 `ProducerClosedError`.
 
+### Pattern subscriptions
+
+`subscribe` accepts Regexps, alone or mixed with topic names:
+
+```ruby
+consumer.subscribe([/orders-.*/])                      # every topic starting with "orders-"
+consumer.subscribe(["audit", /orders-.*/, /.*-events/]) # explicit names and patterns together
+Async::Kafka.consume([/orders-.*/], group_id: "g") {|message| ...}  # Processor and consume pass them through
+```
+
+- A pattern must match the whole topic name, like Java's `Pattern.matcher(topic).matches()`: `/orders/` matches only
+  the topic `orders`, not `orders-dlq`; use `/orders.*/` for a prefix. (The consumer anchors a copy of the pattern
+  with `\A(?:...)\z`, keeping its options.)
+- Internal topics (`__consumer_offsets`, `__transaction_state`, anything the broker flags as internal) and topics whose
+  metadata has an error never match.
+- The JoinGroup subscription lists the concrete topic names: the matches plus the explicit names, sorted. Explicit
+  names stay in the subscription even when the topic does not exist yet; only patterns are resolved.
+- The patterns are resolved again on every join and every `metadata_max_age` (the same check that notices new
+  partitions). When the set of matching topics changed (a topic was created or deleted), the member rejoins and the
+  assignment is recomputed. Topics that do not match, or new internal topics, cause no rebalance.
+- A pattern without any match joins with an empty subscription, holds no partitions (`poll` returns `[]`) and picks up
+  the first matching topic at a later check. All members of a group should use the same patterns, as with Java.
+- Topic creation is noticed at most `metadata_max_age` (default 300 s) later; lower it for faster discovery.
+
 ### Protocol versions
 
 The consumer uses FindCoordinator v4, JoinGroup v7, SyncGroup v5, Heartbeat v4, LeaveGroup v4, OffsetCommit v8 and
@@ -220,6 +267,6 @@ Subscriptions are written as consumer protocol v0 (v2 with the `sticky` assignor
 
 ### Not yet supported
 
-The cooperative-sticky assignor and incremental (cooperative) rebalancing, rack awareness, the new group protocol (KIP-848) and pattern subscriptions.
+The cooperative-sticky assignor and incremental (cooperative) rebalancing, rack awareness and the new group protocol (KIP-848).
 
 The `commit:` modes and `ordering:` belong to the [processing layer](processing.md), not to the consumer.

@@ -184,11 +184,34 @@ consumer opened. The consumer's fibers are children of the task that created it.
 
 ### Fetching
 
-There is one fetch fiber per broker: the leader of the assigned partitions it hosts. At most one Fetch is outstanding
+There is one fetch fiber per broker: the one that serves the assigned partitions it hosts (it leads them, or is their
+preferred read replica, see "Follower fetching" below). At most one Fetch is outstanding
 per broker, on its own connection.
 
 The consumer uses Fetch v12, negotiated down: v4-v11 brokers work too. It does not use fetch sessions yet
 (`session_id` 0), so every request lists its partitions in full.
+
+### Follower fetching
+
+With `client_rack: "us-east-1a"` the consumer may read from a follower in its own rack instead of the leader (KIP-392),
+which saves cross-zone traffic. The brokers must be set up for it: `broker.rack` on every broker and
+`replica.selector.class=org.apache.kafka.common.replica.RackAwareReplicaSelector`. Without that the leader never names
+a replica and nothing changes.
+
+The rack goes out as the `rack_id` of every Fetch request (v11+) and, for a group member, in the group subscription
+(consumer protocol v3). When the leader answers a partition with a `preferred_read_replica`, the next Fetches for that
+partition go to that broker. Positions, offsets and ordering are unchanged. The consumer goes back to the leader when:
+
+- the replica is not in the metadata, or the metadata refresh drops it;
+- a request to the replica fails (connection error, `NOT_LEADER_OR_FOLLOWER`, `REPLICA_NOT_AVAILABLE`,
+  `OFFSET_NOT_AVAILABLE`, ...), after the usual backoff;
+- the replica answers `OFFSET_OUT_OF_RANGE`: the position is not reset, the leader is asked instead (a follower may lag
+  behind the leader);
+- the leader of the partition changes;
+- `metadata_max_age` has passed since the leader last named the replica (every answer from the leader that names it
+  renews it).
+
+Without `client_rack` (the default) every Fetch goes to the leader and sends an empty `rack_id`.
 
 ### Backpressure
 

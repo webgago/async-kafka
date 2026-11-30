@@ -39,7 +39,7 @@ module Async
         schema.option :request_timeout_overhead, default: 10, check: Validate::NON_NEGATIVE, unit: "seconds",
           doc: "added to a request's own timeout before the connection gives up waiting for the answer"
         schema.option :max_in_flight, default: 5, check: Validate::POSITIVE_INTEGER, unit: "requests per connection",
-          java: "max.in.flight.requests.per.connection", doc: "requests outstanding on one connection"
+          java: "max.in.flight.requests.per.connection (producer only; the Java consumer has no such key)", doc: "requests outstanding on one connection"
         schema.option :max_frame_size, default: Connection::MAX_FRAME_SIZE, check: Validate::POSITIVE_INTEGER,
           unit: "bytes", doc: "largest response frame accepted from a broker"
         schema.option :metadata_min_age, default: 5, check: Validate::NON_NEGATIVE, unit: "seconds",

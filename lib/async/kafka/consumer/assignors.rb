@@ -108,10 +108,10 @@ module Async
           def name = "sticky"
 
           # The subscription blob a member sends under this protocol name.
-          def subscription_metadata(topics, owned:, generation:)
+          def subscription_metadata(topics, owned:, generation:, rack_id: nil)
             owned = owned.map {|tp| TopicPartition.wrap(tp)}
             Protocol::ConsumerProtocol.encode_subscription(topics, user_data: self.class.encode_user_data(owned, generation),
-              version: SUBSCRIPTION_VERSION, owned_partitions: owned, generation_id: generation)
+              version: SUBSCRIPTION_VERSION, owned_partitions: owned, generation_id: generation, rack_id: rack_id)
           end
 
           # Java's STICKY_ASSIGNOR_USER_DATA_V1: previous assignment (topic, partitions) and generation.

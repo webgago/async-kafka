@@ -58,6 +58,8 @@ class FakeBroker
       @strict_first_sequence = strict_first_sequence
       @topics = topics.transform_values {|v| v.is_a?(Integer) ? v : v.dup}
       @brokers = []
+      @replicas = {}
+      @preferred_replicas = {}
       @logs = Hash.new {|h, k| h[k] = []}
       @batches = Hash.new {|h, k| h[k] = []}
       @producers = {}
@@ -80,6 +82,22 @@ class FakeBroker
 
     # The log Fetch and ListOffsets serve for a partition (see FakeLog).
     def log(topic, partition) = @fetch_logs[[topic, partition]]
+
+    # Follower fetching (KIP-392): `node_id` may serve Fetch requests for the partition from the shared log.
+    def add_replica(topic, partition, node_id)
+      list = (@replicas[[topic, partition]] ||= [])
+      list << node_id unless list.include?(node_id)
+    end
+
+    def replica?(topic, partition, node_id) = @replicas[[topic, partition]]&.include?(node_id) || false
+
+    # The leader names `node_id` as preferred_read_replica to Fetch requests that carry a rack_id (nil: none).
+    def prefer_replica(topic, partition, node_id)
+      node_id ? add_replica(topic, partition, node_id) : nil
+      @preferred_replicas[[topic, partition]] = node_id
+    end
+
+    def preferred_replica(topic, partition) = @preferred_replicas[[topic, partition]]
 
     # Hands leadership to another broker and bumps the leader epoch.
     def move_leader(topic, partition, node_id)
@@ -297,6 +315,8 @@ class FakeBroker
     when 16 then list_groups(request)
     when 42 then delete_groups(request)
     when 32 then describe_configs(request)
+    when 37 then create_partitions(request)
+    when 44 then incremental_alter_configs(request)
     when 17, 36 then raise "SASL request without a FakeSasl on the broker"
     else raise "FakeBroker has no handler for api_key #{request.api_key}"
     end
@@ -483,6 +503,49 @@ class FakeBroker
     Messages::DescribeConfigsResponse.new(results: results)
   end
 
+  # Grows a topic to `count` partitions led by this broker: UNKNOWN_TOPIC_OR_PARTITION (3) for a missing topic,
+  # INVALID_PARTITIONS (37) unless the count is above the current one. `validate_only` changes nothing.
+  def create_partitions(request)
+    message = request.message
+    results = message.topics.map do |topic|
+      current = @directory.topics[topic.name]
+      code = if current.nil? then 3
+      elsif topic.count <= current.size then 37
+      else 0
+      end
+      @directory.topics[topic.name] = current + Array.new(topic.count - current.size) {@node_id} if code.zero? && !message.validate_only
+      Messages::CreatePartitionsResponse::CreatePartitionsTopicResult.new(name: topic.name, error_code: code,
+        error_message: (code.zero? ? nil : "fake broker says no"))
+    end
+    Messages::CreatePartitionsResponse.new(results: results)
+  end
+
+  # Applies SET (0) and DELETE (1) to directory.topic_configs (topics) or directory.broker_configs (this broker only,
+  # INVALID_REQUEST otherwise). A config named "bad.*" is INVALID_CONFIG (40) and nothing of the resource is applied.
+  # The requests are kept in directory.config_changes. `validate_only` checks without applying.
+  def incremental_alter_configs(request)
+    message = request.message
+    responses = message.resources.map do |resource|
+      reply = Messages::IncrementalAlterConfigsResponse::AlterConfigsResourceResponse
+      name = resource.resource_name
+      table = case resource.resource_type
+      when 2 then @directory.topics.key?(name) ? (@directory.topic_configs[name] ||= {}) : :unknown
+      when 4 then name == @node_id.to_s ? @directory.broker_configs[@node_id] : :wrong_broker
+      end
+      code = if table == :unknown then 3
+      elsif table == :wrong_broker || table.nil? then 42
+      elsif resource.configs.any? {|c| c.name.start_with?("bad.")} then 40
+      else 0
+      end
+      if code.zero? && !message.validate_only
+        resource.configs.each {|c| c.config_operation.zero? ? table[c.name] = c.value : table.delete(c.name)}
+      end
+      reply.new(error_code: code, error_message: (code.zero? ? nil : "fake broker says no"),
+        resource_type: resource.resource_type, resource_name: name)
+    end
+    Messages::IncrementalAlterConfigsResponse.new(responses: responses)
+  end
+
   def init_producer_id(request)
     @directory.init_requests << request
     Messages::InitProducerIdResponse.new(producer_id: @directory.new_producer_id, producer_epoch: 0)
@@ -553,7 +616,8 @@ class FakeBroker
         log = @directory.log(*tp)
         code = fault&.codes&.[](tp)
         code ||= if leader.nil? then 3
-        elsif leader != @node_id then 6
+        elsif leader != @node_id && !@directory.replica?(part.topic, part.partition, @node_id) then 6
+        elsif leader != @node_id then nil
         elsif part.epoch >= 0 && part.epoch < log.leader_epoch then 74
         elsif part.epoch > log.leader_epoch then 75
         end
@@ -567,9 +631,10 @@ class FakeBroker
         end
         errors ||= code != 0
         total += bytes.bytesize
+        preferred = (message.rack_id.to_s.empty? || leader != @node_id) ? nil : @directory.preferred_replica(*tp)
         Messages::FetchResponse::PartitionData.new(partition_index: part.partition, error_code: code,
           high_watermark: log.high_watermark, last_stable_offset: log.last_stable_offset,
-          log_start_offset: log.start_offset, records: bytes,
+          log_start_offset: log.start_offset, records: bytes, preferred_read_replica: preferred || -1,
           aborted_transactions: aborted.map {|a| Messages::FetchResponse::AbortedTransaction.new(producer_id: a.producer_id, first_offset: a.first_offset)})
       end
       Messages::FetchResponse::FetchableTopicResponse.new(topic: name, partitions: partitions)

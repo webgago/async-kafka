@@ -18,7 +18,7 @@ module Async
       Settings = Data.define(:read_committed, :auto_offset_reset, :fetch_min_bytes, :fetch_max_wait,
         :fetch_max_bytes, :max_partition_fetch_bytes, :max_buffered_bytes, :max_buffered_records, :request_timeout,
         :retry_backoff, :retry_backoff_max, :metadata_wait, :api_timeout, :runtime, :connections_max_idle,
-        :compression_registry) do
+        :compression_registry, :client_rack) do
         def clock = runtime.clock
         def random = runtime.random
         def logger = runtime.logger
@@ -259,8 +259,8 @@ module Async
         end
 
         # The request to `node_id` failed as a whole (connection trouble, broker gone from the metadata, ...).
-        def fetch_failed(entries, error, sent_at)
-          entries.each {|entry| fail_partition(entry.state, entry.token, error, sent_at)}
+        def fetch_failed(entries, error, sent_at, node_id: nil)
+          entries.each {|entry| fail_partition(entry.state, entry.token, error, sent_at, node_id: node_id)}
         end
 
         def fetch_halted(entries, error)
@@ -271,7 +271,7 @@ module Async
         def fetch_completed(node_id, entries, response, sent_at)
           unless response.error_code.zero?
             error = Errors.exception_for(response.error_code, "Fetch from node #{node_id}")
-            return fetch_failed(entries, error, sent_at)
+            return fetch_failed(entries, error, sent_at, node_id: node_id)
           end
           index = {} # {topic => {partition => data}}: no TopicPartition built per partition of a hot response
           response.responses.each do |topic|
@@ -330,7 +330,7 @@ module Async
         def wake_after_take(touched, was_over)
           return wake_brokers if was_over && !over_limits?
           nodes = {}
-          touched.each {|state| nodes[state.leader] = true if state.leader}
+          touched.each {|state| nodes[state.fetch_node] = true if state.fetch_node}
           nodes.each_key {|node| @brokers[node]&.wake}
         end
 
@@ -342,13 +342,59 @@ module Async
           code = data.error_code
           if code.zero?
             accept(state, entry, data)
+            follow_preferred_replica(state, data.preferred_read_replica)
           elsif code == Errors::Code::OFFSET_OUT_OF_RANGE
-            out_of_range(state, data)
+            if from_replica?(state, node_id)
+              # A follower may lag behind or have been truncated differently: the leader decides (like the Java
+              # client, which drops the preferred replica and fetches from the leader again).
+              back_to_leader(state, "offset #{entry.offset} is out of range on the replica")
+            else
+              out_of_range(state, data)
+            end
           else
             error = Errors.exception_for(code,
               "fetching #{state} at offset #{entry.offset} from node #{node_id}")
-            fail_partition(state, entry.token, error, sent_at)
+            fail_partition(state, entry.token, error, sent_at, node_id: node_id)
           end
+        end
+
+        # ---- follower fetching (KIP-392) ----
+
+        def from_replica?(state, node_id) = state.preferred_replica && state.preferred_replica == node_id
+
+        # The leader of a partition named a replica to read from (Fetch v11+, only when the request carried a
+        # rack_id). Ignored when that broker is not in the metadata; renewed by every answer that names it and
+        # dropped after `metadata_max_age`.
+        def follow_preferred_replica(state, replica)
+          return if replica.nil? || replica.negative?
+          return unless state.leader
+          snapshot = @cluster.cached_metadata
+          return unless snapshot&.brokers&.key?(replica)
+          state.prefer_replica(replica, clock + @cluster.metadata_max_age)
+          kick
+        end
+
+        def back_to_leader(state, reason)
+          @logger.debug(self, "#{state}: #{reason}; fetching from the leader #{state.leader} instead of replica #{state.preferred_replica}")
+          state.error_count += 1
+          state.backoff_until = clock + backoff(state)
+          state.clear_preferred_replica
+          kick
+        end
+
+        # Drops the preferred replicas that expired or left the metadata. Returns when the next one expires.
+        def expire_replicas(now)
+          snapshot = @cluster.cached_metadata
+          soonest = nil
+          @positions.states.each do |state|
+            next unless state.preferred_replica
+            if now >= state.preferred_until || snapshot && !snapshot.brokers.key?(state.preferred_replica)
+              state.clear_preferred_replica
+            elsif soonest.nil? || state.preferred_until < soonest
+              soonest = state.preferred_until
+            end
+          end
+          soonest
         end
 
         def accept(state, entry, data)
@@ -431,8 +477,14 @@ module Async
         # A request for `state` failed. Errors that may mean the leader moved (every retriable one, and
         # connection trouble) unroute the partition and ask for fresh metadata; others go to poll. Either way
         # the next attempt waits out a jittered, growing backoff.
-        def fail_partition(state, token, error, sent_at)
+        #
+        # A failure of a request to the preferred read replica (`node_id`) only drops the replica: the leader is
+        # asked next, after the backoff.
+        def fail_partition(state, token, error, sent_at, node_id: nil)
           return unless state.current?(token)
+          if from_replica?(state, node_id) && error.is_a?(Error) && error.transient?
+            return back_to_leader(state, "the replica failed (#{error.class}: #{error.message})")
+          end
           state.error_count += 1
           state.backoff_until = clock + backoff(state)
           if error.is_a?(Error) && error.transient?
@@ -504,7 +556,7 @@ module Async
         def schedule
           now = clock
           sync_watches
-          deadlines = [route(now), start_resets(now)]
+          deadlines = [route(now), start_resets(now), expire_replicas(now)]
           ensure_brokers
           deadlines << evict_brokers(now)
           wake_brokers

@@ -28,7 +28,7 @@ module Async
     # `request_sent?` tells whether bytes of the request may have reached the broker. A dial error
     # (nothing sent) is always safe to resend (`safe_to_resend?`); after a send the request may have been
     # applied, so `safe_to_resend?` and `retriable?` are false and `maybe_delivered?` is true.
-    # Retry.run(idempotent: true) retries those too. The failure itself is always `transient?`: another
+    # The coordinator lookup (idempotent) retries those too. The failure itself is always `transient?`: another
     # attempt (a new connection, another broker) may well succeed.
     class ConnectionError < Error
       attr_reader :host, :port

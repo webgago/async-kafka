@@ -46,6 +46,22 @@ module Async
           JOIN = Protocol::Messages::JoinGroupRequest
           SYNC = Protocol::Messages::SyncGroupRequest
           LEAVE = Protocol::Messages::LeaveGroupRequest
+          # Why the member leaves, when the caller gives no `reason:`. Only LeaveGroup v5+ carries it (older versions
+          # send none). Leaving after a fatal error, an abandon or an orphaned owner sends no LeaveGroup at all.
+          DEFAULT_REASONS = {unsubscribe: "the consumer unsubscribed", close: "the consumer is closing"}.freeze
+          MAX_REASON_LENGTH = 255
+
+          # A reason is free text for the broker's logs: keep it to one bounded string.
+          def self.clamp_reason(reason)
+            text = reason.to_s
+            # Binary text is taken as UTF-8; any other encoding is converted (unmappable bytes become "?").
+            text = if text.encoding == Encoding::BINARY
+              text.dup.force_encoding(Encoding::UTF_8)
+            else
+              text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+            end.scrub
+            text.length > MAX_REASON_LENGTH ? "#{text[0, MAX_REASON_LENGTH - 3]}..." : text
+          end
           PROTOCOL_TYPE = "consumer"
           STATIC_MEMBERSHIP_JOIN_VERSION = 5
           COMMIT_STATES = %i[stable rebalancing].freeze
@@ -113,6 +129,8 @@ module Async
             @owned = []
             @owned_generation = -1
             @topics = nil
+            @names = nil
+            @patterns = [].freeze
             @callbacks = {}
             @rejoin_reason = nil
             @lost = false
@@ -138,10 +156,13 @@ module Async
           # ---- API for the Consumer facade (any fiber) ----
 
           # Subscribes to `topics` (replacing an earlier subscription) and starts the membership.
-          def subscribe(topics, callbacks)
+          def subscribe(names, patterns, callbacks)
             raise StateError, "the consumer is closed" if @closing
-            changed = @topics != topics
-            @topics = topics
+            patterns = patterns.map {|pattern| anchored(pattern)}.freeze
+            changed = @names != names || @patterns != patterns
+            @names = names
+            @patterns = patterns
+            @topics = names if changed || @topics.nil? # patterns are resolved by each join; an unchanged subscription keeps them
             @callbacks = callbacks
             @mode = :subscribed
             @last_poll_at = @clock.call
@@ -223,7 +244,8 @@ module Async
           end
 
           # Leaves the group (see Consumer#unsubscribe) and forgets the subscription; the member can be used again.
-          def unsubscribe
+          # `reason` replaces the default text of the LeaveGroup reason (v5+ only).
+          def unsubscribe(reason: nil)
             if @in_callback || (@task && @task.equal?(Async::Task.current?))
               raise StateError, "unsubscribe cannot be called from a rebalance callback"
             end
@@ -235,7 +257,7 @@ module Async
                 joined = joined?(mode)
                 give_up_assignment(callback: (closing_callback if mode == :subscribed && joined && @state != :rebalancing),
                   commit: joined && @group.enable_auto_commit, check_closing: false)
-                leave_group("the consumer unsubscribed", closing: true) if mode == :subscribed && !@member_id.empty?
+                leave_group(reason || DEFAULT_REASONS[:unsubscribe], closing: true) if mode == :subscribed && !@member_id.empty?
               end
             rescue CallbackTimeout
               @logger.warn(self, "unsubscribing from group #{@group.group_id.inspect} took longer than close_timeout")
@@ -244,6 +266,8 @@ module Async
               @mode = :none
               transition!(:unjoined)
               @topics = nil
+              @names = nil
+              @patterns = [].freeze
               @callbacks = {}
               @rejoin_reason = nil
               @idle = false
@@ -256,13 +280,13 @@ module Async
           # Stops the member: callbacks, commit and LeaveGroup (bounded by close_timeout, or by `deadline`, a
           # reading of the settings clock, when the caller already spent part of it), then its fibers.
           # Idempotent; callable from any fiber, including from inside a callback.
-          def close(commit:, deadline: nil)
+          def close(commit:, deadline: nil, reason: nil)
             return if @closing
             @closing = true
             return unless Async::Task.current?
             @wakeup.set
             stop_fibers(drop_connection: true)
-            final_steps(commit, deadline)
+            final_steps(commit, deadline, reason)
           ensure
             transition!(:closed) if @closing && @state != :failed
           end
@@ -356,10 +380,43 @@ module Async
           def check_topics(now)
             return if now < @next_check_at
             @next_check_at = now + @group.metadata_check_interval
+            if pattern_changed?
+              @logger.info(self, "group #{@group.group_id.inspect}: topics matching the subscription pattern changed; rejoining")
+              return request_rejoin(:metadata)
+            end
             return unless @topic_watch.known? && @topic_watch.changed?
             @logger.info(self, "group #{@group.group_id.inspect}: partition counts of #{@topic_watch.topics.join(", ")} " \
               "changed; rejoining")
             request_rejoin(:metadata)
+          end
+
+          # A copy that must match the whole topic name, like Java's Pattern#matches. (With the x flag a trailing
+          # comment in the source would swallow the closing group, hence the newline.)
+          def anchored(pattern)
+            tail = (pattern.options & Regexp::EXTENDED).zero? ? "" : "\n"
+            Regexp.new("\\A(?:#{pattern.source}#{tail})\\z", pattern.options)
+          end
+
+          # The concrete subscription: the explicit names plus the topics of `snapshot` (all topics of the cluster when
+          # nil: a forced refresh) that match a pattern. Internal topics and topics with errors never match. Sorted.
+          def resolve_topics(snapshot = nil)
+            return @names if @patterns.empty?
+            snapshot ||= @cluster.refresh_metadata!(force: true)
+            matched = snapshot.topics.values.filter_map do |info|
+              next if info.is_internal || !info.error_code.zero?
+              info.name if @patterns.any? {|pattern| pattern.match?(info.name)} # (anchored)
+            end
+            (@names + matched).uniq.sort.freeze
+          end
+
+          # Re-resolves the patterns against fresh metadata; true when the set of matching topics differs from the
+          # subscription of the current generation. A failed refresh only skips the check.
+          def pattern_changed?
+            return false if @patterns.empty? || @topics.nil?
+            resolve_topics != @topics
+          rescue ConnectionError, NoBrokerAvailableError, KafkaError, ClosedError => e
+            @logger.debug(self, "metadata refresh for group #{@group.group_id.inspect} failed: #{e.message}")
+            false
           end
 
           def request_rejoin(reason)
@@ -385,7 +442,8 @@ module Async
             transition!(:rebalancing)
             give_up_assignment(callback: :on_revoked, commit: @group.enable_auto_commit)
             stop_heartbeat
-            leave_group("consumer poll timeout has expired")
+            leave_group("poll interval exceeded: no poll call for #{@group.max_poll_interval}s (max_poll_interval); " \
+              "leaving the group, the next poll rejoins")
             reset_identity
             @topic_watch.clear
             @rejoin_reason = nil
@@ -475,6 +533,7 @@ module Async
             stop_heartbeat
             @rejoin_reason = nil
             @topic_watch.clear
+            @topics = resolve_topics unless @patterns.empty? # fresh: a join is also a metadata check
             @coordinator.ensure!
             check_closing!
             if @group.static? && @coordinator.version_for(JOIN) < STATIC_MEMBERSHIP_JOIN_VERSION
@@ -525,10 +584,14 @@ module Async
           end
 
           def protocols
-            plain = Protocol::ConsumerProtocol.encode_subscription(@topics)
+            plain = Protocol::ConsumerProtocol.encode_subscription(@topics, rack_id: @settings.client_rack)
             @group.assignors.map do |a|
               # An assignor that wants to know what this member owns (sticky) builds its own subscription.
-              blob = a.respond_to?(:subscription_metadata) ? a.subscription_metadata(@topics, owned: @owned, generation: @owned_generation) : plain
+              blob = if a.respond_to?(:subscription_metadata)
+                a.subscription_metadata(@topics, owned: @owned, generation: @owned_generation, rack_id: @settings.client_rack)
+              else
+                plain
+              end
               JOIN::JoinGroupRequestProtocol.new(name: a.name, metadata: blob)
             end
           end
@@ -691,6 +754,7 @@ module Async
 
           def leave_group(reason, closing: false)
             return if @member_id.empty?
+            reason = self.class.clamp_reason(reason)
             # Static members keep their instance id (and partitions) across restarts: they only send LeaveGroup
             # when asked to on close; dynamic ones always, unless leave_on_close is off.
             return if closing ? !@group.leave_on_close : @group.static?
@@ -715,7 +779,7 @@ module Async
             @logger.warn(self, "LeaveGroup of group #{@group.group_id.inspect} failed: #{e.class}: #{e.message}")
           end
 
-          def final_steps(commit, deadline = nil)
+          def final_steps(commit, deadline = nil, reason = nil)
             return if @state == :failed
             commit = @group.enable_auto_commit if commit.nil?
             left = deadline ? deadline - @clock.call : @group.close_timeout
@@ -726,7 +790,7 @@ module Async
                 # (a rebalance in progress already ran on_revoked)
                 callback = closing_callback if joined && !@in_callback && @state != :rebalancing
                 give_up_assignment(callback: callback, commit: commit && joined, release: false, check_closing: false)
-                leave_group("the consumer is closing", closing: true) unless @member_id.empty?
+                leave_group(reason || DEFAULT_REASONS[:close], closing: true) unless @member_id.empty?
                 reset_identity
               elsif commit
                 give_up_assignment(callback: nil, commit: true, release: false)
