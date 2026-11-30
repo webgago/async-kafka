@@ -521,7 +521,7 @@ module Async
           end
 
           def protocols
-            blob = Protocol::ConsumerProtocol.encode_subscription(@topics)
+            blob = Protocol::ConsumerProtocol.encode_subscription(@topics, rack_id: @settings.client_rack)
             @group.assignors.map {|a| JOIN::JoinGroupRequestProtocol.new(name: a.name, metadata: blob)}
           end
 

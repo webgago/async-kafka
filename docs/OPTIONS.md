@@ -71,6 +71,7 @@ Test hooks (`@api private`): `owner_check_interval`, `clock`, `random`, `logger`
 | `max_buffered_bytes` | 67108864 | bytes |  | bound on decoded records not yet returned by poll (an estimate: key + value + headers + 128 per record; soft) |
 | `max_buffered_records` | 50000 | records |  | bound on decoded records not yet returned by poll (soft) |
 | `connections_max_idle` | 600 | seconds | connections.max.idle.ms (here only for brokers that lead none of the assigned partitions) | a broker that led none of the assigned partitions for this long gets its fetch fiber and connection released (they come back if it leads one again) |
+| `client_rack` | nil | string | client.rack | the rack (availability zone) of this consumer; with it the consumer may fetch from a follower in the same rack when the brokers run `replica.selector.class=RackAwareReplicaSelector` (KIP-392). Sent as the Fetch `rack_id` and in the group subscription |
 | `api_timeout` | 30 | seconds | default.api.timeout.ms | how long beginning_offsets & co. keep retrying retriable errors |
 | `compression_registry` | nil | Compression::Registry |  | the codecs used to decompress fetched batches (default: `Compression.default`, the process-wide registry); a consumer with its own registry needs no global registration |
 | `client_id` | "async-kafka-consumer" | string | client.id | sent to the brokers in every request |
