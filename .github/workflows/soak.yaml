@@ -54,7 +54,7 @@ jobs:
           exit 1
       - name: Soak
         run: |
-          minutes="${{ github.event.inputs.duration_minutes || (github.event_name == 'schedule' && '30' || '10') }}"
+          minutes="${{ github.event.inputs.duration_minutes || (github.event_name == 'schedule' && '30' || '25') }}"
           restart="${{ github.event.inputs.restart_every_minutes || '4' }}"
           export SOAK_DURATION=$((minutes * 60))
           if [ "$restart" -gt 0 ]; then
