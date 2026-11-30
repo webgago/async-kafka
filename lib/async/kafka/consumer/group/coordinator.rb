@@ -81,11 +81,12 @@ module Async
           def known? = !@node_id.nil?
 
           # The coordinator's node id, looking it up if needed. `attempts` (nil: until it works) and `deadline`
-          # (seconds) bound the lookup.
-          def ensure!(attempts: nil, deadline: nil)
+          # (seconds) bound the lookup. `abandon` (a callable, e.g. "the consumer closed") ends the lookup with its
+          # last error as soon as it answers true, instead of redialling until the deadline.
+          def ensure!(attempts: nil, deadline: nil, abandon: nil)
             return @node_id if @node_id
             return wait_for(@flight, deadline) if @flight
-            lookup(attempts, deadline)
+            lookup(attempts, deadline, abandon)
           end
 
           # Forget the coordinator (if it is still `node_id`) so the next call looks it up again.
@@ -166,14 +167,14 @@ module Async
             end
           end
 
-          def lookup(attempts, deadline)
+          def lookup(attempts, deadline, abandon = nil)
             flight = @flight = SingleFlight.new
             done = false
             limit = deadline && Deadline.now + deadline # real time, for the checkouts and requests of find_once
             # The retry loop compares its deadline with the settings clock (injectable), so it gets one on that clock.
             loop_limit = deadline && @settings.clock.call + deadline
             begin
-              node = Retry.until_deadline(loop_limit, backoff: Retry::Backoff.from(@settings), classify: lookup_classifier(attempts),
+              node = Retry.until_deadline(loop_limit, backoff: Retry::Backoff.from(@settings), classify: lookup_classifier(attempts, abandon),
                 clock: @settings.clock,
                 on_retry: ->(error, attempt, delay) {lookup_retry(error, attempt, delay, limit)}) {find_once(limit)}
               @node_id = node
@@ -193,10 +194,11 @@ module Async
 
           # Which lookup failures are tried again: the broker's retriable answers, and (the lookup is idempotent)
           # connection failures after the request was sent. Anything else is raised as it is, as is the failure of the
-          # last of `attempts` attempts (nil: no limit).
-          def lookup_classifier(attempts)
+          # last of `attempts` attempts (nil: no limit), and any failure once `abandon` says so.
+          def lookup_classifier(attempts, abandon = nil)
             lambda do |error, attempt|
               return :raise if attempts && attempt >= attempts
+              return :raise if abandon&.call
               retry_worthy = error.respond_to?(:retriable?) && error.retriable? ||
                 error.respond_to?(:maybe_delivered?) && error.maybe_delivered?
               retry_worthy ? :retry : :raise
